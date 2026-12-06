@@ -1,6 +1,7 @@
 """Exercise the production scene generation profile and route without upstream calls."""
 import ast
 import pathlib
+from types import SimpleNamespace
 import unittest
 
 source = ast.parse((pathlib.Path(__file__).resolve().parents[1] / 'server.py').read_text(encoding='utf-8-sig'))
@@ -38,16 +39,36 @@ class SceneGenerationTest(unittest.TestCase):
         return self.response
 
     def test_script_reference_images_are_sent_in_order_to_the_selected_vision_model(self):
-        payload = {'prompt':'看两张人物参考图', 'modelId':'test', 'referenceImages':['/media/a.png','/media/b.png']}
+        payload = {'purpose':'script_storyboard', 'prompt':'看两张人物参考图', 'modelId':'test', 'referenceImages':['/media/a.png','/media/b.png']}
         self.scope['route'](self, payload, {'id':'local-test'})
         self.assertEqual(self.response[1], 200)
         content = self.calls[0][0]
+        for field in ('"shots"', '"assets"', '"referenceImage"', '"dialogueLines"', '"prompt"', '"videoPrompt"'):
+            self.assertIn(field, content[0]['text'])
+        self.assertEqual(self.charges[0]['max_tokens'], self.calls[0][1]['max_tokens'])
+        self.assertGreater(self.calls[0][1]['max_tokens'], 3000)
         self.assertEqual([part['image_url']['url'] for part in content[1:]], ['inline:/media/a.png', 'inline:/media/b.png'])
         self.assertEqual(self.charges[0]['extra_input_tokens'], 2200)
         self.scope['model_supports_vision'] = lambda entry: False
         self.scope['route'](self, payload, {'id':'local-test'})
         self.assertEqual(self.response[1], 400)
         self.assertEqual(len(self.calls), 1)
+
+    def test_script_without_configured_model_or_with_non_text_model_cannot_submit(self):
+        payload = {'purpose':'script_storyboard', 'prompt':'一段故事'}
+        self.scope['visible_ai_models'] = lambda user: []
+        self.scope['default_text_model_entry'] = lambda: None
+        self.scope['os'] = SimpleNamespace(environ={})
+        self.scope['route'](self, payload, {'id':'local-test'})
+        self.assertGreaterEqual(self.response[1], 400)
+        self.assertIn('未配置语言模型', self.response[0]['message'])
+        self.scope['route'](self, {**payload,'referenceImages':['/media/ref.png']}, {'id':'local-test'})
+        self.assertEqual(self.response[1], 400)
+        self.scope['visible_ai_models'] = lambda user: [self.entry]
+        self.scope['model_has_usage'] = lambda *args: False
+        self.scope['route'](self, {**payload,'modelId':'test'}, {'id':'local-test'})
+        self.assertEqual(self.response[1], 400)
+        self.assertFalse(self.calls)
 
     def test_scene_tools_use_json_instructions_and_bounded_output_budget(self):
         self.scope['generate_text_with_model']('搭建街道', self.entry, purpose='scene_agent')

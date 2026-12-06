@@ -1,7 +1,7 @@
 param([string]$Output = '', [ValidateRange(1,32)][int]$Jobs = 6)
 $ErrorActionPreference = 'Stop'
 $taskRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
-$releaseVersion = (Get-Content -Raw -LiteralPath (Join-Path $taskRoot 'tools/desktop/app/package.json') | ConvertFrom-Json).version
+$releaseVersion = (Get-Content -Encoding UTF8 -Raw -LiteralPath (Join-Path $taskRoot 'tools/desktop/app/package.json') | ConvertFrom-Json).version
 if ($releaseVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Native builds require a three-part numeric application version' }
 if (-not $Output) { $Output = "build-private/native-v$releaseVersion" }
 $nativeVersion = "$releaseVersion.0"

@@ -1,7 +1,8 @@
 const fs=require('node:fs'),vm=require('node:vm'),test=require('node:test'),assert=require('node:assert/strict');
 const acorn=require('../tools/release/node_modules/acorn'),source=fs.readFileSync('settings.js','utf8'),parts={};
 function walk(n){if(!n||typeof n!=='object')return;if(n.type==='FunctionDeclaration')parts[n.id.name]=source.slice(n.start,n.end);for(const v of Object.values(n))if(Array.isArray(v))v.forEach(walk);else if(v&&typeof v==='object')walk(v);}
-walk(acorn.parse(source,{ecmaVersion:'latest'}));
+const settingsAst = acorn.parse(source,{ecmaVersion:'latest'});
+walk(settingsAst);
 function scope(extra={}){const s={...extra};vm.createContext(s);vm.runInContext(['platformTypeToKind','candidateKind','inferModelKind','wizardCandidates','wizardModelMatches','selectedWizardModels','applyWizardModelFilters','saveWizard','filteredRemoteCandidates','remoteCandidateTargets','addAllCandidates'].map(k=>parts[k]).join('\n'),s);return s;}
 test('remote declared types and usages survive wizard parsing; Midjourney aliases infer image',()=>{
  const s=scope(),rows=s.wizardCandidates([{id:'opaque-image',type:'audio'},{id:'opaque',usages:['video']},{id:'mj_imagine'},'mj-imagine',{id:'banana-pro'},null]);
@@ -115,4 +116,51 @@ test('adding a child stores its type without copying credentials and keeps faile
  assert.equal(s.builtInChildDraft.kind, 'audio');
  assert.equal(s.builtInChildDraft.saving, false);
  assert.equal(s.builtInChildDraft.error, '已存在同名配置');
+});
+
+function settingsView(extra = {}) {
+ const body = settingsAst.body[0].expression.callee.body;
+ const context = vm.createContext({window: {}, ...extra});
+ vm.runInContext(source.slice(body.start + 1, body.end - 1), context);
+ return context;
+}
+
+test('model cards, audio parameters and the video setup wizard expose only client-facing interfaces', () => {
+ const view = settingsView();
+ const internalRoutes = /zhongheng-video|sanyuan-video|纵横视频接口|视频工作流接口/;
+ for (const type of ['i2t', 't2i', 'video', 'tts']) {
+   const card = view.renderProviderModelCard({id:'new-model', model:'user-model', type});
+   assert.doesNotMatch(card, internalRoutes);
+ }
+ const audio = view.renderModelParamsDialog({id:'audio-model', type:'tts'});
+ assert.match(audio, /openai-audio-speech/);
+ assert.doesNotMatch(audio, internalRoutes);
+ vm.runInContext("wizard = {remote: {}, models: [{model: 'video-model', type: 'video'}]}", view);
+ const wizard = view.renderWizardModels();
+ assert.match(wizard, /async-video-task/);
+ assert.doesNotMatch(wizard, internalRoutes);
+});
+
+test('editing a legacy model preserves its stored route until the user explicitly selects auto', async () => {
+ const audioChoice = {dataset:{paramUsage:'audio', paramChoice:'requestProfile'}, querySelector:() => null};
+ const layer = {querySelectorAll:selector => selector === '[data-param-choice]' ? [audioChoice] : []};
+ const view = settingsView({document:{querySelector:() => layer}});
+ for (const requestProfile of ['zhongheng-video', 'sanyuan-video']) {
+   const model = {id:'legacy', model:'relay-model', usages:['video','audio'], requestProfile,
+     modelParams:{audio:{requestProfile}}};
+   const card = view.renderProviderModelCard(model);
+   assert.match(card, /<option[^>]*selected[^>]*>沿用已保存的接口配置<\/option>/);
+   assert.ok(!card.includes(requestProfile));
+   const modal = view.renderModelParamsDialog(model);
+   assert.ok(!modal.includes(requestProfile));
+   assert.equal(view.readModelParamsDialog(model).audio.requestProfile, requestProfile);
+ }
+ const requests = [];
+ const viewWithApi = vm.createContext({providerApi:async (path, options) => {
+   requests.push(JSON.parse(options.body));
+   return {};
+ }, providerCache:null, panelToast(){}, renderPane(){}});
+ vm.runInContext(parts.setModelProfile, viewWithApi);
+ await viewWithApi.setModelProfile('legacy', 'auto');
+ assert.deepEqual(requests, [{requestProfile:'auto'}]);
 });

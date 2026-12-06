@@ -156,10 +156,23 @@ def upload_video_reference(host,entry,item):
         return host['zhongheng_reference'](entry,'data:'+mime+';base64,'+base64.b64encode(raw).decode(),'video')
     if not path:
         raise ValueError('此供应商尚未配置文件上传接口；请填写返回视频访问地址的上传接口后使用本地视频参考')
+    return upload_video_bytes(host, entry, path, raw, mime)
+
+
+def upload_video_bytes(host, entry, path, raw, mime):
+    """Upload one clip and return the URL the generation endpoint can read."""
+    base = entry['baseUrl'].rstrip('/')
+    path = path.lstrip('/')
+    # An explicitly versioned upload path must not acquire a second /v1 prefix.
+    if path.startswith('v1/'):
+        prefix = base[:-3] if base.endswith('/v1') else base
+        urls_to_try = [prefix + '/' + path]
+    else:
+        urls_to_try = host['endpoint_candidates'](base, path)
     boundary='CanvasFlowFilm'+uuid.uuid4().hex
     ext=mimetypes.guess_extension(mime) or '.mp4'
     body=(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="reference{ext}"\r\nContent-Type: {mime}\r\n\r\n'.encode()+raw+f'\r\n--{boundary}--\r\n'.encode())
-    result,_,error=host['request_body_candidates'](host['endpoint_candidates'](entry['baseUrl'],path),
+    result,_,error=host['request_body_candidates'](urls_to_try,
         lambda _:body,headers=host['auth_headers'](entry,entry.get('apiKey'),{'Content-Type':'multipart/form-data; boundary='+boundary}),timeout=180)
     if error:raise ValueError('参考视频上传失败：'+str(error))
     def urls(value):

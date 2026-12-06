@@ -290,7 +290,7 @@ def _gemini_part(path, base, auth, opener, timeout):
             pass
 
 
-def generate(path, entry, opener, auth, timeout):
+def generate(path, entry, opener, auth, timeout, *, instruction=INSTRUCTION):
     upstream = str(entry.get('model') or '')
     transport = video_transport(entry)
     if transport == 'gemini-native':
@@ -301,7 +301,7 @@ def generate(path, entry, opener, auth, timeout):
         if urlsplit(base).hostname == 'generativelanguage.googleapis.com':
             auth = {'x-goog-api-key': entry.get('apiKey') or ''}
         with _gemini_part(path, base, auth, opener, timeout) as video:
-            payload = {'contents': [{'role': 'user', 'parts': [video, {'text': INSTRUCTION}]}]}
+            payload = {'contents': [{'role': 'user', 'parts': [video, {'text': instruction}]}]}
             data, _ = _json_call(opener, f'{base}/v1beta/models/{model}:generateContent',
                                  {**auth, 'Content-Type': 'application/json'}, 'POST',
                                  body=json.dumps(payload, ensure_ascii=False).encode(), timeout=timeout)
@@ -321,7 +321,7 @@ def generate(path, entry, opener, auth, timeout):
         # require several copies of the video in Python's memory.
         marker = '__CANVASFLOW_VIDEO_PAYLOAD__'
         parts = [{'type': 'video_url', 'video_url': {'url': f'data:{mime};base64,{marker}'}},
-                 {'type': 'text', 'text': INSTRUCTION}]
+                 {'type': 'text', 'text': instruction}]
         payload = {'model': upstream, 'messages': [{'role': 'user', 'content': parts}], 'stream': False}
         base = str(entry.get('baseUrl') or '').rstrip('/')
         endpoint = base + ('/chat/completions' if base.endswith('/v1') else '/v1/chat/completions')

@@ -3,7 +3,9 @@ import concurrent.futures
 import http.client
 import json
 import socket
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 import test_security_audit as fixture
 from local_access import LocalAccess
@@ -161,10 +163,40 @@ class LocalSecurityAuditTests(unittest.TestCase):
                 self.assertEqual(original,self.app.PROJECTS_FILE.read_bytes())
 
     def test_concurrent_edits_have_one_winner_and_preserve_a_valid_file(self):
-        def edit(index):return self.request('PUT','/api/projects/p',{'revision':1,'projectName':str(index)})[0]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:codes=list(pool.map(edit,range(8)))
-        self.assertEqual(codes.count(200),1);self.assertEqual(codes.count(409),7)
-        self.assertEqual(next(p for p in self.app.read_projects() if p['id']=='p')['revision'],2)
+        def edit(index):
+            return self.request('PUT', '/api/projects/p', {'revision': 1, 'projectName': str(index)})[0]
+
+        with tempfile.TemporaryDirectory(dir=self.temp.name) as folder:
+            workspaces = Path(folder) / 'workspaces.json'
+            with patch.object(self.app, 'WORKSPACES_FILE', workspaces), concurrent.futures.ThreadPoolExecutor(8) as pool:
+                self.assertCountEqual(list(pool.map(edit, range(8))), [200] + [409] * 7)
+            self.assertEqual(sum(row.get('isDefault', False) for row in json.loads(workspaces.read_bytes())), 1)
+            self.assertFalse(workspaces.with_suffix('.json.corrupt').exists())
+        self.assertEqual(next(p for p in self.app.read_projects() if p['id'] == 'p')['revision'], 2)
+
+    def test_temporary_file_access_failure_does_not_report_corrupt_json(self):
+        with tempfile.TemporaryDirectory(dir=self.temp.name) as folder:
+            projects = Path(folder) / 'projects.json'
+            saved = b'[{"id": "saved"}]'
+            projects.write_bytes(saved)
+            with patch.object(Path, 'read_bytes', side_effect=PermissionError('sharing violation')):
+                with self.assertRaises(self.app.StorageReadError):
+                    self.app.read_file(projects, [])
+            self.assertEqual(projects.read_bytes(), saved)
+            self.assertFalse(projects.with_suffix('.json.corrupt').exists())
+
+    def test_prompt_translation_uses_the_selected_or_default_language_model(self):
+        common = {'enabled': True, 'baseUrl': 'http://127.0.0.1', 'apiKey': 'test-only'}
+        self.app.write_ai_models([dict(common, id='plain', model='plain', type='text', usages=['text']),
+                                  dict(common, id='vision', model='vision', type='i2t')])
+        for requested, expected in [({}, 'plain'), ({'modelId': 'vision'}, 'vision')]:
+            with self.subTest(expected=expected), patch.object(self.app, 'call_chat_completion', return_value=('Morning light', None)) as chat:
+                status, body, _ = self.request('POST', '/api/ai/translate', {'text': '晨光 {{shot_01}}', **requested})
+                self.assertEqual(status, 200, body)
+                self.assertEqual(body['text'], 'Morning light {{shot_01}}')
+                self.assertEqual(body['model'], expected)
+                self.assertEqual(body['direction'], 'zh->en')
+                self.assertEqual(chat.call_args.args[0]['model'], expected)
 
     def test_project_rich_text_strips_executable_markup_and_preserves_editor_format(self):
         payloads=['<script>window.evil=1</script>','<img src=x onerror="alert(1)">',

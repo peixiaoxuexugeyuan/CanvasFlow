@@ -1,4 +1,4 @@
-"""Volcengine AI MediaKit depth-video jobs; only submit on explicit confirmation."""
+"""Durable local and cloud depth-video jobs submitted from the canvas."""
 from collections import deque
 import hashlib
 import json
@@ -17,6 +17,8 @@ from urllib.parse import quote, urlsplit
 
 from network_security import http_origin, network_access, open_http_url
 from video_prompt import selected_video_file, source_video_file
+import depth_cloud
+import depth_local
 
 
 API = 'https://mediakit.cn-beijing.volces.com'
@@ -25,6 +27,14 @@ SUBMIT = '/api/v1/tools/video-depth'
 UPLOAD = '/api/v1/tools-sync/request-media-upload-url'
 TOKEN = re.compile(r'^[\w-]{1,100}$', re.ASCII)
 ACTIVE = ('queued', 'running')
+DEFAULT_PROVIDER = 'volcengine'
+PROVIDERS = {
+    'volcengine': '火山引擎 AI MediaKit', 'wavespeed': 'WaveSpeedAI · Depth Anything V3',
+    'fal': 'fal · Depth Anything Video', 'video-depth-anything': 'Video Depth Anything Small',
+    'depth-anything-v2': 'Depth Anything V2 Small', 'depthcrafter': '腾讯 DepthCrafter',
+}
+LOCAL_PROVIDERS = {'video-depth-anything', 'depth-anything-v2', 'depthcrafter'}
+FAL_MODELS = depth_cloud.FAL_MODELS
 
 
 class DepthPaused(Exception):
@@ -147,7 +157,7 @@ def run_media(command, timeout, stop=None):
         raise DepthError(f'无法启动或读写本机 {tool}，请检查本地运行组件与临时目录权限') from exc
 
 
-def validate_video(root, path, stop=None, start=0, end=None):
+def validate_video(root, path, stop=None, start=0, end=None, provider=DEFAULT_PROVIDER):
     info = run_media([executable(root, 'ffprobe'), '-v', 'error', '-protocol_whitelist', 'file,pipe',
                       '-select_streams', 'v:0', '-show_entries', 'stream=width,height:format=duration',
                       '-of', 'json', str(path)], 40, stop)
@@ -163,12 +173,12 @@ def validate_video(root, path, stop=None, start=0, end=None):
     interval = (min(end, duration) if end is not None else duration) - (start or 0)
     if interval <= 0:
         raise DepthError('所选时间段没有可截取的画面')
-    if interval > 600:
-        raise DepthError('火山深度动作捕捉的视频最长 10 分钟，请先截取片段')
+    if provider in ('volcengine', 'wavespeed') and interval > 600:
+        raise DepthError(PROVIDERS[provider] + ' 视频最长 10 分钟，请先截取片段')
     if min(width, height) <= 0:
         raise DepthError('无法读取源视频尺寸')
     # MediaKit documents 2K without specifying aspect ratios for this tool.
-    if width * height > 2560 * 1440:
+    if provider == 'volcengine' and width * height > 2560 * 1440:
         raise DepthError(f'源视频 {width}×{height} 超过火山深度动作捕捉的 2K 限制，请先降低分辨率')
 
 
@@ -208,6 +218,7 @@ class DepthService:
         self.scheduled = set()
         self.workers = set()
         self.stop = threading.Event()
+        self.local_runner = threading.Lock()
 
     def resume(self):
         with self.host.LOCK:
@@ -234,22 +245,77 @@ class DepthService:
         if self.stop.is_set():
             raise DepthError('本地服务正在关闭，请在重新打开画布后重试', 503)
 
-    def credential(self, user_id, replacement=None):
+    def _rows(self):
+        return self.host.read_file(self.host.DATA_DIR / 'mediakit-credentials.json', [])
+
+    def _write_rows(self, rows):
         path = self.host.DATA_DIR / 'mediakit-credentials.json'
+        self.host.write_file(path, rows)
+        if os.name != 'nt':
+            path.chmod(0o600)
+
+    def _account_config(self, user_id):
+        return {row.get('provider', DEFAULT_PROVIDER): row for row in self._rows() if row.get('userId') == user_id}
+
+    def _selection(self, config):
+        return next((p for p in PROVIDERS if config.get(p, {}).get('selected')), DEFAULT_PROVIDER)
+
+    def settings(self, user_id):
+        with self.host.LOCK:
+            config = self._account_config(user_id)
+        provider = self._selection(config)
+        options = {}
+        for p, label in PROVIDERS.items():
+            row = config.get(p, {})
+            if p in LOCAL_PROVIDERS:
+                public = {**depth_local.local_status(self.host.ROOT, p), 'preset': row.get('preset', 'default')}
+            else:
+                public = {'configured': bool(row.get('apiKey'))}
+            if p == 'fal':
+                public['model'] = row.get('model', FAL_MODELS[0])
+            options[p] = {**public, 'label': label, 'local': p in LOCAL_PROVIDERS}
+        return {'provider': provider, 'configured': options[provider]['configured'], 'providers': options}
+
+    def configure(self, user_id, data):
+        provider = data.get('provider')
+        if not isinstance(provider, str) or provider not in PROVIDERS:
+            raise DepthError('请选择有效的深度提取方案')
+        changes = {}
+        if 'apiKey' in data:
+            key = data['apiKey']
+            if provider in LOCAL_PROVIDERS or not isinstance(key, str) or len(key) > 4096 or any(
+                    not 32 < ord(c) < 127 for c in key.strip()):
+                raise DepthError('服务凭据无效')
+            changes['apiKey'] = key.strip()
+        if 'model' in data:
+            if provider != 'fal' or data['model'] not in FAL_MODELS:
+                raise DepthError('不支持的 fal 模型')
+            changes['model'] = data['model']
+        if 'preset' in data:
+            if provider not in LOCAL_PROVIDERS or data['preset'] not in ('default', 'low'):
+                raise DepthError('不支持的本地推理设置')
+            changes['preset'] = data['preset']
         with self.host.LOCK:
             self.check_accepting()
-            rows = self.host.read_file(path, [])
-            if replacement is not None:
-                if not isinstance(replacement, str) or len(replacement) > 4096 or any(
-                        not 32 < ord(c) < 127 for c in replacement):
-                    raise DepthError('请输入有效的 MediaKit API Key')
-                rows = [row for row in rows if row.get('userId') != user_id]
-                if replacement:
-                    rows.append({'userId': user_id, 'apiKey': replacement})
-                self.host.write_file(path, rows)
-                if os.name != 'nt':
-                    path.chmod(0o600)
-            return next((row.get('apiKey', '') for row in rows if row.get('userId') == user_id), '')
+            rows = self._rows()
+            record = {'userId': user_id, 'provider': provider}
+            retained = []
+            for row in rows:
+                if row.get('userId') == user_id:
+                    if row.get('provider', DEFAULT_PROVIDER) == provider:
+                        record.update(row)
+                        continue
+                    row = {**row, 'selected': False}
+                retained.append(row)
+            if 'apiKey' in changes:
+                record.pop('protectedApiKey', None)
+            self._write_rows([*retained, {**record, **changes, 'selected': True}])
+
+    def credential(self, user_id, replacement=None, provider=DEFAULT_PROVIDER):
+        if replacement is not None:
+            self.configure(user_id, {'provider': provider, 'apiKey': replacement})
+        with self.host.LOCK:
+            return self._account_config(user_id).get(provider, {}).get('apiKey', '')
 
     def submit(self, data, user_id, workspace_id):
         source = data.get('sourceUrl')
@@ -284,12 +350,29 @@ class DepthService:
                 for key in ('sourceVideos', 'outputId', 'start', 'end'):
                     if existing.get(key) != job.get(key):
                         raise DepthError('同一请求标识已用于其他视频或区间', 409)
+                if data.get('provider', DEFAULT_PROVIDER) != existing.get('depthProvider', DEFAULT_PROVIDER):
+                    raise DepthError('该请求已使用其他深度提取方案', 409)
                 job = dict(existing)
             else:
                 if self.host.update_reserved():
                     raise DepthError('CanvasFlow 正在安装更新，请在重新打开应用后提交动作捕捉任务', 503)
-                if not self.credential(user_id):
-                    raise DepthError('请先配置火山引擎 AI MediaKit API Key')
+                config = self._account_config(user_id)
+                provider = self._selection(config)
+                if data.get('provider', DEFAULT_PROVIDER) != provider:
+                    raise DepthError('深度动作捕捉方案已更改，请重新打开后确认', 409)
+                row = config.get(provider, {})
+                job['depthProvider'] = provider
+                if provider in LOCAL_PROVIDERS:
+                    local = depth_local.local_status(self.host.ROOT, provider)
+                    if not local['configured']:
+                        raise DepthError(local['message'])
+                    job['depthPreset'] = row.get('preset', 'default')
+                elif not row.get('apiKey'):
+                    raise DepthError('请先配置' + PROVIDERS[provider] + ' API Key')
+                if provider == 'fal':
+                    job['depthModel'] = row.get('model', FAL_MODELS[0])
+                    if data.get('model', job['depthModel']) != job['depthModel']:
+                        raise DepthError('fal 模型已更改，请重新打开后确认', 409)
                 self.host.append_job(job)
         self.schedule(job)
         return job
@@ -358,9 +441,12 @@ class DepthService:
     def process(self, job):
         try:
             self.check_active()
+            if job.get('depthProvider') in LOCAL_PROVIDERS:
+                self.process_local(job)
+                return
             if not job.get('providerJobId'):
                 if job['stage'] == 'submitting':
-                    raise DepthError('上次提交结果未知。请先核对 MediaKit 任务记录，避免重复提交')
+                    raise DepthError('上次提交结果未知。请先核对服务商任务记录，避免重复提交')
                 self.submit_upstream(job)
             self.check_active()
             self.fetch_result(job)
@@ -373,30 +459,59 @@ class DepthService:
             self._save(job, status='failed', stage='failed', error=message,
                        recoverable=bool(job.get('providerJobId')) and not job.get('upstreamFailed'))
 
-    def submit_upstream(self, job):
-        key = self.credential(job['userId'])
-        if not key:
-            raise DepthError('请先配置火山引擎 AI MediaKit API Key')
-        executable(self.host.ROOT, 'ffmpeg')
-        with source_video_file(job['sourceVideos'][0], job['userId'], check_media=self.host.validate_new_media,
-                               resolve_media=self.host.resolve_media_file, media_opener=self.host.open_media_url,
-                               size_limit=self.host.MEDIA_MAX_BYTES) as source:
+    def source_file(self, job):
+        return source_video_file(job['sourceVideos'][0], job['userId'], check_media=self.host.validate_new_media,
+                                 resolve_media=self.host.resolve_media_file, media_opener=self.host.open_media_url,
+                                 size_limit=self.host.MEDIA_MAX_BYTES)
+
+    def process_local(self, job):
+        provider = job['depthProvider']
+        with self.local_runner, self.source_file(job) as source:
             self.check_active()
-            validate_video(self.host.ROOT, source, self.stop, job.get('start'), job.get('end'))
+            self._save(job, status='running', stage='local-inference')
+            validate_video(self.host.ROOT, source, self.stop, job.get('start'), job.get('end'), provider)
+            with selected_video_file(source, self.host.ROOT, job.get('start'), job.get('end')) as selected, \
+                    tempfile.TemporaryDirectory(prefix='canvasflow-local-depth-') as work:
+                output = Path(work) / 'depth.mp4'
+                depth_local.run_local(self.host.ROOT, provider, selected, output, self.stop, job.get('depthPreset', 'default'))
+                self.check_active()
+                if not output.is_file() or not 0 < output.stat().st_size <= self.host.MEDIA_MAX_BYTES:
+                    raise DepthError('本地提取没有生成有效大小的深度视频')
+                video = self.host.save_media_blob(output.read_bytes(), 'video/mp4', '深度动作捕捉.mp4', owner_id=job['userId'])
+                self._save(job, status='completed', stage='completed', progress=100, recoverable=False,
+                           videoUrl=video['url'], finishedAt=self.host.now())
+
+    def submit_upstream(self, job):
+        provider = job.get('depthProvider', DEFAULT_PROVIDER)
+        key = self.credential(job['userId'], provider=provider)
+        if not key:
+            raise DepthError('请先配置' + PROVIDERS[provider] + ' API Key')
+        executable(self.host.ROOT, 'ffmpeg')
+        with self.source_file(job) as source:
+            self.check_active()
+            validate_video(self.host.ROOT, source, self.stop, job.get('start'), job.get('end'), provider)
             with selected_video_file(source, self.host.ROOT, job.get('start'), job.get('end')) as selected:
                 self.check_active()
                 if selected != source:
-                    validate_video(self.host.ROOT, selected, self.stop)
-                file_id = upload_media(key, selected)
+                    validate_video(self.host.ROOT, selected, self.stop, provider=provider)
+                if provider == 'fal':
+                    count = run_media([executable(self.host.ROOT, 'ffprobe'), '-v', 'error', '-protocol_whitelist', 'file,pipe',
+                                       '-select_streams', 'v:0', '-count_packets', '-show_entries', 'stream=nb_read_packets',
+                                       '-of', 'csv=p=0', str(selected)], 90, self.stop).strip()
+                    if not count.isdigit() or not 1 <= int(count) <= 2400:
+                        raise DepthError('fal 每次最多处理 2400 帧，请截取较短的片段')
+                file_id = upload_media(key, selected) if provider == DEFAULT_PROVIDER else depth_cloud.upload(provider, key, selected)
         self.check_active()
         self._save(job, status='running', stage='submitting')
         try:
-            response = transport(key, SUBMIT, {'video_url': file_id, 'model': 'standard'})
-            task_id = response.get('task_id')
+            if provider == DEFAULT_PROVIDER:
+                task_id = transport(key, SUBMIT, {'video_url': file_id, 'model': 'standard'}).get('task_id')
+            else:
+                task_id = depth_cloud.submit(provider, key, file_id, job.get('depthModel', FAL_MODELS[0]))
             if not isinstance(task_id, str) or not TOKEN.fullmatch(task_id):
-                raise DepthError('MediaKit 未返回有效任务标识', 502)
-        except DepthError as exc:
-            raise DepthError(str(exc) + '。请先核对火山任务记录，应用不会自动重复提交', 502) from exc
+                raise DepthError('服务商未返回有效任务标识', 502)
+        except ValueError as exc:
+            raise DepthError(str(exc) + '。请先核对服务商的任务记录', 502) from exc
         self._save(job, stage='processing', providerJobId=task_id, submittedAt=self.host.now(),
                    depthSubmittedTime=time.time())
 
@@ -406,15 +521,16 @@ class DepthService:
         if not master:
             url = job.get('depthOriginalUrl')
             if not url or job.get('depthExpiresAt', 0) <= time.time():
-                key = self.credential(job['userId'])
+                provider = job.get('depthProvider', DEFAULT_PROVIDER)
+                key = self.credential(job['userId'], provider=provider)
                 if not key:
-                    raise DepthError('请恢复当前账号的 MediaKit API Key 后继续取回')
+                    raise DepthError('请恢复当前账号的' + PROVIDERS[provider] + ' API Key 后继续取回')
                 result = self.wait_for_result(key, job)
                 url = https_url((result.get('result') or {}).get('video_url'))
                 expires = result.get('expires_at')
                 if isinstance(expires, (int, float)) and expires > 0 and expires <= time.time():
                     job['upstreamFailed'] = True
-                    raise DepthError('火山深度视频的下载链接已过期，当前项目没有本地副本')
+                    raise DepthError('深度视频的下载链接已过期，当前项目没有本地副本')
                 if not isinstance(expires, (int, float)):
                     expires = job.get('depthSubmittedTime', time.time()) + 86400
                 self._save(job, stage='downloading', depthOriginalUrl=url, depthExpiresAt=expires)
@@ -422,6 +538,8 @@ class DepthService:
             try:
                 saved = self.host.persist_media_url(url, name='depth-original.mp4')
             except ValueError as exc:
+                if job.get('depthProvider', DEFAULT_PROVIDER) != DEFAULT_PROVIDER:
+                    job['depthExpiresAt'] = 0
                 raise DepthError('深度视频下载失败，可继续取回已有任务') from exc
             master = local_file(self.host, saved['url'], job['userId'])
             self._save(job, stage='transcoding', depthMasterUrl=saved['url'])
@@ -433,13 +551,17 @@ class DepthService:
     def wait_for_result(self, key, job):
         for delay in range(360):
             self.check_active()
-            result = transport(key, '/api/v1/tasks/' + quote(job['providerJobId'], safe=''))
+            provider = job.get('depthProvider', DEFAULT_PROVIDER)
+            if provider == DEFAULT_PROVIDER:
+                result = transport(key, '/api/v1/tasks/' + quote(job['providerJobId'], safe=''))
+            else:
+                result = depth_cloud.poll(provider, key, job['providerJobId'])
             state = result.get('status')
             if state == 'completed':
                 return result
             if state in ('failed', 'cancelled', 'canceled', 'expired'):
                 job['upstreamFailed'] = True
-                raise DepthError('MediaKit 任务失败或已过期，请在火山控制台查看详情')
+                raise DepthError(PROVIDERS[provider] + ' 任务失败或已过期，请查看服务商的任务记录')
             if self.stop.wait(min(12, 2 + delay)):
                 raise DepthPaused
         raise DepthError('任务仍在处理，可稍后继续取回')

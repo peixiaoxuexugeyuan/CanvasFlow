@@ -1,4 +1,4 @@
-// Local assets from the LibTV official character studio, in source catalog order.
+// Local assets from the upstream character studio, in source catalog order.
 window.CanvasFlowOfficialRoleAdditions = [
   ['025', '9bae013bc3205f3cbf96cc78c9599190', '清冷仙侠', '男', '古装', '正派男主'],
   ['026', '463b41604e035b0b8cea550f67ec2b02', '逍遥公子', '男', '古装', '正派男主'],

@@ -70,7 +70,7 @@ async function transform(relative, input) {
   for (const relative of program) {
     const inputPath = path.resolve(source,relative);
     if (!inputPath.startsWith(source+path.sep) || relative.includes('..')) throw Error('Unsafe input: ' + JSON.stringify(relative));
-    if (path.extname(relative) === '.py' || relative.startsWith('learn/api/')) continue;
+    if (path.extname(relative) === '.py' || relative === 'agent-previs.cjs' || relative.startsWith('learn/api/')) continue;
     if (/\.map$|\.orig$|\.bak|(?:^|\/)\./.test(relative)) continue;
     const original = fs.readFileSync(inputPath), output = await transform(relative,original);
     const outputPath=path.join(stage,relative);fs.mkdirSync(path.dirname(outputPath),{recursive:true});fs.writeFileSync(outputPath,output);
@@ -95,13 +95,18 @@ async function transform(relative, input) {
   const appVersion = require('../desktop/app/package.json').version;
   fs.writeFileSync(path.join(target,'release-manifest.json'),JSON.stringify({version:1,appVersion,buildId,files:publicFiles},null,2));
   for (const relative of program.filter(x => x.endsWith('.py')).concat('release_security.py')) fs.copyFileSync(path.join(source,relative),path.join(target,relative));
+  // The private Node runner loads the same CJS-compatible director modules as the browser.
+  for (const relative of ['agent-previs.cjs','director-scene-agent.js','director-animation.js']) {
+    const contents = fs.readFileSync(path.join(source,relative));
+    fs.writeFileSync(path.join(target,relative),protectedBuild ? require('./protection.cjs')(contents.toString('utf8')) : contents);
+  }
   fs.copyFileSync(path.join(source,'upstream-model-contracts.json'),path.join(target,'upstream-model-contracts.json'));
   for (const relative of program.filter(x => x.startsWith('learn/api/'))) {
     const output=path.join(target,relative);fs.mkdirSync(path.dirname(output),{recursive:true});fs.copyFileSync(path.join(source,relative),output);
   }
   fs.copyFileSync(path.join(source,'Start-CanvasFlow.cmd'),path.join(target,'Start-CanvasFlow.cmd'));
   fs.copyFileSync(path.join(source,'README.md'),path.join(target,'README.md'));
-  for (const document of ['LOCAL_APP.md','BLENDER_BRIDGE.md','DESKTOP_APP.md']) fs.copyFileSync(path.join(source,document),path.join(target,document));
+  for (const document of ['LOCAL_APP.md','BLENDER_BRIDGE.md','DESKTOP_APP.md','DEPTH_LOCAL_SETUP.md']) fs.copyFileSync(path.join(source,document),path.join(target,document));
   const report={appVersion,buildId,protectedBuild,removedDebug,publicFiles:Object.keys(publicFiles).length,sourceHashes:originals,stats,terserVersion:require('terser/package.json').version,sourceMaps:false,thirdPartyRewritten:false};
   fs.writeFileSync(path.join(__dirname,'build-report.json'),JSON.stringify(report,null,2));
   console.log(JSON.stringify({buildId,publicFiles:report.publicFiles,removedDebug,bytesBefore:stats.reduce((n,x)=>n+x.before,0),bytesAfter:stats.reduce((n,x)=>n+x.after,0)}));

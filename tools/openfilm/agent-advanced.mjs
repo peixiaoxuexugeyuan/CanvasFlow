@@ -13,6 +13,15 @@ import {runGet} from './node_modules/openfilm/studio/server/get.mjs';
 import {freshProviders} from './node_modules/openfilm/studio/server/providers/index.mjs';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+// OpenFilm returns its CLI output, with any provider notices before the final JSON object.
+export function readGenerationReceipt(output) {
+  const text=output.trim();
+  const start=text.lastIndexOf('\n{')+1;
+  const receipt=JSON.parse(text.slice(start));
+  if(!receipt || typeof receipt!=='object' || Array.isArray(receipt))throw Error('生成回执格式无效');
+  if(start)receipt.notices=text.slice(0,start).trim();
+  return receipt;
+}
 const TEXT = /\.(html?|css|js|json|svg|vtt|srt|txt|md)$/i;
 export async function projectFile(root, path, missing = false) {
   if (typeof path !== 'string' || path.length > 300 || /[\\:\x00-\x1f?#]/.test(path) || path.split('/').some(p => !p || p === '.' || p.startsWith('.'))) throw Error('需要当前成片内的相对文件路径');
@@ -140,8 +149,12 @@ export async function advancedFilm(studio, project, args={}) {
   }
   if(action==='generate') {
     if(!['image','video','tts','music','sfx','asr'].includes(args.verb))throw Error('生成类型无效');
+    if(args.srcs!==undefined)throw Error('srcs 仅用于转写字幕；图片参考使用 options.ref，视频参考使用 options["input-reference"]');
     await freshProviders();
-    return runGet(project.path,args.verb,args.options||{},{via:'canvasflow',model:args.model,yes:true});
+    const output=await runGet(project.path,args.verb,args.options||{},{via:'canvasflow',model:args.model,yes:true});
+    const receipt=readGenerationReceipt(output);
+    if(receipt.src && !(await stat(await projectFile(project.path,receipt.src))).isFile())throw Error('生成文件未保存到当前工程');
+    return receipt;
   }
   if(action==='translate')return api('subtitles/translate','POST',{language:args.language});
   if(action==='transcribe')return api('subtitles/transcribe','POST',{srcs:args.srcs});

@@ -63,7 +63,7 @@ module.exports = async function checkRoleCutouts({page, modal, api, headers, ope
   const verify = source => page.waitForFunction(previewHasCutout, source, {timeout:60000,polling:200});
   const back = () => modal.locator('[data-action=back]').click();
   const framing = view => modal.locator('[data-action="'+view+'"]').click();
-  await open('official','libtv-052');
+  await open('official','preset-052');
   await verify('052-2.jpg');
   await framing('full');
   await verify('052-1.jpg');
@@ -86,5 +86,5 @@ module.exports = async function checkRoleCutouts({page, modal, api, headers, ope
     id:customId, remove:true, expectedRevision:records.recordRevisions[customId],
   }});
   await page.locator('[data-role-scope=official]').click();
-  await page.locator('[data-role-select="libtv-024"]').click();
+  await page.locator('[data-role-select="preset-024"]').click();
 };

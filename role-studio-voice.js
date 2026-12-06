@@ -9,6 +9,7 @@
   ].map(([id,name,gender,ageGroup]) => ({id, name, gender, ageGroup, language:'中文', accent:'普通话', source:'library', url:'assets/role-studio/voices/' + id + '.mp3'}));
   const cues = ['明亮、略带羞涩，说话轻柔自然','成熟沉着，吐字干净，节奏利落','声线低沉坚定，语速略慢','轻快开朗，校园生活的自然口语',
     '少女声线清亮活泼','御姐声线从容有力','成熟女声沉静温和','甜美女声柔和亲切','男童声音灵巧活跃','男童声音稚嫩柔软','女童声音清脆可爱','活泼夸张的高音卡通声线'];
+  window.roleStudioVoiceSamples = () => voices.map(voice => ({...voice}));
   window.roleStudioVoicePreset = id => {
     const i = voices.findIndex(v => v.id === id);
     if (i < 0) return null;

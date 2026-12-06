@@ -18,3 +18,10 @@ test('3D-BOX showcase artwork ships with its entry point',()=>{
     assert(fs.existsSync(path.join(root,file)));
   }
 });
+test('storyboard starters ship their lazy-loaded examples and both character images', () => {
+  for (const name of ['examples.mjs', 'character-1.png', 'character-2.png']) {
+    const file = 'assets/script-starters/' + name;
+    assert(inputs.has(file), 'Missing storyboard starter in release: ' + file);
+    assert(fs.existsSync(path.join(root, file)), 'Missing storyboard starter source: ' + file);
+  }
+});

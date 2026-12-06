@@ -1,7 +1,7 @@
 /* One pending snapshot per project; a conflict never overwrites another editor. */
 (function(root,factory){const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.CanvasFlowProjectSaveQueue=api;})(typeof globalThis==='object'?globalThis:this,function(){
 'use strict';
-function create({send,onConflict=()=>{},onSaved=()=>{}}){
+function create({send,onConflict=()=>{},onSaved=()=>{},onUnavailable=()=>{}}){
  const records=new Map();
  const record=id=>{if(!records.has(id))records.set(id,{revision:0,blocked:false,running:false,pending:null,waiters:[]});return records.get(id);};
  async function drain(id,row){
@@ -16,6 +16,7 @@ function create({send,onConflict=()=>{},onSaved=()=>{}}){
      waiters.forEach(resolve=>resolve(result));
     }catch(error){
      if(error?.status===409){row.blocked=true;onConflict(id,error,payload);row.pending=null;row.waiters.splice(0).forEach(resolve=>resolve(null));}
+     else if(!row.blocked&&(!error?.status||error.status>=500||error.status===408||error.status===429))onUnavailable(id,error,payload);
      waiters.forEach(resolve=>resolve(null));
     }
    }

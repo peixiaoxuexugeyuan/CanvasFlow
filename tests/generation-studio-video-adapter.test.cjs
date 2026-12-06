@@ -8,10 +8,10 @@ const root = path.join(__dirname, '..');
 const source = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
 const catalog = JSON.parse(fs.readFileSync(path.join(root,'upstream-model-contracts.json'),'utf8'));
 const wanted = new Set(['createStudioVideoAdapter', 'modelDefaultSettings', 'currentModelContract', 'specRowValues',
-  'parseDurationStepsParam','contractControlOptions','VIDEO_GEN_MODES','VIDEO_INPUT_SOURCE_KEYS','CAMERA_MOTION_PRESETS',
+  'videoHasDuration','videoDurationSeconds','contractControlOptions','VIDEO_GEN_MODES','VIDEO_INPUT_SOURCE_KEYS','CAMERA_MOTION_PRESETS',
   'VIDEO_DURATION_MIN','VIDEO_DURATION_MAX','isKnownReferenceMode','normalizeReferenceMode','VIDEO_GEN_MODE_BY_KEY',
   'FRAMES_MODE_SHORT_LABEL','DEFAULT_VIDEO_GEN_MODE','nodeGenerationProfile','findSourceGenerationModel',
-  'sourceVideoMode','sourceGenerationPlan']);
+  'sourceVideoMode','sourceGenerationPlan','elementVideoPlan','collectVideoReferenceImages','promptWithMediaReferences','boundMediaRequirements']);
 const blocks = [];
 function visit(node) {
   if (!node || typeof node !== 'object') return;
@@ -20,7 +20,7 @@ function visit(node) {
   for (const value of Object.values(node)) if (Array.isArray(value)) value.forEach(visit); else if (value && typeof value === 'object') visit(value);
 }
 visit(acorn.parse(source,{ecmaVersion:'latest'}));
-function adapter(name, overrides = {}, provider = {}, customRows = []) {
+function modelContext(name, overrides = {}, provider = {}, customRows = []) {
   const doc = catalog[name] || {};
   const semantic = {aspect_ratio:'aspectRatio', n:'count', generate_audio:'generateAudio'};
   const rows = (doc.params || []).filter(p => p.name !== 'prompt' && p.type !== 'upload').map(p => ({
@@ -32,11 +32,76 @@ function adapter(name, overrides = {}, provider = {}, customRows = []) {
   const context = vm.createContext({state,specRowsFor:()=>rows,readCameraCustom:()=>[],
     resolvePromptTokens:text=>text.replace('[[运镜:镜头前推]]','镜头向前推进')});
   vm.runInContext(blocks.join('\n'),context);
+  return {context,model};
+}
+function adapter(...args) {
+  const {context,model} = modelContext(...args);
   return context.createStudioVideoAdapter(model);
 }
 function json(value) {return JSON.parse(JSON.stringify(value));}
 const item = (kind,url) => ({kind,url});
 const frameRefs = {firstFrame:[item('image','/media/open.png')],lastFrame:[item('image','/media/end.png')]};
+
+test('canvas video binds reversed image mentions to actual files in attachment order', async () => {
+  const {context,model} = modelContext('seedance-2.5-guanfang');
+  const names = ['Alpha','Beta'];
+  const images = names.map(name => ({dataset:{node:'image',nodeId:name}}));
+  const prompt = '使用@Beta的人物和@Alpha的服装';
+  const mentions = ['Beta','Alpha'].map(nodeId => {
+    const start = prompt.indexOf('@' + nodeId);
+    return {nodeId, type:'image', start, end:start + nodeId.length + 1};
+  });
+  const node = {dataset:{nodeId:'result',mediaPromptMentions:JSON.stringify(mentions)}};
+  Object.assign(context, {
+    window:{CanvasFlowConnections:{getEdges:() => names.map(source => ({source,target:'result'}))}},
+    $$:() => images, nodeImageHandles:node => ({previewAsset:node.dataset.nodeId}),
+    fetchAssetData:async asset => 'https://media.invalid/' + asset.toLowerCase() + '.png',
+    activeReferences:() => [], roleInputsForGeneration:() => [],
+  });
+  const slots = new Map();
+  const photos = await context.collectVideoReferenceImages(node,'image2video',slots);
+  const text = context.promptWithMediaReferences(node,prompt,false,slots);
+  const a = context.createStudioVideoAdapter(model);
+  const settings = a.normalize({referenceMode:'image2video'});
+  const refs = {[a.references(settings).find(s => s.kinds.includes('image')).key]:photos.map(url => item('image',url))};
+  const result = {prompt:text, ...a.payload(settings,refs,text)};
+  assert.equal(result.prompt,'使用图片 2的人物和图片 1的服装');
+  assert.deepEqual(json(result.referenceImages),['https://media.invalid/alpha.png','https://media.invalid/beta.png']);
+  assert.deepEqual(json(context.boundMediaRequirements(node,slots)),{image:2});
+  slots.clear();
+  await context.collectVideoReferenceImages(node,'singleImage2video',slots);
+  assert.throws(() => context.promptWithMediaReferences(node,prompt,false,slots), /@Beta/);
+});
+
+test('element replacement preserves 30 ordered images and uses the editing mode on Seedance', () => {
+  const {context,model} = modelContext('seedance-2.5-guanfang');
+  const plan = context.elementVideoPlan(model,'replace');
+  assert.equal(plan.settings.referenceMode,'videoEdit2video');
+  assert.deepEqual([plan.minVideoSeconds,plan.maxVideoSeconds],[2,30]);
+  const images = Array.from({length:30}, (_,i) => item('image','/media/' + i + '.png'));
+  const refs = {[plan.image.key]:images,[plan.video.key]:[item('video','https://example.org/clip.mp4')]};
+  assert.equal(plan.adapter.validate(plan.settings,refs,'用@图片30替换@视频1的主体'),'');
+  const body = plan.adapter.payload(plan.settings,refs,'替换');
+  assert.deepEqual(json(body.referenceImages), images.map(image => image.url));
+  assert.deepEqual(json(body.sourceVideos), ['https://example.org/clip.mp4']);
+  assert.equal(context.elementVideoPlan(model,'motion').settings.referenceMode,'mixed2video');
+});
+
+test('element editor routes dedicated and reference-only models by actual media slots', () => {
+  for (const [name, supported, unsupported] of [
+    ['kling-motion-control-v3','motion','replace'], ['wan2.2-animate-mix','replace','motion'],
+  ]) {
+    const {context,model} = modelContext(name);
+    const plan = context.elementVideoPlan(model,supported);
+    assert.equal(plan.image.max,1);
+    assert.deepEqual([plan.minVideoSeconds,plan.maxVideoSeconds], name === 'kling-motion-control-v3' ? [3,30] : [null,null]);
+    assert.equal(context.elementVideoPlan(model,unsupported),null);
+  }
+  for (const name of ['video-enhance','kling-avatar-image2video']) {
+    const {context,model} = modelContext(name);
+    assert.equal(context.elementVideoPlan(model,'replace'),null);
+  }
+});
 
 test('Seedance frame order, motion expansion and required inputs agree with the video node',()=>{
   const a=adapter('seedance-2.5-guanfang');
@@ -116,14 +181,23 @@ test('Wan mixed references accept all declared slots without relaxing first/last
   assert.match(tool.validate(opts, {}, ''), /视频/);
 });
 
-test('workflow provider resolution, duration limits and allowed reference modes drive the form',()=>{
+test('all 27 clip lengths survive workflow resolution, mode, and catalog restrictions',()=>{
   const a=adapter('workflow',{videoProfile:'sanyuan-video'},{apiReferenceModes:['text2video','image2video','mixed2video','audio2video'],
     max_image:2,max_audio:1,max_video:0,durationOptions:[5,10,15],maxByResolution:{'1080P横':10},
     resolutions:['720P横','1080P横'],defaultResolution:'720P横'});
   const s=a.normalize({resolution:'1080P横',duration:'15',referenceMode:'frames2video'});
   assert.equal(s.referenceMode,'text2video');
-  assert.ok(+s.duration<=10);
-  assert.deepEqual(json(a.fieldsFor(s).find(f=>f.key==='duration').options.map(o=>o.value)),['5','10']);
+  assert.equal(s.duration, '15');
+  const duration = a.fieldsFor(s).find(field => field.key === 'duration');
+  assert.deepEqual([duration.inputType, duration.min, duration.max, duration.step], ['number', 4, 30, 1]);
+  for (const resolution of ['720P横', '1080P横']) {
+    for (let seconds = 4; seconds <= 30; seconds++) {
+      const settings = a.normalize({...s, resolution, duration:seconds + ' 秒'});
+      assert.equal(settings.duration, String(seconds));
+      assert.equal(a.payload(settings,{},'拍摄').generationSettings.duration, String(seconds));
+      assert.equal(a.restoreLegacy({generationSettings:{duration:seconds + ' 秒'}}).settings.duration, String(seconds));
+    }
+  }
   assert.deepEqual(json(a.references({...s,referenceMode:'mixed2video'}).map(slot=>slot.kinds[0])),['image','audio']);
 });
 test('legacy protocols offer first/last frames only when the adapter sends both to the upstream',()=>{
@@ -134,10 +208,10 @@ test('legacy protocols offer first/last frames only when the adapter sends both 
   }
 });
 
-test('free duration supports fractions, while random seeds obey canvas integer bounds',()=>{
+test('duration is restored to whole seconds and seeds obey canvas integer bounds',()=>{
   const editor=adapter('vidu-jieshuoman'), settings=editor.normalize({duration:'16.75'});
-  assert.equal(settings.duration,'16.75');
-  assert.equal(editor.fieldsFor(settings).find(f=>f.key==='duration').step,.01);
+  assert.equal(settings.duration,'17');
+  assert.equal(editor.fieldsFor(settings).find(f=>f.key==='duration').step,1);
   const legacy=adapter('basic',{videoProtocol:'kling'}), seed=legacy.normalize({seed:'1000000000'});
   assert.match(legacy.validate(seed,{},'拍摄'),/种子/);
   assert.equal(legacy.validate({...seed,seed:'0'}, {},'拍摄'),'');

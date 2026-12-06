@@ -317,6 +317,35 @@ class LocalAppTest(unittest.TestCase):
             transport.assert_not_called()
             lookup.assert_not_called()
 
+    def test_replacement_history_exposes_only_matching_workspace_outputs(self):
+        space = self.api('/api/workspaces', 'POST', {'name': 'Replacement history'})[1]['workspace']['id']
+        other = self.api('/api/workspaces', 'POST', {'name': 'Separate workspace'})[1]['workspace']['id']
+        base = {'workspaceId': space, 'userId': server.LOCAL_ID, 'status': 'completed',
+                'sourceAudios': ['private-input'], 'studioDraft': {'prompt': 'draft'}}
+        server.append_job({**base, 'id': 'legacy-video', 'videoUrl': '/media/movie.mp4'})
+        server.append_job({**base, 'id': 'ready-audio', 'kind': 'audio', 'audioUrl': '/media/sound.wav',
+                           'audioData': 'redundant-output'})
+        server.append_job({**base, 'id': 'legacy-audio', 'kind': 'audio', 'audioData': 'data:audio/wav;base64,AA=='})
+        server.append_job({**base, 'id': 'running-audio', 'kind': 'audio', 'status': 'running'})
+        server.append_job({**base, 'id': 'other-audio', 'kind': 'audio', 'workspaceId': other})
+
+        def results(kind, offset=0, limit=10):
+            url = f'/api/jobs?view=media-results&kind={kind}&status=completed&offset={offset}&limit={limit}'
+            status, body = self.api(url, headers={'X-Workspace-Id': space})
+            self.assertEqual(status, 200)
+            return body
+
+        audio = results('audio', limit=1)
+        self.assertEqual(audio['total'], 2)
+        rows = {row['id']: row for row in audio['jobs'] + results('audio', offset=1)['jobs']}
+        self.assertEqual(rows['ready-audio']['audioUrl'], '/media/sound.wav')
+        self.assertEqual(rows['legacy-audio']['audioData'], 'data:audio/wav;base64,AA==')
+        self.assertNotIn('audioData', rows['ready-audio'])
+        self.assertNotIn('studioDraft', rows['ready-audio'])
+        self.assertNotIn('sourceAudios', rows['ready-audio'])
+        video = results('video')['jobs']
+        self.assertEqual([(row['kind'], row['videoUrl']) for row in video], [('video', '/media/movie.mp4')])
+
     def test_studio_submission_can_be_loaded_from_workspace_history(self):
         saved = {'prompt': '原始镜头描述', 'settings': {'referenceMode': 'frames2video', 'duration': '5'},
                  'refs': {'firstFrame': [{'url':'https://fixture.invalid/first.jpg','kind':'image','name':'首帧'}],
@@ -470,6 +499,40 @@ class LocalAppTest(unittest.TestCase):
         self.assertEqual(status, 400)
         saved = next(s for s in self.api('/api/agent/skills')[1]['skills'] if s['id'] == skill['id'])
         self.assertEqual(saved['files'][1]['content'], 'Camera reference\r\n')
+
+    def test_agent_project_lookup_scopes_same_names_and_context_to_accessible_workspace(self):
+        rows = [{'id':i,'ownerId':owner,'workspaceId':wid,'projectName':'同名画布','shared':shared}
+                for i,owner,wid,shared in [('mine','alice','w',False),('shared','bob','w',True),
+                                           ('hidden','bob','w',False),('elsewhere','alice','z',True)]]
+        with patch.object(server,'read_projects',return_value=rows),patch.object(server,'workspace_id_set',return_value={'w','z'}):
+            ctx = {'canvas':server.agent.WorkingCanvas({'projectId':'mine'}), 'current_workspace_id':'w',
+                   'project_directory':lambda:server.agent_project_directory('alice','w'),
+                   'list_models':lambda:[{'usages':['text','image']}, {'usages':['text']}]}
+            lookup = lambda name,args:server.agent.execute_tool(name,args,ctx)[0]
+            found = lookup('list_canvas_projects',{'query':'同名'})
+            self.assertEqual([p['id'] for p in found['projects']],['mine','shared'])
+            self.assertFalse(found['projects'][1]['canEdit'])
+            context = lookup('get_project_context',{})
+            self.assertEqual(context['project']['id'],'mine')
+            self.assertEqual(context['configuredModels'],{'text':2,'image':1,'video':0,'audio':0})
+            self.assertFalse(context['filmConnected'])
+            for invalid in ['同名画布','hidden','elsewhere']:
+                with self.assertRaises(server.agent.ToolError): lookup('open_canvas_project',{'projectId':invalid})
+            self.assertTrue(lookup('open_canvas_project',{'projectId':'mine'})['alreadyCurrent'])
+            self.assertEqual(lookup('open_canvas_project',{'projectId':'shared'})['openProject']['workspaceId'],'w')
+
+    def test_canvas_agent_auto_routes_and_can_read_each_specialist_without_selecting_a_skill(self):
+        ctx = server.build_agent_ctx({'id':'local-agent'}, {'nodes':[], 'edges':[]}, {})
+        instructions = server.canvas_agent_system_prompt(ctx)
+        index = server.agent._tool_list_skills({}, ctx, [])['skills']
+        self.assertTrue(set(server.CREATION_SKILL_IDS).issubset({s['id'] for s in index}))
+        for skill_id in server.CREATION_SKILL_IDS:
+            row = server.agent._tool_list_skills({'skillId':skill_id}, ctx, [])['skills'][0]
+            self.assertEqual(row['source'], 'builtin')
+            self.assertEqual(row['prompt'], row['files'][0]['content'])
+            self.assertIn(row['prompt'] if skill_id == 'canvasflow-use' else skill_id, instructions)
+            changed = server.agent._tool_update_skill({'skillId':skill_id,'name':'changed'}, ctx, [])
+            self.assertFalse(changed['ok'])
 
     def test_agent_skill_patch_preserves_files_identity_and_metadata(self):
         payload = {'name':'Agent patch audit', 'description':'Original', 'prompt':'Combined instructions',
@@ -668,7 +731,7 @@ class LocalAppTest(unittest.TestCase):
 
     def test_role_styling_and_references_survive_single_record_writes(self):
         path = '/api/preset-roles/record?scope=mine'
-        official = {'id': 'libtv-local-fixture', 'name': '模板', 'value': '原设定'}
+        official = {'id': 'preset-local-fixture', 'name': '模板', 'value': '原设定'}
         self.assertEqual(self.api('/api/preset-roles?scope=global', 'PUT', {'overrides': {official['id']: official}})[0], 200)
         self.assertEqual(self.api(path, 'PUT', {'id': official['id'], 'record': official})[0], 409)
         blob = server.save_media_blob(b'role reference', 'image/png', 'role.png', server.LOCAL_ID)
@@ -757,7 +820,7 @@ class LocalAppTest(unittest.TestCase):
         key = 'features.marks.customImage'
         role = {'id': 'char-render-state', 'name': '造型版本', 'images': ['', output['url'], '', ''],
                 'styling': {'version': 1, 'controls': {key: mark['url']}, 'sourceImages':
-                            ['_libtv_roles/web/001-1.jpg', source['url'], '', ''],
+                            ['_legacy_roles/web/001-1.jpg', source['url'], '', ''],
                             'renderedSlots': [False, 1, 1, 3, 9], 'halfPreviewOnly': True}}
         self.assertEqual(self.api(path, 'PUT', {'id': role['id'], 'record': role})[0], 200)
         stored = next(r for r in self.api('/api/preset-roles')[1]['mine']['custom'] if r['id'] == role['id'])
@@ -845,7 +908,7 @@ class LocalAppTest(unittest.TestCase):
 
     def test_role_library_images_and_saved_legacy_urls(self):
         expected = (server.ROOT / 'role-library/web/001-1.jpg').read_bytes()
-        for prefix in ('role-library', '_libtv_roles'):
+        for prefix in ('role-library', '_legacy_roles'):
             with self.subTest(prefix=prefix):
                 with self.client.open(self.base + '/' + prefix + '/web/001-1.jpg', timeout=10) as response:
                     self.assertEqual(response.status, 200)
@@ -891,6 +954,27 @@ class LocalAppTest(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(skill['prompt'], prompt)
         self.assertNotIn('onclick', server.sanitize_rich_text('<p onclick="bad()">' + prompt + '</p>'))
+
+    def test_film_guidance_prompt_edits_persist_without_overwriting_other_categories(self):
+        path = '/api/dock-prompts'
+        store = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'dock-prompts.json'
+        self.enterContext(patch.object(server, 'DOCK_PROMPTS_FILE', store))
+        self.enterContext(patch.object(server, '_DOCK_PROMPTS_CACHE', {'value': None}))
+
+        def edit(edits):
+            return self.api(path, 'PUT', {'partial': True, 'prompts': {'filmGuidance': edits}})[0]
+
+        palette = 'palette:palette-user-id'
+        aperture = 'camera:aperture:f/1.4'
+        with ThreadPoolExecutor(max_workers=2) as editors:
+            self.assertEqual(list(editors.map(edit, ({palette: '海蓝色'}, {aperture: '柔焦'}))), [200, 200])
+        server._DOCK_PROMPTS_CACHE['value'] = None
+        table = self.api(path)[1]['prompts']['filmGuidance']
+        self.assertEqual(table[palette], {'prompt': '海蓝色', 'custom': True})
+        self.assertEqual(table[aperture]['prompt'], '柔焦')
+        self.assertEqual(edit({'camera:unknown:a': '错误类型', aperture: '覆盖'}), 400)
+        self.assertEqual(edit({palette: ''}), 200)
+        self.assertEqual(self.api(path)[1]['prompts']['filmGuidance'], {aperture: table[aperture]})
 
     def test_role_prompt_edits_persist_and_reset_only_selected_entries(self):
         path = '/api/dock-prompts'
@@ -994,6 +1078,161 @@ class LocalAppTest(unittest.TestCase):
         self.assertTrue(audio.startswith('data:audio/'))
         self.assertEqual(request.call_args.args[1]['input'], prompt)
         self.assertEqual(server.sanitize_audio_spec({'lyrics': prompt})['lyrics'], prompt)
+
+    def test_audio_composer_modes_follow_the_configured_endpoint(self):
+        models = [
+            ({'model':'seed-audio-1.0'}, ['speech']),
+            ({'model':'whisper-1'}, []),
+            ({'model':'suno-v6', 'requestProfile':'media-generate'}, ['music']),
+            ({'model':'suno-v6'}, []),
+            ({'model':'eleven_text_to_sound_v2','baseUrl':'https://api.elevenlabs.io/v1'}, ['sound-effect']),
+            ({'model':'eleven_v3','baseUrl':'https://api.elevenlabs.io/v1'}, ['speech','voice-design']),
+            ({'model':'minimax-voice-design','baseUrl':'https://api.minimax.io/v1'}, ['voice-design']),
+            ({'model':'speech-2.8-hd','baseUrl':'https://api.minimax.io/v1'}, ['speech','voice-design']),
+        ]
+        for entry, modes in models:
+            with self.subTest(entry=entry):
+                self.assertEqual(server.audio_workflow_capabilities(entry)['modes'], modes)
+        ordinary = {'id':'speech', 'model':'tts-1', 'usages':['audio'], 'enabled':True}
+        with patch.object(server, 'visible_ai_models', return_value=[ordinary]), patch.object(server, 'open_generation_charge') as billed:
+            job, failure = server.create_audio_job({'id':'local-device'}, {'modelId':'speech','text':'rain','mode':'sound-effect',
+                'audioComposer':{'mode':'sound-effect'}})
+            self.assertIsNone(job)
+            self.assertIn('不支持音效', failure['message'])
+            billed.assert_not_called()
+
+    def test_music_node_sends_full_lyrics_and_the_selected_generation_mode(self):
+        entry = {'id':'newapi-lk888-audio', 'model':'suno-v6', 'requestProfile':'media-generate',
+                 'baseUrl':'https://music.invalid/v1','authMode':'none'}
+        schema = {p['name']:p for p in server.upstream_contract(entry)['params']}
+        lines = '长歌词\n' * 2000
+        for form, raw_prompt, expected_mode in [('lyrics', lines, 'song'), ('instrumental', '海浪', 'instrumental')]:
+            incoming = {'text':raw_prompt, 'mode':'music','spec':{'lyrics':'旧歌词','make_instrumental':'song'},
+                        'audioComposer':{'mode':'music','inputType':form,'styleTags':['钢琴','轻快']}}
+            ready = server.prepare_audio_composition('local-device', entry, incoming)
+            with patch.object(server, 'media_model_schema', return_value=schema), \
+                 patch.object(server, 'request_json_candidates', return_value=({'data':{'task_id':'upstream'}},'',None)) as upstream:
+                _, error = server.submit_audio_media_generate(entry,ready['text'],spec=ready['spec'],composer=ready['audioComposer'])
+            self.assertIsNone(error)
+            body = upstream.call_args.args[1]
+            self.assertIn('钢琴、轻快',body['prompt'])
+            self.assertEqual(body['params']['make_instrumental'],expected_mode)
+            if form == 'lyrics':
+                self.assertEqual(body['params']['lyrics'], lines.strip())
+                self.assertNotIn('长歌词',body['prompt'])
+            else:
+                self.assertNotIn('lyrics',body['params'])
+                self.assertIn('海浪',body['prompt'])
+
+    def test_music_composer_uses_model_specific_forms_and_lyric_sections(self):
+        entry = {'model':'mureka-8', 'requestProfile':'openai-audio-generation'}
+        music = server.audio_workflow_capabilities(entry)['music']
+        self.assertEqual((music['lyrics'], music['instrumental'], music['singingVoice'], music['maxSelected']), (True, True, True, 5))
+        composer = {'mode':'music', 'inputType':'lyrics', 'styleTags':['Piano','Jazz']}
+        payload = {'mode':'music', 'text':'【主歌】 清晨 [Chorus] 歌唱', 'audioComposer':composer}
+        result = server.prepare_audio_composition('local-device', entry, payload)
+        self.assertEqual(result['spec']['lyrics'], '[Verse]\n清晨\n[Chorus]\n歌唱')
+        self.assertEqual(result['audioComposer']['styleTags'], ['Piano','Jazz'])
+        with self.assertRaisesRegex(ValueError, '最多选择 5'):
+            server.prepare_audio_composition('local-device', entry, {**payload,'audioComposer':{**composer,'styleTags':['a','b','c','d','e','f']}})
+        with self.assertRaisesRegex(ValueError, '字数限制'):
+            server.prepare_audio_composition('local-device', entry, {**payload,'text':'音'*5001})
+        other = {**entry, 'model':'mureka-9'}
+        music = server.audio_workflow_capabilities(other)['music']
+        self.assertFalse(music['lyrics'])
+        self.assertFalse(music['singingVoice'])
+        with self.assertRaisesRegex(ValueError, '歌词输入'):
+            server.prepare_audio_composition('local-device', other, payload)
+
+    def test_audio_node_speech_instructions_are_not_read_aloud(self):
+        model = {'id':'speech','model':'gpt-4o-mini-tts'}
+        ready = server.prepare_audio_composition('local-device',model,{'text':'Hello','mode':'speech','audioComposer':
+            {'mode':'speech','language':'en','expression':'soft','voice':'coral'}})
+        self.assertEqual(ready['text'],'Hello')
+        self.assertEqual(ready['voice'],'coral')
+        self.assertIn('柔和',ready['spec']['instructions'])
+        with self.assertRaisesRegex(ValueError,'不接收参考'):
+            server.prepare_audio_composition('local-device',model,{'text':'Hello','mode':'speech','sourceAudios':['example'],
+                'audioComposer':{'mode':'speech'}})
+
+    def test_speech_card_values_and_seed_speakers_reach_provider(self):
+        speakers = [{'id':name,'slot':index,'voiceUrl':f'https://audio.example/{name}.mp3'}
+                    for index,name in enumerate(['alice','bob'],1)]
+        model = {'model':'seed-audio-1.0','baseUrl':'https://audio.example/v1','apiKey':'fake'}
+        incoming = {'text':'{{Voice 2}}你好。{{Voice:alice}}下午好。{{Voice 2}}再见。','mode':'speech',
+                    'spec':{'expression':'丰富','language':'ja'},
+                    'audioComposer':{'mode':'speech','speakers':speakers,'expression':'丰富','language':'ja'}}
+        ready = server.prepare_audio_composition('local-device', model, incoming)
+        self.assertEqual(ready['text'], '{{Voice 1}}你好。{{Voice 2}}下午好。{{Voice 1}}再见。')
+        with patch.object(server,'request_bytes_candidates',return_value=(b'ID3', '', None)) as request:
+            server.call_audio_composer(model, ready['text'], job={}, composer=ready['audioComposer'], refs=[], spec=ready['spec'])
+        body = request.call_args.args[1]
+        self.assertEqual(body['speakers'], [{'voiceUrl':item['voiceUrl']} for item in reversed(speakers)])
+        self.assertEqual((body['expression'], body['language']), ('丰富', 'ja'))
+        with self.assertRaisesRegex(ValueError,'引用对应的音色'):
+            server.prepare_audio_composition('local-device', model, {**incoming, 'text':'你好'})
+        with self.assertRaisesRegex(ValueError,'已移除'):
+            server.prepare_audio_composition('local-device', model, {**incoming, 'text':'{{Voice 8}}你好'})
+        vocal = server.prepare_audio_composition('local-device', {'model':'vocal-v3'}, {
+            'text':'Hello','mode':'speech','spec':{'stability':0, 'language_boost':'English'},
+            'audioComposer':{'mode':'speech','expression':0,'language':'English'}})
+        self.assertEqual(vocal['spec'], {'stability':0,'language_boost':'English'})
+
+    def test_minimax_speech_controls_use_native_voice_fields(self):
+        model = {'model':'speech-2.8-hd','baseUrl':'https://api.minimax.io','apiKey':'fake'}
+        spec = {'language':'zh-HK','expression':'平静','voice_setting_speed':1.25,'voice_setting_vol':4,
+                'voice_setting_pitch':3,'voice_modify_pitch':-20,'voice_modify_intensity':16,
+                'voice_modify_timbre':18,'voice_modify_sound_effects':'robotic'}
+        with patch.object(server,'minimax_voice_request',return_value={'data':{'audio':'49443300'}}) as upstream:
+            server.call_tts(model,'你好',voice='female-shaonv',spec=spec)
+        body = upstream.call_args.args[2]
+        self.assertEqual(body['voice_setting'],{'voice_id':'female-shaonv','speed':1.25,'vol':4,'pitch':3,'emotion':'calm'})
+        self.assertEqual(body['language_boost'],'Chinese,Yue')
+        self.assertEqual(body['voice_modify'], {'pitch':-20,'intensity':16,'timbre':18,'sound_effects':'robotic'})
+
+    def test_sound_effect_node_calls_native_sound_endpoint(self):
+        entry = {'model':'eleven_text_to_sound_v2','baseUrl':'https://api.elevenlabs.io/v1','apiKey':'fake'}
+        with patch.object(server, 'request_bytes_candidates',return_value=(b'ID3' + bytes(24),'',None)) as upstream:
+            audio, error = server.call_audio_composer(entry,'rain',job={},composer={'mode':'sound-effect'},refs=[],
+                mode='sound-effect',spec={'loop':False,'duration_seconds':3,'voice_id':'stale'})
+        self.assertIsNone(error)
+        self.assertTrue(audio.startswith('data:audio/'))
+        self.assertEqual(upstream.call_args.args[:2], (['https://api.elevenlabs.io/v1/sound-generation'],
+            {'text':'rain','model_id':'eleven_text_to_sound_v2','duration_seconds':3,'loop':False}))
+
+    def test_native_design_and_clone_return_the_actual_provider_preview(self):
+        entry = {'id':'speech','model':'speech-2.8-hd','baseUrl':'https://api.minimax.io/v1','apiKey':'fake'}
+        sample = b'ID3' + bytes(24)
+        description = 'A warm, patient voice with a slow and steady cadence.'
+        with patch.object(server,'http_json_request',return_value=(200,{'voice_id':'v1','trial_audio':sample.hex(),'base_resp':{'status_code':0}},None)) as generated:
+            job = {}
+            audio, error = server.call_audio_composer(entry,description,job=job,composer={'voiceDesignMode':'text'},refs=[],mode='voice-design')
+        self.assertIsNone(error)
+        self.assertEqual(server.decode_data_uri(audio)[1], sample)
+        self.assertEqual(job['roleVoiceProfile']['voice'],'v1')
+        self.assertEqual(generated.call_args.args[1]['prompt'],description)
+        self.assertNotEqual(generated.call_args.args[1]['preview_text'],description)
+        with self.assertRaisesRegex(ValueError,'一段'):
+            server.prepare_audio_composition('local-device',entry,{'mode':'voice-design','audioComposer':{'mode':'voice-design','voiceDesignMode':'clone'}})
+        ref = 'data:audio/mpeg;base64,' + base64.b64encode(sample).decode()
+        with patch.object(server,'http_body_request',return_value=(200,{'file':{'file_id':314}},None)) as upload, \
+             patch.object(server,'http_json_request',return_value=(200,{'demo_audio':'https://sample.invalid/demo.mp3','base_resp':{'status_code':0}},None)) as clone:
+            job = {}
+            audio, error = server.call_audio_composer(entry,'',job=job,composer={'voiceDesignMode':'clone','removeNoise':True},refs=[ref],mode='voice-design')
+        self.assertIsNone(error)
+        self.assertIn(sample,upload.call_args.args[1])
+        self.assertEqual(clone.call_args.args[1]['file_id'],314)
+        self.assertIs(clone.call_args.args[1]['need_noise_reduction'],True)
+        self.assertEqual(clone.call_args.args[1]['voice_id'],job['roleVoiceProfile']['voice'])
+        self.assertEqual(audio,'https://sample.invalid/demo.mp3')
+        eleven = {'id':'eleven', 'model':'eleven_v3', 'baseUrl':'https://api.elevenlabs.io/v1', 'apiKey':'fake'}
+        self.assertTrue(all(server.audio_workflow_capabilities(m)['cloneDenoise'] for m in [entry,eleven]))
+        for reduce in (True,False):
+            with patch.object(server,'http_body_request',return_value=(200,{'voice_id':'cloned'},None)) as upload, \
+                    patch.object(server,'call_tts',return_value=('audio',None)):
+                server.call_audio_composer(eleven,'',job={'id':'fixture'},composer={'voiceDesignMode':'clone','removeNoise':reduce},
+                                           refs=[ref],mode='voice-design')
+            self.assertIn(b'name="remove_background_noise"\r\n\r\n' + str(reduce).lower().encode() + b'\r\n', upload.call_args.args[1])
 
     def test_review_references_survive_materialization_and_second_save(self):
         png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=='
@@ -1315,7 +1554,10 @@ class LocalAppTest(unittest.TestCase):
             self.assertIsNone(server.request_bytes_candidates(['https://provider.example/v1/audio/speech'], {'input':'test'})[2])
             self.assertIsNone(server.request_bytes_candidates(['https://provider.example/v1/audio/speech'],
                              {'input':'test'},headers={'User-Agent':'SpeechAdapter/1.0'})[2])
-        self.assertEqual(headers, ['CanvasFlow/1.0', 'CanvasFlow/1.0', 'SpecificAdapter/2.0', 'CanvasFlow/1.0', 'SpeechAdapter/1.0'])
+            stream_entry = {'baseUrl': 'https://provider.example/v1', 'authMode': 'none', 'model': 'fixture'}
+            self.assertIsNone(server.agent_open_stream(stream_entry, [], [], 1)[2])
+        self.assertEqual(headers, ['CanvasFlow/1.0', 'CanvasFlow/1.0', 'SpecificAdapter/2.0',
+                                   'CanvasFlow/1.0', 'SpeechAdapter/1.0', 'CanvasFlow/1.0'])
 
     def test_deleting_only_project_leaves_workspace_empty_and_late_save_cannot_restore_it(self):
         status,result=self.api('/api/workspaces','POST',{'name':'Last project deletion acceptance'})

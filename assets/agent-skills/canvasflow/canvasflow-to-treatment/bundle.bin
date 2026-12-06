@@ -1,0 +1,17 @@
+{
+  "templateUuid": "canvasflow-to-treatment",
+  "name": "导演阐述与提案",
+  "description": "把创意简报、参考图和分镜整理成可展示的导演提案。",
+  "ownerName": "CanvasFlow",
+  "version": "1",
+  "useScenario": "把创意简报、参考图和分镜整理成可展示的导演提案。",
+  "outputContent": "含可翻页演示和本地素材的提案 ZIP。",
+  "primarySkillFilePath": "SKILL.md",
+  "files": [
+    {
+      "path": "SKILL.md",
+      "content": "# 导演阐述与提案\n从 brief、目标受众、投放场景、时长、品牌限制及已有参考出发。先提炼创意命题和观众体验，再安排拍摄手法、人物和美术设定、色彩光影、关键镜头、声音与节奏以及执行方案。让每一页回答一个具体的创作决策。\n默认做成 16:9 的分页提案，把已有参考映射到对应页。参考来源要清楚，待生成的图保留说明。需要新图时按画布创作流程选择已连接的模型生成，通过实际产物核对。调用 export_treatment({title,studio,slides:[{title,text,mediaNodeIds}]})，按页引用已在画布上的图片节点，保持原有顺序。工具打包带键盘翻页的 index.html 和实际素材为 ZIP；成功后用户能从工具卡下载。需要改稿时按用户要求改相应页并导出新版本。只交付了画布文本时明确标作草稿；需要 PDF、PPTX 时查对应导出器并说明实际格式。"
+    }
+  ],
+  "inputType": "提供创意简报、目标受众、参考图和提案要求。"
+}

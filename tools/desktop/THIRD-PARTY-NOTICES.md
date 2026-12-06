@@ -31,3 +31,6 @@ Keeping this notice alone is not completion of that release obligation.
 
 CanvasFlow's proprietary application code is distributed in protected form. Protection does not change any
 third-party license, prevent inspection of local data, or guarantee resistance to reverse engineering.
+
+The Windows installer extracts its application files with 7-Zip 24.09 by Igor Pavlov.
+Its license notices ship in resources/licenses/7zip. The corresponding source is available at https://www.7-zip.org/a/7z2409-src.7z.

@@ -62,20 +62,88 @@ async function verifyVisibilityToggle(page) {
   await checkExpanded(true);
 }
 
+async function openGraph(page, project) {
+  await page.route(/^https?:/, route => route.abort());
+  await page.addInitScript(data => {
+    localStorage.setItem('canvasflow-projects', JSON.stringify([data]));
+  }, project);
+  const url = pathToFileURL(path.join(root, 'index.html'));
+  url.searchParams.set('project', project.id);
+  await page.goto(url.href);
+}
+
+async function verifyGroupPan(browser) {
+  const page = await browser.newPage({ viewport: { width: 1400, height: 850 }, reducedMotion: 'reduce' });
+  try {
+    await openGraph(page, {
+      ...graph, zoom: 0.45,
+      nodes: [
+        { id: 'one', type: 'prompt', left: 900, top: 700, groupId: 'storyboard' },
+        { id: 'two', type: 'prompt', left: 1650, top: 700, groupId: 'storyboard' }
+      ],
+      groups: [{ id: 'storyboard', name: '分镜' }]
+    });
+    const frame = page.locator('.group-frame[data-group-id="storyboard"]');
+    const members = page.locator('.flow-node[data-group-id="storyboard"]');
+    await frame.waitFor();
+    const positions = () => members.evaluateAll(nodes => nodes.map(n => [parseFloat(n.style.left), parseFloat(n.style.top)]));
+    async function gapPoint() {
+      const first = await members.nth(0).boundingBox();
+      const second = await members.nth(1).boundingBox();
+      const x = Math.round((first.x + first.width + second.x) / 2);
+      const y = Math.round(first.y + first.height / 2);
+      assert.ok(await frame.evaluate((el, [x, y]) => document.elementFromPoint(x, y) === el, [x, y]), 'start in the group background');
+      return {x, y};
+    }
+    async function drag({x, y}) {
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 48, y + 24, { steps: 5 });
+      await page.mouse.up();
+    }
+    async function pan(point) {
+      const start = await snapshot(page);
+      const before = await positions();
+      await page.keyboard.down('Space');
+      await drag(point);
+      await page.keyboard.up('Space');
+      const end = await snapshot(page);
+      closeTo(end.panX - start.panX, 48, 0.01, 'group hand drag pans horizontally');
+      closeTo(end.panY - start.panY, 24, 0.01, 'group hand drag pans vertically');
+      assert.deepEqual(await positions(), before, 'hand drag preserves group members');
+    }
+    await pan(await gapPoint());
+    assert.ok(!(await frame.getAttribute('class')).includes('is-selected'), 'panning does not select a group');
+    const viewport = await snapshot(page);
+    const before = await positions();
+    await drag(await gapPoint());
+    const after = await positions();
+    const delta = after.map(([x, y], i) => [x - before[i][0], y - before[i][1]]);
+    assert.ok(delta[0][0] > 0 && delta[0][1] > 0, 'ordinary drag moves the group');
+    assert.deepEqual(delta[1], delta[0], 'group members move together');
+    assert.equal((await snapshot(page)).panX, viewport.panX);
+    assert.equal((await snapshot(page)).panY, viewport.panY);
+    await pan(await gapPoint());
+    for (const target of [frame.locator('.group-frame-name'), members.first().locator('.node-title')]) {
+      const box = await target.boundingBox();
+      const point = {x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2)};
+      assert.ok(await target.evaluate((el, {x, y}) => el.contains(document.elementFromPoint(x, y)), point));
+      await pan(point);
+    }
+    assert.ok((await frame.getAttribute('class')).includes('is-selected'), 'panning keeps group selection');
+  } finally {
+    await page.close();
+  }
+}
+
 async function verifyNavigation(browser, zoom) {
   const page = await browser.newPage({ viewport: { width: 1400, height: 850 }, reducedMotion: 'reduce' });
   try {
     // Exercise the real page, its pointer handlers and saving, with no backend or user data.
-    await page.route(/^https?:/, route => route.abort());
     // A large project still has off-screen nodes at the 10% zoom used for storyboards.
     const spread = zoom === 0.1 ? 5 : 1;
     const nodes = graph.nodes.map(node => ({ ...node, left: node.left * spread, top: node.top * spread }));
-    await page.addInitScript(project => {
-      localStorage.setItem('canvasflow-projects', JSON.stringify([project]));
-    }, { ...graph, nodes, zoom });
-    const url = pathToFileURL(path.join(root, 'index.html'));
-    url.searchParams.set('project', graph.id);
-    await page.goto(url.href);
+    await openGraph(page, { ...graph, nodes, zoom });
     await page.locator('#canvasStage [data-node-id="far"]').waitFor({ state: 'attached' });
     if (zoom === 1) await verifyVisibilityToggle(page);
     const start = await snapshot(page);
@@ -140,7 +208,8 @@ async function main() {
     '.runtime/openfilm-browser/chromium_headless_shell-1228/chrome-headless-shell-win64/chrome-headless-shell.exe') });
   try {
     for (const zoom of [0.1, 0.45, 1]) await verifyNavigation(browser, zoom);
-    console.log('Minimap visibility and navigation passed: mouse and keyboard toggle, reload, grab, drag, release, save and click-to-center.');
+    await verifyGroupPan(browser);
+    console.log('Minimap navigation, Space panning over groups, and ordinary group drag passed.');
   } finally {
     await browser.close();
   }

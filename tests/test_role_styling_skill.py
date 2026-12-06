@@ -37,9 +37,12 @@ class RoleStylingSkillTests(unittest.TestCase):
                 self.assertEqual(submit.call_args.kwargs['reference_images'], refs)
                 self.assertIn(payload['prompt'], prompt)
                 if skill_id:
-                    template = skill_id.removeprefix('libtv-')
-                    bundle = json.loads((server.PUBLIC_DIR / 'assets' / 'agent-skills' / 'libtv' /
+                    template = skill_id.removeprefix('catalog-')
+                    bundle = json.loads((server.PUBLIC_DIR / 'assets' / 'agent-skills' / 'catalog' /
                                          template / 'bundle.bin').read_text(encoding='utf-8'))
+                    restored, metadata = server.role_styling_prompt({'skillId':'archived-'+template}, payload['prompt'])
+                    self.assertEqual(restored, prompt)
+                    self.assertEqual(metadata['skillId'], skill_id)
                     self.assertEqual(job['roleStyling']['skillId'], skill_id)
                     self.assertEqual(job['roleStyling']['version'], bundle['version'])
                     for doc in bundle['files']:

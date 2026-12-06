@@ -53,6 +53,82 @@ class ProviderStorageTests(unittest.TestCase):
 
 
 class MediaPolicyTests(unittest.TestCase):
+    def test_agent_reports_tls_eof_according_to_transport_stage(self):
+        import ssl
+        from unittest.mock import Mock
+        from urllib.error import URLError
+        entry = {'model': 'mock', 'baseUrl': 'https://example.test', 'apiKey': 'offline-test'}
+        handshake = server.TLSHandshakeEOF('TLS 握手连续两次中断，本轮请求尚未发送。')
+        for problem, expected in ((handshake, '本轮请求尚未发送'), (ssl.SSLEOFError(), '无法确认服务商是否收到')):
+            with self.subTest(adapter='json', stage=expected), patch.object(server, 'open_http_url', side_effect=URLError(problem)) as send:
+                status, _, message = server.http_json_request('https://example.test/generate', {'prompt':'test'})
+                self.assertEqual(status, 0)
+                self.assertIn(expected, message)
+                self.assertNotIn('urlopen error', message)
+                send.assert_called_once()
+            with self.subTest(stage=expected), patch.object(server, 'open_http_url', side_effect=URLError(problem)) as send:
+                events = list(server.agent_chat_stream(entry, [], []))
+                self.assertEqual([kind for kind, _ in events], ['error'])
+                self.assertIn(expected, events[0][1])
+                send.assert_called_once()
+        response = Mock()
+        response.readline.side_effect = ssl.SSLEOFError()
+        with patch.object(server, 'open_http_url', return_value=response) as send:
+            self.assertEqual(list(server.agent_chat_stream(entry, [], [])), [('error', '读取模型流式响应中断：TLS 连接提前中断。')])
+            send.assert_called_once()
+            response.close.assert_called_once()
+
+    def test_agent_403_reports_provider_reason_or_gateway_page_without_retry(self):
+        import io
+        from urllib.error import HTTPError
+
+        key = 'synthetic-agent-test-value'
+        entry = {'model': 'mock', 'apiKey': key, 'baseUrl': 'https://example.test'}
+        sensitive = 'private-body-marker'
+        cases = [
+            ('application/json', json.dumps({'debug': sensitive * 500, 'error': {
+                'message': '模型权限不足 ' + key}}).encode(), '模型权限不足'),
+            ('text/html', b'<html>' + sensitive.encode() * 500, '拒绝访问的网页'),
+            ('text/plain', sensitive.encode() * 500, '访问被拒绝'),
+            ('application/json', json.dumps({'debug': sensitive * 5000,
+                                            'message': key}).encode(), '访问被拒绝'),
+        ]
+        for mime, body, expected in cases:
+            with self.subTest(mime=mime, size=len(body)):
+                err = HTTPError(entry['baseUrl'], 403, 'Forbidden', {'Content-Type': mime}, io.BytesIO(body))
+                with patch.object(server, 'open_http_url', side_effect=err) as send:
+                    events = list(server.agent_chat_stream(entry, [], []))
+                send.assert_called_once()
+                self.assertEqual([kind for kind, _ in events], ['error'])
+                message = events[0][1]
+                self.assertIn('HTTP 403', message)
+                self.assertIn(expected, message)
+                self.assertNotIn(sensitive, message)
+                self.assertNotIn(key, message)
+
+    def test_cloudflare_403_uses_explicit_codes_and_validated_ray_headers(self):
+        import io
+        from urllib.error import HTTPError
+
+        ray = '0123456789abcdef-ABC'
+        response_headers = {'server': 'cloudflare', 'cf-ray': ray, 'content-type': 'text/html'}
+        explicit = b'<html><span class="cf-error-code">1010</span>secret-body'
+        for label, headers, body, expected, missing in (
+            ('code', response_headers, explicit, ('1010', ray), ('secret-body',)),
+            ('origin html', response_headers, b'<html>order 1010 secret-body', (ray, 'Cloudflare'), ('1010', 'secret-body')),
+            ('bad ray', {**response_headers, 'cf-ray': ray + '!private'}, explicit, ('1010',), ('private', 'Ray ID')),
+            ('no CDN', {'content-type': 'text/html'}, explicit, ('拒绝访问',), ('Cloudflare', '1010')),
+            ('origin JSON', {**response_headers, 'content-type': 'application/json'},
+             b'{"message":"Group disabled"}', ('Group disabled', ray), ('浏览器签名',)),
+        ):
+            with self.subTest(label=label):
+                err = HTTPError('https://example.test', 403, 'Forbidden', headers, io.BytesIO(body))
+                message = server.read_provider_http_error(err, [])
+                for marker in expected:
+                    self.assertIn(marker, message)
+                for marker in missing:
+                    self.assertNotIn(marker, message)
+
     def test_provider_diagnostics_redact_before_storage_or_display(self):
         import io
         from urllib.error import HTTPError

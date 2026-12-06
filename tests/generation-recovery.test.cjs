@@ -40,6 +40,23 @@ test('queued audio is recovered with its durable file URL', async () => {
   assert.equal(f.applied[0][1].audioUrl, '/media/audio.wav');
 });
 
+test('manually replaced media survives old job discovery until a new submission takes ownership', async () => {
+  for (const [type, kind] of [['image','image'], ['model','video'], ['output','video'], ['audio','audio']]) {
+    const f = fixture();
+    f.node.dataset.node = type;
+    f.node.dataset.mediaReplaced = 'true';
+    f.job.kind = kind;
+    f.scope.state.jobBindings = [];
+    await f.scope.resumeGenerationJobs();
+    assert.equal(f.applied.length, 0);
+    assert.equal(f.scope.state.jobBindings.length, 0);
+    assert.equal(f.node.dataset.generationJobId, undefined);
+    assert.equal(await f.scope.prepareGenerationSubmission(f.scope.generationContext(f.node)), true);
+    assert.equal(f.node.dataset.mediaReplaced, undefined);
+    assert.equal(f.node.dataset.generationJobId, 'pending');
+  }
+});
+
 test('a recovered project copy reconnects an original pending job without submitting another generation', async () => {
   const f = fixture();
   f.scope.state.projectId='recovered-copy';
@@ -110,6 +127,7 @@ test('audio playback binding survives total loss of browser music cache', () => 
   f.scope.state.roleSnapshots = new Map();
   Object.assign(f.scope, {
     musicStorage: { get: () => null, set() {} }, demoMusic: [], updateMusicCount() {},
+    audioModeLabels: { speech:'配音旁白' },
     currentUser: () => ({ id: 'local' }), remember() {}, scheduleSave() {}, refreshQuickToolbarState() {},
     ensureAudioNodeControls() {}, refreshAudioButtons() {}, $$: () => [f.node], nodeLayerOf: () => 0, nodeLabelEl: () => null,
   });
@@ -136,7 +154,8 @@ test('generated image binds original file immediately; delayed asset registratio
   f.node.querySelector = () => preview;
   Object.assign(f.scope, {
     scheduleSave() {}, pushImageHistory: (...x) => history.push(x),
-    setMediaNodeImageUrl: (node, url) => { node.dataset.previewMedia = url; },
+    renderImageResultStack() {},
+    setMediaNodeImageUrl: (node, url) => { delete preview.dataset.previewData; node.dataset.previewMedia = url; },
     api: (_path, options) => { request = options; return new Promise(r => release = r); },
   });
   load(f.scope, ['applyGeneratedImage']);
@@ -145,4 +164,19 @@ test('generated image binds original file immediately; delayed asset registratio
   assert.equal(JSON.parse(request.body).mediaId, 'original.png'); assert.equal(request.headers['X-Workspace-Id'], 'workspace-a');
   f.scope.state.projectId = 'other'; release({ asset: { id: 'asset' } });
   await new Promise(r => setImmediate(r)); assert.equal(history.length, 0);
+});
+
+test('recovery appends a completed sibling once without replacing the chosen cover', async () => {
+  const f = fixture(), original = {url:'/media/first.png',name:'First',jobId:'first'};
+  Object.assign(f.node.dataset,{previewMedia:original.url,imageResults:JSON.stringify([original]),imageBatchAction:'append',generationJobId:'job',appliedGenerationJobId:'first'});
+  Object.assign(f.scope,{
+    scheduleSave() {}, renderImageResultStack() {}, pushImageHistory() {},
+    readImageResults: node=>JSON.parse(node.dataset.imageResults),
+    setMediaNodeImageUrl() { throw Error('appending may not change the cover'); },
+  });
+  load(f.scope,['applyGeneratedImage']);
+  await f.scope.resumeGenerationJobs();
+  await f.scope.resumeGenerationJobs();
+  assert.deepEqual(JSON.parse(f.node.dataset.imageResults).map(r=>r.jobId),['first','job']);
+  assert.equal(f.node.dataset.previewMedia,original.url);assert.equal(f.node.dataset.imageBatchAction,undefined);
 });

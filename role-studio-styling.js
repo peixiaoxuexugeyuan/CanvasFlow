@@ -53,8 +53,8 @@
   }
 
   const skillIds = {
-    '妆造复刻':'libtv-7efd8f0969b04bf391dc3589f8aebdc9',
-    '人设定制造型':'libtv-2247c88d1ecc496abdd7d8246eead1bb',
+    '妆造复刻':'catalog-7efd8f0969b04bf391dc3589f8aebdc9',
+    '人设定制造型':'catalog-2247c88d1ecc496abdd7d8246eead1bb',
   };
   function skillId(name) { return skillIds[name] || ''; }
   function skillTitle(name) {

@@ -1,0 +1,17 @@
+{
+  "templateUuid": "canvasflow-blender-live-action",
+  "name": "真人动作与 Blender 预演",
+  "description": "把角色、场景和动作拆成机位与调度，再将预演作为生成参考。",
+  "ownerName": "CanvasFlow",
+  "version": "1",
+  "useScenario": "把角色、场景和动作拆成机位与调度，再将预演作为生成参考。",
+  "outputContent": "动作节拍表、镜头调度和经验证可用的预演参考。",
+  "primarySkillFilePath": "SKILL.md",
+  "files": [
+    {
+      "path": "SKILL.md",
+      "content": "# 真人动作与 Blender 预演\n先读画布，锁定角色、场景、镜头和动作节拍。场景通常需要正反两个视角，主要角色准备正、侧、背视图。优先复用已有素材，缺少关键参考时用用户选择且支持参考的图片模型补齐。维持人物外观、空间轴线、道具朝向与比例。\n将动作整理为逐镜的入点、出点、秒数、走位、相机位置和运动，在当前画布找到导演节点或 create_node(type=director)，调用 previs_scene(schema/read) 核对原生操作，按 schema 用 apply 设置角色、机位、时长与动作，再 read 回读场景。需要实体建模时 inspect_blender 检查本机和工作区状态；可用时调用 model_with_blender，保留 jobId 并检查实际 GLB / BLEND 产物。按需要通过预演台真实导出动画。仅完成场景时明确交付为可编辑场景。\n在真实预演素材可用后，用 get_model 核对运动/视频和角色参考是否能同时输入，按该模型的约定提交。逐镜核实产物、对齐动作与画面连续性，再放入时间线。"
+    }
+  ],
+  "inputType": "提供剧情、角色和场景参考，说明动作与机位。"
+}

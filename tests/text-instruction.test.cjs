@@ -12,16 +12,101 @@ function walk(node) {
 }
 walk(acorn.parse(source, {ecmaVersion:'latest'}));
 
+test('a wired preset reaches text generation alone or together with dock instructions', async () => {
+  const input = {value:''}, body = {textContent:'', removeAttribute() {}};
+  const node = {querySelector:() => body};
+  const calls = [];
+  const scope = {
+    $: selector => selector === '#promptInput' ? input : selector === '#generateTextBtn' ? null : node,
+    generationContext:() => ({}), generationContextActive:() => true,
+    promptInput:input, collectUpstreamInputs:() => ({prompt:'保持人物一致'}),
+    canvasReferencePicker:null, collectImageReferenceImages:async () => [],
+    PROMPT_TOKEN_PATTERN:/\[\[(表情):([^\]]+)\]\]/g, emotionTokenText:() => '眼角含笑',
+    isStandaloneFile:() => false, sourceTextModelPlan:() => null, textModelId:() => 'text-test',
+    async api(path, options) { calls.push(JSON.parse(options.body).prompt); return {text:'生成的正文'}; },
+    loadI2tModels() {}, showToast() {}, remember() {}, scheduleSave() {},
+    syncPromptNodeTextState() {}, refreshQuickToolbarState() {},
+  };
+  vm.createContext(scope);
+  vm.runInContext(functions.resolvePromptTokens + '\n' + functions.generateTextIntoNode, scope);
+  for (const instruction of ['', '改写为分镜', '保持人物一致', '特写，[[表情:喜悦|2]]']) {
+    input.value = instruction;
+    await scope.generateTextIntoNode();
+  }
+  assert.deepEqual(calls, ['保持人物一致', '保持人物一致\n\n改写为分镜', '保持人物一致', '保持人物一致\n\n特写，眼角含笑']);
+  assert.equal(input.value, '特写，[[表情:喜悦|2]]');
+  assert.equal(body.textContent, '生成的正文');
+});
+
 test('character, script shot and emotion prompts retain long user content', () => {
   const long = '完整细节。'.repeat(3000) + '末尾标记';
-  const scope = { dockPromptCues: () => [long], EMOTION_CALM: {name:'平静',cues:[]}, EMOTION_WHEEL: [] };
+  const scope = { dockPromptCues: () => [long], EMOTION_CALM: {name:'平静',cues:[]}, EMOTION_WHEEL: [],
+    crypto: require('node:crypto'), SCRIPT_DURATION_MIN:5, SCRIPT_DURATION_MAX:15 };
   vm.createContext(scope);
-  vm.runInContext(['normalizeCharacter','scriptParseShots','emotionEntry','emotionPromptText'].map(key => functions[key]).join('\n'), scope);
+  vm.runInContext(['canonicalPresetRoleId','normalizeCharacter','scriptParseShots','emotionEntry','emotionPromptText'].map(key => functions[key]).join('\n'), scope);
   assert.equal(scope.normalizeCharacter({id:'role', value:long}).value, long);
-  assert.equal(scope.scriptParseShots(JSON.stringify({shots:[{description:long,dialogue:long,lighting:long,cameraMove:long}]}))[0].description, long);
-  assert.equal(scope.scriptParseShots(JSON.stringify({shots:[{description:long,dialogue:long}]}))[0].dialogue, long);
+  assert.equal(scope.scriptParseShots({shots:[{description:long,dialogue:long,lighting:long,cameraMove:long}]})[0].description, long);
+  assert.equal(scope.scriptParseShots({shots:[{description:long,dialogue:long}]})[0].dialogue, long);
   assert.equal(scope.emotionPromptText('calm',1), '@表情：'+long);
 });
+test('script generation uses upstream input and commits complete rows and matching reference assets atomically',async () => {
+  const attrs = new Map(), requests = [], undo = [];
+  const node = {dataset:{nodeId:'a'}, matches:()=>true, getAttribute:k=>attrs.get(k),
+    setAttribute:(k,v)=>attrs.set(k,v),removeAttribute:k=>attrs.delete(k)};
+  const img = {dataset:{nodeId:'ref'}};
+  const response = {style:'暖光',assets:[{kind:'character',name:'阿宁',desc:'短发',referenceImage:1}],
+    shots:[{description:'@阿宁 招手',duration:7,prompt:'静帧',videoPrompt:'推镜',dialogueLines:[{roleName:'阿宁',text:'你好'}]}]};
+  const scope = {
+    crypto: require('node:crypto'), scriptPanelCtx:null, SCRIPT_DURATION_MIN:5, SCRIPT_DURATION_MAX:15,
+    SCRIPT_DIALOGUE_TYPES:{line:'台词',narration:'旁白'}, window:{confirm:()=>true}, generationContext:()=>({}),
+    generationContextActive:()=>true, sourceTextModelPlan:()=>null, textModelId:()=>'local',
+    collectUpstreamInputs:()=>({prompt:'原剧本'}), collectImageReferenceImages:async (_,__,slots)=>{
+      slots.set('ref',{index:1}); return ['/media/ref.png']; },
+    $$:()=>[img], nodeLabel:()=>'角色设定图', nodeImageHandles:()=>({previewAsset:'',previewMedia:'/media/ref.png'}),
+    api:async (_,opts)=>{requests.push(JSON.parse(opts.body));return {text:JSON.stringify(response)};},
+    remember:()=>undo.push({...node.dataset}), scheduleSave(){},updateScriptShotCount(){},renderScriptSteps(){},showToast(){},syncScriptSubmit(){},
+  };
+  vm.createContext(scope);
+  const names = ['scriptRegenerate','scriptReadModelResult','scriptParseShots','scriptMergeGeneratedAssets','scriptAssets','scriptShots','scriptShotReady'];
+  vm.runInContext(names.map(key=>functions[key]).join('\n'),scope);
+  assert.equal(await scope.scriptRegenerate(node),true);
+  assert.equal(requests[0].modelId,'local'); assert.equal(requests[0].purpose,'script_storyboard');
+  assert.match(requests[0].prompt,/原剧本/); assert.match(requests[0].prompt,/参考图 1：角色设定图/);
+  assert.deepEqual(requests[0].referenceImages,['/media/ref.png']);
+  const [asset] = scope.scriptAssets(node), [shot] = scope.scriptShots(node);
+  assert.equal(shot.dialogueLines[0].roleId,asset.id); assert.equal(asset.sourceNodeId,'ref');
+  assert.equal(shot.videoPrompt,'推镜'); assert.equal(shot.duration,'7s'); assert.equal(undo.length,1);
+  const previous = node.dataset.shots;
+  response.shots.push({description:''});
+  assert.equal(await scope.scriptRegenerate(node),false);
+  assert.equal(node.dataset.shots,previous);
+  response.shots.pop();
+  let finish, started;
+  const sent = new Promise(resolve=>{started=resolve;});
+  scope.api = ()=>{started();return new Promise(resolve=>{finish=resolve;});};
+  const pending=scope.scriptRegenerate(node);
+  await sent;
+  assert.equal(await scope.scriptRegenerate(node),false);
+  node.dataset.scriptTheme='已修改';
+  finish({text:JSON.stringify(response)});
+  assert.equal(await pending,false);
+  assert.equal(node.dataset.shots,previous); assert.equal(undo.length,1); assert.equal(attrs.size,0);
+  scope.api = async ()=>({text:JSON.stringify(response)});
+  assert.equal(await scope.scriptRegenerate(node),true);
+  assert.equal(scope.scriptAssets(node)[0].id,asset.id);
+  const anotherNode = {dataset:{nodeId:'b'}};
+  scope.collectUpstreamInputs = () => ({prompt:''});
+  scope.collectImageReferenceImages = async () => [];
+  scope.api = async (_, opts) => {
+    assert.match(JSON.parse(opts.body).prompt, /已修改/);
+    scope.scriptPanelCtx = {node:anotherNode};
+    return {text:JSON.stringify({...response, shots:[{description:'只有输入框剧情'}]})};
+  };
+  assert.equal(await scope.scriptRegenerate(node), true);
+  assert.equal(scope.scriptShots(node)[0].description,'只有输入框剧情');
+  assert.equal(anotherNode.dataset.shots,undefined);
+});
+
 function fixture() {
   const listeners = {}, input = {value:'',dataset:{},addEventListener:(event,fn)=>listeners[event]=fn};
   const body = {textContent:'Generated body'};
@@ -29,7 +114,7 @@ function fixture() {
   let saves = 0, toolboxes = 0;
   const scope = {promptInput:input, state:{activeNodeId:'a',modelPrompt:'',isRestoring:false},
     $:selector=>selector==='#promptInput'?input:null, $$:()=>nodes,
-    syncPresetDescVisibility(){},renderPromptHighlight(){},promptValueSyncing:false,
+    syncPresetDescVisibility(){},syncScriptSubmit(){},renderPromptHighlight(){},promptValueSyncing:false,
     scheduleSave(){saves++;},lastPromptEmpty:false,syncVideoGenModeState(){},
     scheduleDockQuote(){},dispatchPromptInput(bubbles){listeners.input?.({detail:{reflectOnly:!bubbles}});},setDockPresetMode(){},bindAudioDock(){},
     setModelJobState(){},setModelNodeVideo(){},PROMPT_TOKEN_PATTERN:/unused/,deleteWholeTokens(){},

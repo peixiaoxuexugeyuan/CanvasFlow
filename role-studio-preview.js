@@ -454,7 +454,7 @@
     if (url.origin !== location.origin) return null;
     const base = new URL('.', document.baseURI).pathname;
     if (!url.pathname.startsWith(base)) return null;
-    const path = url.pathname.slice(base.length).replace(/^_libtv_roles\//, 'role-library/');
+    const path = url.pathname.slice(base.length).replace(/^_[a-z0-9-]+_roles\//, 'role-library/');
     const added = addedPortraits.get(path);
     if (added) return added;
     const legacy = path.match(/^role-library\/web\/(00[1-9]|01\d|02[0-4])-([12])\.jpg$/i);

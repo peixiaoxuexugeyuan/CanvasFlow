@@ -18,6 +18,7 @@ import math
 import threading
 import time
 import shutil
+import tempfile
 import uuid
 from contextvars import ContextVar
 from functools import lru_cache, wraps
@@ -34,6 +35,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import SimpleHTTPRequestHandler
 from bounded_http import ThreadingHTTPServer as BoundedHTTPServer
 import video_reference_store
+from film_media import upload_video_bytes
 from pathlib import Path
 from local_app import LOCAL_ID, LOCAL_CONTEXT, LocalStorage, local_content, local_job, retired_route, installation_id
 from workspace_materials import build_catalog, summary_item, category_list, media_kind as material_media_kind
@@ -45,9 +47,10 @@ from request_security import RequestBodyError, StorageReadError, request_allowed
 from release_security import PublicFiles
 from provider_credentials import protect_rows, unlock_rows
 from mediakit_depth import DepthService, DepthError, DepthPaused, PROTOCOL as DEPTH_PROTOCOL
+from mediakit_depth import executable as media_executable, run_media
 from types import SimpleNamespace
 from local_access import CONNECT_PAGE, NATIVE_SERVER_START, LocalAccess, lock_data_directory, set_service_port, user_secret
-from network_security import open_http_url as guarded_open_http_url, http_origin, validate_provider_access, network_access, private_url, NetworkAccessError
+from network_security import open_http_url as guarded_open_http_url, http_origin, validate_provider_access, network_access, private_url, NetworkAccessError, TLSHandshakeEOF, is_tls_eof
 
 ROOT = Path(__file__).resolve().parent
 PUBLIC_FILES = PublicFiles(ROOT, os.environ.get('CANVASFLOW_PUBLIC_DIR') or '')
@@ -125,7 +128,7 @@ ACCOUNT_SUSPENDED_MESSAGE = '您的账号已被停用，停用原因和启用账
 LOCK = threading.RLock()
 STORAGE_ACTOR = ContextVar('canvasflow_storage_actor', default='')
 NETWORK_ROLE = ContextVar('canvasflow_network_role', default='user')
-FILE_IO_LOCK = threading.Lock()
+FILE_IO_LOCK = threading.RLock()
 
 # 对话式 Agent 的纯逻辑放在 agent_runtime.py（不反向依赖本文件，便于单测）。
 # 这里把「调模型 / 读模型表」这些能力注入进去，运行时本身不认识本模块。
@@ -158,6 +161,10 @@ def auth_db():
 
 def init_auth_db():
     schema = """
+    CREATE TABLE IF NOT EXISTS agent_generation_receipts (
+        scope TEXT NOT NULL, task_id TEXT NOT NULL, fingerprint TEXT NOT NULL, payload TEXT NOT NULL,
+        PRIMARY KEY(scope, task_id)
+    );
     CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
         nickname TEXT NOT NULL,
@@ -919,6 +926,26 @@ def image_reference_limits(entry):
     return {'min': minimum, 'max': int(maximum) if maximum is not None else None}
 
 
+def bound_media_slots(incoming):
+    slots = incoming.get('boundMediaSlots', {})
+    if not isinstance(slots, dict) or any(kind not in ('image', 'video', 'audio') or
+            type(index) is not int or index < 1 for kind, index in slots.items()):
+        raise ValueError('提示词的素材编号无效，请重新选择参考素材')
+    return slots
+
+
+def bound_reference_error(required, kind, originals, emitted):
+    """A mention of e.g. image 2 requires the same ordered prefix in a wire upload field."""
+    index = required.get(kind, 0)
+    if not index:
+        return None
+    if len(originals) >= index and any((value if isinstance(value, list) else [value])[:index] == originals[:index]
+                                       for value in emitted):
+        return None
+    label = {'image':'图片', 'video':'视频', 'audio':'音频'}[kind]
+    return f'该模型在当前模式下无法按顺序提交提示词引用的{label} {index}，请选择支持这些参考素材的模式或模型。'
+
+
 def image_entry_options(entry,incoming):
     options=incoming.get('modelOptions') or (incoming.get('generationSettings') or {}).get('modelOptions') or {}
     if not isinstance(options,dict):raise ValueError('图片模型参数格式错误')
@@ -963,8 +990,78 @@ def image_entry_options(entry,incoming):
         if spec_rows_registered_for_entry(entry, 'image'):
             row = next((r for r in spec_rows_for_entry(entry, 'image') or [] if r.get('key') == 'quality'), {})
             native_quality = next((str(o['value']) for o in row.get('options') or [] if str(o['value']) == quality), '')
-    return {**entry,'mediaParams':{**media_param_overrides(entry),**options},
+    return {**entry,'mediaParams':{**media_param_overrides(entry),**options}, '_boundMediaSlots':bound_media_slots(incoming),
             '_imageSelectedParams':selected, '_imageNativeQuality':native_quality}
+
+
+def is_video_audio_switch(param):
+    name = str(param.get('name') or '').lower()
+    if param.get('type') == 'upload' or name not in ('generateaudio', 'generate_audio', 'audio', 'sound'):
+        return False
+    if param.get('type') in ('switch', 'boolean'):
+        return True
+    values = [str(o['value']).lower() for o in param.get('options') or [] if isinstance(o, dict) and 'value' in o]
+    return bool(values) and all(value in ('on', 'off', 'true', 'false', 'yes', 'no', '1', '0') for value in values)
+
+
+def video_audio_enabled(value):
+    return str(value).strip().lower() in ('true', 'on', 'yes', '1')
+
+
+def video_audio_parameter(value, row):
+    if value is None:
+        return None
+    enabled = video_audio_enabled(value)
+    for option in row.get('options') or []:
+        if video_audio_enabled(option['value']) == enabled:
+            return option['value']
+    return enabled
+
+
+def set_video_audio_parameter(params, settings, rows, schema=None, protocol=''):
+    """Use the switch exposed by this model and mode, preserving its wire format."""
+    row = next((row for row in rows or [] if row.get('key') == 'generateAudio'), {})
+    value = settings.get('generateAudio')
+    if value is None:
+        value = row.get('default')
+    if value is None:
+        return False
+    if schema:
+        if not row and settings.get('audioPreferenceExplicit') is not True:
+            return False
+        candidates = spec_field_candidates(row) + [name for name, definition in schema.items()
+                      if is_video_audio_switch({**definition, 'name': name})]
+        for name in candidates:
+            definition = schema.get(name)
+            if not definition or not video_param_available(definition, params):
+                continue
+            # A saved mapping can now point at an upload, text field, or an unrelated enum.
+            if not is_video_audio_switch({**definition, 'name': 'generateAudio'}):
+                continue
+            options = definition.get('options') or []
+            available = [option for option in options if not option.get('currently_unavailable')]
+            if options and not any(video_audio_enabled(option['value']) == video_audio_enabled(value) for option in available):
+                continue
+            params[name] = video_audio_parameter(value, {'options': available})
+            return True
+        return False
+    if not row:
+        return False
+    field = row.get('field') or {'kling': 'sound', 'dashscope': 'audio'}.get(protocol, row['key'])
+    encoded = video_audio_parameter(value, row)
+    if field == 'sound' and protocol == 'kling' and isinstance(encoded, bool):
+        encoded = 'on' if encoded else 'off'
+    params[field] = encoded
+    return True
+
+
+def video_prompt_with_audio(prompt, settings, native=False):
+    if native or settings.get('audioPreferenceExplicit') is not True or settings.get('generateAudio') is None:
+        return prompt
+    instruction = '生成与画面同步的声音。' if video_audio_enabled(settings['generateAudio']) else '仅生成无声视频，不添加音乐、音效或人声。'
+    if prompt.rstrip().endswith(instruction):
+        return prompt
+    return (prompt + '\n' + instruction).strip()
 
 
 def upstream_spec_overlay(specs):
@@ -981,6 +1078,7 @@ def upstream_spec_overlay(specs):
         for p in doc.get('params',[]):
             if p.get('name')=='prompt' or (p.get('type')=='upload' and (kind=='audio' or not p.get('required'))): continue
             key=next((k for k,r in previous.items() if r.get('field')==p['name']),semantic.get(p['name'],p['name']))
+            if kind=='video' and is_video_audio_switch(p):key='generateAudio'
             if kind=='image' and p['name']=='imageSize':key='resolution'
             if kind=='image' and p['name']=='size' and p.get('options'):
                 key='aspectRatio' if any(':' in str(o.get('value')) for o in p.get('options',[])) else 'resolution'
@@ -1061,37 +1159,40 @@ def validate_generation_contract(entry, kind, incoming, *, strict=False):
     if provider.get('catalogUnavailable'):raise ValueError('上游当前目录中没有该模型，暂不提供生成。')
     if kind=='video':
         params.update(settings.get('modelOptions') or {})
-        for row in spec_rows_for_entry(entry,'video') or []:
+        video_rows = spec_rows_for_entry(entry, 'video') or []
+        duration_names = {'duration', *(row.get('field') or 'duration' for row in video_rows if row['key'] == 'duration')}
+        if doc.get('params') and not any(field['name'] in duration_names for field in doc['params']):
+            settings.pop('duration', None)
+        elif settings.get('duration') not in (None, '', 'auto', 'adaptive', '智能时长', '-1'):
+            requested_video_seconds(settings['duration'])
+        for row in video_rows:
             key=row['key'];name=row.get('field') or key
             value=settings.get({'count':'generateCount'}.get(key,key)) if key in ['duration','resolution','aspectRatio','count','generateAudio'] else params.get(name,row.get('default'))
             if value not in (None,''):
                 if key=='duration' and str(value).lower() not in ('auto','adaptive','-1'):value=format(parse_video_seconds(value),'g')
-                params[name]=value
+                params[name]=video_audio_parameter(value,row) if key=='generateAudio' else value
         for raw,slot in [('referenceImages','images'),('sourceVideos','video_url'),('sourceAudios','audio_url')]:
             if incoming.get(raw):params[slot]=incoming[raw]
         if provider:
             if provider.get('apiReferenceModes') and settings.get('referenceMode') and settings['referenceMode'] not in provider['apiReferenceModes']:raise ValueError('该上游API文档不支持此参考模式，请改用文生或普通参考生成。')
             aspect=next((r for r in spec_rows_for_entry(entry,'video') or [] if r['key']=='aspectRatio'),None)
             if aspect and settings.get('aspectRatio') and str(settings['aspectRatio']) not in [str(o['value']) for o in aspect.get('options',[])]:raise ValueError('画面比例不受该模型支持。')
-            if not any(r['key']=='generateAudio' for r in spec_rows_for_entry(entry,'video') or []):settings.pop('generateAudio',None)
-            duration=reserve_video_seconds(entry,settings)
-            if provider.get('durationOptions') and duration not in provider['durationOptions']:raise ValueError('该模型只支持以下时长：'+ '、'.join(str(v) for v in provider['durationOptions'])+' 秒。')
-            if duration<float(provider.get('minDuration') or 1) or duration>float(provider.get('maxDuration') or 30):raise ValueError('视频时长超过上游支持范围。')
+            if not settings.get('audioPreferenceExplicit') and entry.get('requestProfile') != 'zhongheng-video' and not any(r['key']=='generateAudio' for r in spec_rows_for_entry(entry,'video') or []):settings.pop('generateAudio',None)
             resolution=str(settings.get('resolution') or provider.get('defaultResolution') or '')
             available=provider.get('resolutions') or []
             if available and resolution.lower() not in [str(v).lower() for v in available]:raise ValueError('清晰度不受该模型支持，请重新选择。')
-            limit=(provider.get('maxByResolution') or {}).get(resolution)
-            if limit and duration>float(limit):raise ValueError(f'该清晰度最多支持 {limit} 秒。')
         limits = doc.get('referenceLimits') or {}
         for raw, media_kind, fallback in [('referenceImages','image',2), ('sourceVideos','video',1), ('sourceAudios','audio',1)]:
+            if raw == 'referenceImages' and settings.get('elementEditMode') in ('replace','motion'):
+                fallback = 30
             cap = int(provider.get('max_' + media_kind, 0) if provider else limits.get(media_kind, fallback))
             if media_kind == 'image' and settings.get('referenceMode') in ('singleImage2video','frames2video'):
                 cap = min(cap, 1 if settings['referenceMode'] == 'singleImage2video' else 2)
             if len(incoming.get(raw) or []) > cap:
+                if settings.get('elementEditMode') in ('replace','motion'):
+                    label = {'image':'参考图片', 'video':'参考视频', 'audio':'参考音频'}[media_kind]
+                    raise ValueError(f'所选模型最多接收 {cap} 个{label}，本次选择了 {len(incoming[raw])} 个。')
                 raise ValueError('参考素材数量超过该模型限制。')
-        # Models driven by a source video/audio do not accept an invented duration.
-        if doc and not any(p['name']=='duration' for p in doc.get('params',[])) and 'duration' in settings:
-            settings.pop('duration',None)
     elif kind=='audio':
         params.update(media_audio_spec(incoming));voice=incoming.get('voice')
         if voice:
@@ -1126,7 +1227,9 @@ def validate_generation_contract(entry, kind, incoming, *, strict=False):
                 elif size and values and any('x' in v for v in values):raise ValueError('该图片模型不支持此像素尺寸，请按模型规格重新选择。')
             if value not in (None,''):params[row.get('field') or row['key']]=value
     if doc:
-        validate_contract_options(doc,params)
+        # A generated clip's requested length is checked above; catalog snapshots may list only sample durations.
+        checked = {name: value for name, value in params.items() if name not in duration_names} if kind == 'video' else params
+        validate_contract_options(doc, checked)
         if strict and kind=='video':
             for p in doc.get('params',[]):
                 if not p.get('required') or p.get('type')!='upload':continue
@@ -1144,16 +1247,15 @@ def agent_chat_quote(user, incoming):
     resume=incoming.get('resume')
     if not resume:messages.append({'role':'user','content':str(incoming.get('message') or '').strip()})
     elif isinstance(resume,dict):messages.append({'role':'tool','tool_call_id':str(resume.get('toolCallId') or ''),'content':json.dumps({'ok':True,'answer':str(resume.get('content') or '')},ensure_ascii=False)})
-    messages=agent.trim_history(messages,keep=agent.HISTORY_KEEP)
     canvas=incoming.get('canvas') if isinstance(incoming.get('canvas'),dict) else {}
     ctx=build_agent_ctx(user,canvas,brain)
-    system=agent.build_system_prompt('CanvasFlow')+'\n\n'+agent.canvas_digest(ctx['canvas'])
-    if isinstance(incoming.get('film'),dict):
+    system=canvas_agent_system_prompt(ctx)
+    if isinstance(incoming.get('film'),dict) or (session or {}).get('canvasFilmTools'):
         system+='\n\n'+agent.FILM_DIRECTIVE
         ctx['film_call']=True  # Quote includes the same tool definitions; no operation is executed here.
     for directive in (agent.mode_directive(str(incoming.get('mode') or '')[:32]),agent.gen_mode_directive(str(incoming.get('genMode') or '')[:32])):
         if directive:system+='\n\n'+directive
-    messages=[{'role':'system','content':system}]+[m for m in messages if m.get('role')!='system']
+    messages=agent.model_context([{'role':'system','content':system}]+[m for m in messages if m.get('role')!='system'])
     q=generation_quote(user,brain,prompt_text=json.dumps(messages,ensure_ascii=False)+json.dumps(agent.film_tools(ctx,agent.TOOL_SCHEMAS),ensure_ascii=False),max_tokens=4096,kind='text')
     q['notice']='首轮对话预扣（含历史、画布上下文及工具定义），最多 4096 输出 Token。后续对话轮次与图片、视频工具分别预扣；不是整项任务总价。 '+q['notice']
     return q
@@ -1182,7 +1284,7 @@ def quote_request(user, path, incoming):
     prompt = '\n'.join(p for p in [preset,prompt] if p)
     output_limit = 0
     if kind=='text':
-        purpose='scene_agent' if incoming.get('purpose')=='scene_agent' else 'text'
+        purpose=incoming.get('purpose')
         _,output_limit,_=text_generation_profile(purpose)
         prompt=text_generation_input_text(prompt,purpose)
     extra = VISION_INPUT_TOKEN_ALLOWANCE if source_path=='/api/ai/image-to-text' else 0
@@ -1312,24 +1414,31 @@ CREDENTIAL_FILES = {'ai-models.json', 'ai-providers.json', 'mediakit-credentials
 
 
 def read_file(path: Path, fallback):
-    if not path.exists():
-        write_file(path, fallback)
-        return local_content(path, clone(fallback))
     try:
-        rows = json.loads(path.read_text(encoding='utf-8'))
-        return local_content(path, unlock_rows(rows) if path.name in CREDENTIAL_FILES else rows)
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        with FILE_IO_LOCK:
+            try:
+                raw = path.read_bytes()
+            except FileNotFoundError:
+                # Publish the default before another request can initialize or edit this file.
+                write_file(path, fallback)
+                return local_content(path, clone(fallback))
+    except OSError as exc:
+        raise StorageReadError(f'{path.name} 无法访问，请检查文件占用或权限后重试') from exc
+    try:
+        rows = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, json.JSONDecodeError):
         if path.name in CREDENTIAL_FILES:
             raise StorageReadError(f'{path.name} 无法读取；请检查原文件或恢复有效备份')
         # Corrupt data must not be silently replaced by defaults: the next write would then
         # overwrite the user's only copy. Keep the broken file side by side for manual recovery.
         try:
             backup = path.with_suffix(path.suffix + '.corrupt')
-            backup.write_text(path.read_text(encoding='utf-8', errors='replace'), encoding='utf-8')
+            backup.write_bytes(raw)
             print(f'[CanvasFlow API] {path.name} 解析失败，已备份到 {backup.name}')
         except OSError:
             pass
         raise StorageReadError(f'{path.name} 无法读取；原文件已保留，请恢复有效备份后重试')
+    return local_content(path, unlock_rows(rows) if path.name in CREDENTIAL_FILES else rows)
 
 
 def materialize_inline_content(value,owner_id):
@@ -1359,7 +1468,8 @@ def write_file(path: Path, value):
     if storage and actor and path.name in content_files and isinstance(value,list):
         if path.name!='ai-models.json':
             value=[materialize_inline_content(row,actor) if isinstance(row,dict) and (row.get('ownerId') or row.get('userId'))==actor else row for row in value]
-        previous=json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
+        with FILE_IO_LOCK:
+            previous=json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
         def owned_bytes(rows):return sum(content_size(row) for row in rows if isinstance(row,dict) and (row.get('ownerId') or row.get('userId'))==actor)
         storage.ensure(actor,owned_bytes(value)-owned_bytes(previous))
     temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
@@ -2607,7 +2717,7 @@ def normalize_spec_row(raw):
     """一行规格 → `{key, label, field, options, default}`。
 
     · `key` 必填 —— 没有它这一行取不到值，直接丢弃；
-    · `field` = LibTV 的 `originalField`：**面板属性名 ≠ 上游字段名**，缺省时按 `key` 发；
+    · `field` = 模型规格的 `originalField`：**面板属性名 ≠ 上游字段名**，缺省时按 `key` 发；
     · `default` 必须落在 options 里，否则取第一项 —— 免得前端把一个上游不认的值发出去。
     """
     if not isinstance(raw, dict):
@@ -3085,6 +3195,7 @@ def upstream_spec_rows(payload):
             continue
         kind = 'select' if param.get('options') else str(param.get('type') or '').strip().lower()
         required = bool(param.get('required'))
+        audio_switch = payload.get('type') == 'video' and is_video_audio_switch(param)
         options = []
         if kind in SPEC_OPTION_TYPES:
             for item in (param.get('options') or []):
@@ -3093,11 +3204,11 @@ def upstream_spec_rows(payload):
                     options.append(option)
         else:
             # 自由文本：只有「必传」或「画布有专门控件」才收
-            if not required and key.lower() not in SPEC_FREETEXT_PARAMS:
+            if not required and key.lower() not in SPEC_FREETEXT_PARAMS and not audio_switch:
                 continue
         # 枚举型但没吐出任何选项 → 上游声明不全，收了也没法渲染，丢弃。
         # ★ 注意判据是「options 为空」而不是「kind != 'select'」—— radio/switch 同样在这条守卫下。
-        if kind in SPEC_OPTION_TYPES and not options:
+        if kind in SPEC_OPTION_TYPES and not options and not audio_switch:
             continue
         recommended = next((option['value'] for option in options if '推荐' in str(option.get('label') or '')), None)
         label = _spec_text(param.get('label'), 40) or key
@@ -3109,7 +3220,7 @@ def upstream_spec_rows(payload):
         #   · 认出来了 → `key` 换成语义键（控件就能接管），`field` 保留上游真名（提交时发这个）；
         #   · 没认出来 → 原样保留（当模型专有参数，仍会按行的 default 提交）。
         semantic_key = _spec_infer_semantic_key(key, options) if options else ''
-        row_key = semantic_key or key
+        row_key = 'generateAudio' if audio_switch else semantic_key or key
         # ★ 同一个语义键只留**第一个**：上游偶有重复声明（如同时给 `size` 与 `aspect_ratio`），
         #   两行都映射到 aspectRatio 会让面板出现两个「画面比例」，改一个另一个还是旧的。
         if row_key in seen_keys:
@@ -3118,7 +3229,7 @@ def upstream_spec_rows(payload):
         rows.append({'key': row_key, 'label': label,
                      # ★ 自由文本行必须自带 `field` —— 它就是「原样收字符串」的标记（见 spec_row_is_free_text）。
                      # ★ 枚举行也要显式写 `field`：语义键与上游字段名不同名时必须靠它转发。
-                     'field': key if options else 'input',
+                     'field': key if options or audio_switch else 'input',
                      'required': required,
                      'options': options,
                      'default': recommended if recommended is not None else (options[0]['value'] if options else None)})
@@ -3760,12 +3871,21 @@ def role_mark_items(encoded):
     return items
 
 
+def canonical_preset_role_id(value):
+    # Match the original reserved namespace without changing custom role identifiers.
+    prefix, sep, code = value.partition('-')
+    if sep and len(prefix) == 5 and len(code) == 3 and code.isascii() and code.isdigit():
+        if hashlib.sha256(prefix.encode('utf8')).hexdigest() == '88952307729a6d15e615c57ad099aa2b2282fead46c765f39cbf38ab1d459ec6':
+            return 'preset-' + code
+    return value
+
+
 def role_source_image(value):
     if not isinstance(value, str):
         return ''
     if ROLE_MEDIA_IMAGE.fullmatch(value):
         return value
-    bundled = re.fullmatch(r'/?(?:role-library|_libtv_roles)/web/(\d{3}-[1-4]\.jpg)', value)
+    bundled = re.fullmatch(r'/?(?:role-library|_[a-z0-9-]+_roles)/web/(\d{3}-[1-4]\.jpg)', value)
     return 'role-library/web/' + bundled[1] if bundled else ''
 
 
@@ -3773,7 +3893,7 @@ def _clean_role(item):
     """把前端传来的角色对象收敛成服务端认可的形状（字段白名单 + 长度夹紧）。"""
     if not isinstance(item, dict):
         return None
-    role_id = str(item.get('id') or '').strip()[:80]
+    role_id = canonical_preset_role_id(str(item.get('id') or '').strip()[:80])
     name = str(item.get('name') or '').strip()[:40]
     if not role_id or not name:
         return None
@@ -3848,14 +3968,14 @@ def read_preset_roles():
     if not isinstance(stored, dict):
         stored = {}
     deleted = stored.get('deleted')
-    ids = [str(item).strip()[:80] for item in deleted if str(item or '').strip()][:500] if isinstance(deleted, list) else []
+    ids = [canonical_preset_role_id(str(item).strip()[:80]) for item in deleted if str(item or '').strip()][:500] if isinstance(deleted, list) else []
     overrides = {}
     raw_overrides = stored.get('overrides')
     if isinstance(raw_overrides, dict):
         for key, value in list(raw_overrides.items())[:500]:
             cleaned = _clean_role(value)
             if cleaned:
-                overrides[str(key)[:80]] = cleaned
+                overrides[canonical_preset_role_id(str(key)[:80])] = cleaned
     custom = []
     raw_custom = stored.get('custom')
     if isinstance(raw_custom, list):
@@ -3870,14 +3990,14 @@ def write_preset_roles(payload):
     """管理员保存全局角色（整表覆盖）。"""
     payload = payload if isinstance(payload, dict) else {}
     deleted = payload.get('deleted')
-    ids = [str(item).strip()[:80] for item in deleted if str(item or '').strip()][:500] if isinstance(deleted, list) else []
+    ids = [canonical_preset_role_id(str(item).strip()[:80]) for item in deleted if str(item or '').strip()][:500] if isinstance(deleted, list) else []
     overrides = {}
     raw_overrides = payload.get('overrides')
     if isinstance(raw_overrides, dict):
         for key, value in list(raw_overrides.items())[:500]:
             cleaned = _clean_role(value)
             if cleaned:
-                overrides[str(key)[:80]] = cleaned
+                overrides[canonical_preset_role_id(str(key)[:80])] = cleaned
     custom = []
     raw_custom = payload.get('custom')
     if isinstance(raw_custom, list):
@@ -3914,14 +4034,14 @@ def _clean_role_bucket(raw):
     """把 `{deleted, overrides, custom}` 三件套收敛成服务端认可的形状。"""
     raw = raw if isinstance(raw, dict) else {}
     deleted = raw.get('deleted')
-    ids = [str(item).strip()[:80] for item in deleted if str(item or '').strip()][:500] if isinstance(deleted, list) else []
+    ids = [canonical_preset_role_id(str(item).strip()[:80]) for item in deleted if str(item or '').strip()][:500] if isinstance(deleted, list) else []
     overrides = {}
     raw_overrides = raw.get('overrides')
     if isinstance(raw_overrides, dict):
         for key, value in list(raw_overrides.items())[:500]:
             cleaned = _clean_role(value)
             if cleaned:
-                overrides[str(key)[:80]] = cleaned
+                overrides[canonical_preset_role_id(str(key)[:80])] = cleaned
     custom = []
     raw_custom = raw.get('custom')
     if isinstance(raw_custom, list):
@@ -4557,6 +4677,9 @@ DOCK_PROMPT_DEFAULTS = {
 
 DOCK_PROMPTS_FILE = DATA_DIR / 'dock-prompts.json'
 _DOCK_PROMPTS_CACHE = {'value': None}
+# The film catalog (including user-created palettes) lives on the client. Store
+# sparse edits by stable material or camera-option ID without duplicating it.
+FILM_PROMPT_KEY = re.compile(r'(?:style:|palette:|composition:|rhythm:|camera:(?:camera|lens|focal|aperture):)[^\x00-\x1f]{1,120}')
 
 
 def read_dock_prompts():
@@ -4579,6 +4702,11 @@ def read_dock_prompts():
                 item['prompt'] = override
             table[key] = item
         merged[kind] = table
+    film_edits = overrides.get('filmGuidance')
+    merged['filmGuidance'] = {
+        key: {'prompt': value, 'custom': True} for key, value in film_edits.items()
+        if FILM_PROMPT_KEY.fullmatch(key) and isinstance(value, str) and value.strip()
+    } if isinstance(film_edits, dict) else {}
     _DOCK_PROMPTS_CACHE['value'] = merged
     return merged
 
@@ -4597,8 +4725,14 @@ def write_dock_prompts(incoming):
     if not isinstance(prompts, dict):
         return None
     partial = incoming.get('partial', False)
-    if not isinstance(partial, bool) or (partial and set(prompts) != {'roleStudio'}):
+    if not isinstance(partial, bool) or (partial and set(prompts) not in ({'roleStudio'}, {'filmGuidance'})):
         return None
+    if 'filmGuidance' in prompts:
+        edits = prompts['filmGuidance']
+        if not isinstance(edits, dict) or any(
+                not FILM_PROMPT_KEY.fullmatch(key) or not isinstance(value, str)
+                for key, value in edits.items()):
+            return None
     if 'roleStudio' in prompts:
         edits = prompts['roleStudio']
         if not isinstance(edits, dict) or any(
@@ -4609,17 +4743,17 @@ def write_dock_prompts(incoming):
     overrides = {}
     if isinstance(stored, dict) and isinstance(stored.get('prompts'), dict):
         overrides = {str(k): dict(v) for k, v in stored['prompts'].items() if isinstance(v, dict)}
-    for kind, defaults in DOCK_PROMPT_DEFAULTS.items():
+    for kind, defaults in (*DOCK_PROMPT_DEFAULTS.items(), ('filmGuidance', {})):
         incoming_kind = prompts.get(kind)
         if not isinstance(incoming_kind, dict):
             continue
-        # Role editor tabs share one kind, so a partial save starts with existing overrides.
+        # Multiple editor tabs can share one kind. Patch only their submitted keys.
         kind_overrides = overrides.get(kind, {}).copy() if partial else {}
         for key, value in incoming_kind.items():
-            if key not in defaults:
+            if kind != 'filmGuidance' and key not in defaults:
                 continue
             text = str(value or '').strip()
-            if not text or text == defaults[key]['prompt']:
+            if not text or text == defaults.get(key, {}).get('prompt'):
                 kind_overrides.pop(key, None)
                 continue
             kind_overrides[key] = text
@@ -4641,7 +4775,7 @@ def reset_dock_prompts(kind=None):
     """
     if kind:
         key = str(kind).strip()[:20]
-        if key not in DOCK_PROMPT_DEFAULTS:
+        if key != 'filmGuidance' and key not in DOCK_PROMPT_DEFAULTS:
             return None
         stored = read_file(DOCK_PROMPTS_FILE, {})
         overrides = stored.get('prompts') if isinstance(stored, dict) and isinstance(stored.get('prompts'), dict) else {}
@@ -4667,6 +4801,7 @@ def dock_prompts_payload():
                 'custom': item.get('prompt') != (defaults.get(key) or {}).get('prompt'),
             }
         out[kind] = table
+    out['filmGuidance'] = merged['filmGuidance']
     return out
 
 
@@ -4960,6 +5095,36 @@ def find_agent_share(share_id):
 
 AGENT_SKILLS_FILE = DATA_DIR / 'agent-skills.json'
 
+CREATION_SKILL_IDS = ('canvasflow-use', 'canvasflow-to-treatment', 'canvasflow-blender-live-action', 'music-driven-product-ad')
+
+
+@lru_cache(maxsize=1)
+def builtin_creation_skills():
+    skills = []
+    for skill_id in CREATION_SKILL_IDS:
+        path = PUBLIC_DIR / 'assets' / 'agent-skills' / 'canvasflow' / skill_id / 'bundle.bin'
+        if not PUBLIC_FILES.allowed(path):
+            raise ValueError(f'创作技能未打包：{skill_id}')
+        bundle = json.loads(path.read_text(encoding='utf-8'))
+        primary = bundle['primarySkillFilePath']
+        prompt = next(f['content'] for f in bundle['files'] if f['path'] == primary)
+        skills.append({'id': skill_id, 'name': bundle['name'], 'description': bundle['description'],
+                       'source': 'builtin', 'files': bundle['files'], 'primarySkillFilePath': primary,
+                       'prompt': prompt})
+    return tuple(skills)
+
+
+def canvas_agent_system_prompt(ctx):
+    return '\n\n'.join((agent.build_system_prompt('CanvasFlow'), builtin_creation_skills()[0]['prompt'],
+                        agent.canvas_digest(ctx['canvas'])))
+
+
+def agent_project_directory(user_id, workspace_id):
+    valid = workspace_id_set()
+    return [{'id':p['id'],'name':p.get('projectName') or '未命名项目','workspaceId':workspace_id,
+             'canEdit':p.get('ownerId')==user_id} for p in read_projects()
+            if in_workspace(p,workspace_id,valid) and (p.get('ownerId')==user_id or p.get('shared'))]
+
 
 def read_agent_skills():
     value = read_file(AGENT_SKILLS_FILE, [])
@@ -5230,6 +5395,7 @@ def agent_session_view(item, with_messages=False):
         'messageCount': len(item.get('messages') or []),
         # 上下文预算：前端拿它画「上下文剩余 N%」那个环
         'contextLimit': agent.HISTORY_KEEP,
+        'contextUsed': sum(m.get('role') != 'system' for m in agent.model_context(item.get('messages') or [])),
     }
     if with_messages:
         view['messages'] = item.get('messages') or []
@@ -5312,6 +5478,13 @@ VIDEO_PROTOCOLS = {'dashscope', 'kling', 'openai-video'}
 VIDEO_MAX_IMAGE = 5_000_000
 
 
+def requested_video_seconds(value):
+    match = re.fullmatch(r'\s*(\d+(?:\.0+)?)\s*(?:秒|s)?\s*', str(value), re.I)
+    if not match or not 4 <= (seconds := float(match[1])) <= 30:
+        raise ValueError('视频时长请选择 4 至 30 之间的整数秒。')
+    return int(seconds)
+
+
 def parse_video_seconds(value):
     match = re.search(r'\d+(?:\.\d+)?', str(value or ''))
     try:
@@ -5331,6 +5504,10 @@ def video_size(aspect):
 # base64 expansion. Read in bounded chunks; partial generated files are never successes.
 UPSTREAM_JSON_MAX_BYTES = (MEDIA_MAX_BYTES * 4 // 3) + 1_000_000
 UPSTREAM_BINARY_MAX_BYTES = MEDIA_MAX_BYTES
+
+
+class UnconfirmedProviderRequest(str):
+    """A POST may have reached the provider, but its result is unavailable."""
 
 
 class UpstreamResponseError(ValueError):
@@ -5389,11 +5566,48 @@ def safe_provider_diagnostic(value, credentials=(), limit=800):
 
 
 def read_provider_http_error(exc, headers):
-    # A truncated body could cut through an unlabelled credential before redaction.
-    raw = exc.read(4001)
-    if len(raw) > 4000:
-        return '供应商错误正文过长'
-    return upstream_error_detail(raw.decode('utf-8', errors='replace'), exc.reason, diagnostic_credentials(headers))
+    # A gateway can return a whole HTML page or a JSON error with a large debug field.
+    # Only extract messages from complete JSON. Never echo a truncated response.
+    limit = 64 * 1024
+    with exc:
+        raw = exc.read(limit + 1)
+    denied = exc.code == 403
+    fallback = ('访问被拒绝。请核对所选模型的使用权限，或联系供应商查看网关拦截记录。'
+                if denied else '供应商返回了较大的错误响应，详情已省略。')
+    prefix = raw[:512].decode('utf-8-sig', errors='replace').lstrip().lower()
+    response_headers = {name.lower(): value for name, value in (exc.headers or {}).items()}
+    content_type = response_headers.get('content-type', '').lower()
+    ray_id = response_headers.get('cf-ray', '').strip()
+    if not re.fullmatch(r'[0-9a-f]{16}(?:-[A-Z]{3})?', ray_id, re.I | re.ASCII):
+        ray_id = ''
+    credentials = diagnostic_credentials(headers)
+    if denied and (prefix.startswith(('<!doctype html', '<html')) or
+                   ('text/html' in content_type and not prefix.startswith('{'))):
+        detail = '供应商或网关返回了拒绝访问的网页。请联系供应商查看访问规则。'
+        if ray_id or response_headers.get('server', '').lower() == 'cloudflare':
+            # The CDN may relay an origin's 403. Name a specific denial only when
+            # the error page itself identifies it in the code element or title.
+            cf_1010 = re.search(rb"""class=["']cf-error-code["'][^>]*>\s*1010\s*<|<title[^>]*>[^<]*\berror\s+1010\b""", raw, re.I)
+            detail = ('Cloudflare 错误 1010：站点拒绝了此次请求的浏览器签名。' if cf_1010
+                      else '经 Cloudflare 收到了拒绝访问的网页。')
+            detail += '请联系供应商核对安全事件。'
+    elif len(raw) > limit or (denied and not raw.strip()):
+        detail = fallback
+    else:
+        detail = upstream_error_detail(raw.decode('utf-8-sig', errors='replace'), exc.reason,
+                                       credentials, fallback if len(raw) > 4000 else '')
+    if denied and ray_id:
+        detail += ' Ray ID: ' + safe_provider_diagnostic(ray_id, credentials)
+    return detail
+
+
+def provider_connection_error(exc, credentials=()):
+    cause = exc.reason if isinstance(exc, urllib_error.URLError) else exc
+    if isinstance(cause, TLSHandshakeEOF):
+        return 'TLS 握手连续两次中断，本轮请求尚未发送。网络恢复后可重试。'
+    if is_tls_eof(cause):
+        return 'TLS 连接提前中断，无法确认服务商是否收到本轮请求。'
+    return '无法连接模型服务：' + safe_provider_diagnostic(cause, credentials)
 
 
 def send_request(req, timeout=120):
@@ -5412,7 +5626,8 @@ def send_request(req, timeout=120):
             except (UnicodeDecodeError, json.JSONDecodeError):
                 return response.status, {'raw': raw[:2000].decode('utf-8', errors='replace')}, None
     except UpstreamResponseError as exc:
-        return 0, {}, str(exc)
+        error = UnconfirmedProviderRequest(str(exc)) if req.get_method() == 'POST' else str(exc)
+        return 0, {}, error
     except urllib_error.HTTPError as exc:
         try:
             detail = read_provider_http_error(exc, req.header_items())
@@ -5420,7 +5635,12 @@ def send_request(req, timeout=120):
             detail = ''
         return exc.code, {}, f'供应商返回 HTTP {exc.code}：{detail or "请求失败"}'
     except (urllib_error.URLError, TimeoutError, OSError) as exc:
-        return 0, {}, '无法连接模型服务：' + safe_provider_diagnostic(exc, diagnostic_credentials(req.header_items()))
+        error = provider_connection_error(exc, diagnostic_credentials(req.header_items()))
+        cause = exc.reason if isinstance(exc, urllib_error.URLError) else exc
+        interrupted = isinstance(cause, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)) or is_tls_eof(cause)
+        if req.get_method() == 'POST' and interrupted and not isinstance(cause, TLSHandshakeEOF):
+            error = UnconfirmedProviderRequest(error)
+        return 0, {}, error
 
 
 def http_json_request(url, payload=None, headers=None, method=None, timeout=120):
@@ -5780,7 +6000,7 @@ def request_bytes_candidates(candidates, payload=None, headers=None, timeout=120
             last_error = str(exc)
             break
         except (urllib_error.URLError, TimeoutError, OSError) as exc:
-            last_error = '无法连接模型服务：' + safe_provider_diagnostic(exc, diagnostic_credentials(req.header_items()))
+            last_error = provider_connection_error(exc, diagnostic_credentials(req.header_items()))
             break
     return None, None, last_error or '请求上游失败'
 
@@ -6218,7 +6438,21 @@ def accepts_video_reference_url(entry):
     if profile in ('zhongheng-video', 'sanyuan-video'):
         return False
     protocol = 'openai-video' if profile == 'async-video-task' else entry.get('protocol') or 'openai-video'
-    return protocol == 'openai-video' and entry_needs_input_video(entry)
+    # The generic adapter can attach an optional video_url as well as a required video slot.
+    return protocol in ('openai-video', 'openai')
+
+
+def video_provider_upload_path(entry):
+    if 'file-upload' in reference_modes(entry) and 'video' in (entry.get('fileUploadMediaKinds') or []):
+        return str(entry.get('fileUploadPath') or '').strip() or DEFAULT_FILE_UPLOAD_PATH
+    return ''
+
+
+def supports_local_video_reference(entry):
+    if entry.get('requestProfile') == 'zhongheng-video':
+        return True
+    return accepts_video_reference_url(entry) and bool(
+        video_provider_upload_path(entry) or video_reference_store.configured() or video_reference_store.can_use_original(entry.get('id')))
 
 
 def video_job_sources(entry, user_id, values):
@@ -6233,11 +6467,11 @@ def video_job_sources(entry, user_id, values):
                 continue
             if source.startswith('/media/'):
                 direct_upload = entry.get('requestProfile') == 'zhongheng-video'
-                if not direct_upload and not (video_reference_store.configured() or video_reference_store.can_use_original(entry.get('id'))):
-                    raise ValueError('该供应商需要 HTTPS 直链。可配置私有视频中转存储，或选择支持直接上传的供应商。')
                 if not direct_upload and not accepts_video_reference_url(entry):
                     raise ValueError('该模型接口未声明可接收参考视频的 HTTPS 字段，请选择支持参考视频的模型。')
-                media_id = source.removeprefix('/media/')
+                if not supports_local_video_reference(entry):
+                    raise ValueError('该供应商需要视频的 HTTPS 直链。可在供应商设置中配置返回链接的视频上传接口，或为本地部署配置私有视频中转存储。')
+                media_id = urlparse(source).path.removeprefix('/media/')
                 if not MEDIA_SAFE_NAME.fullmatch(media_id):
                     raise ValueError('参考视频文件地址无效')
                 validate_new_media(user_id, source)
@@ -6246,9 +6480,11 @@ def video_job_sources(entry, user_id, values):
                     raise ValueError('参考视频文件不存在')
                 if direct_upload and file.stat().st_size > VIDEO_PROVIDER_UPLOAD_LIMIT:
                     raise ValueError('参考视频超过上游 25 MB 限制')
+                if not direct_upload and video_provider_upload_path(entry) and file.stat().st_size > 100 * 1024 * 1024:
+                    raise ValueError('上传的参考视频超过 100 MB 限制')
                 from file_formats import validate_asset_media
                 validate_asset_media('video', path=file)
-                sources.append(source)
+                sources.append('/media/' + media_id)
                 continue
         raise ValueError('源视频需要有效的 HTTP 链接，且不得超过允许的长度')
     return sources
@@ -6256,15 +6492,19 @@ def video_job_sources(entry, user_id, values):
 
 def deliver_video_sources(entry, job):
     sources = job['sourceVideos']
-    if not any(source.startswith('/media/') for source in sources) or entry.get('requestProfile') == 'zhongheng-video':
+    if not sources or entry.get('requestProfile') == 'zhongheng-video':
         return sources
-    if media_generate_entry(entry):
+    has_local = any(source.startswith('/media/') for source in sources)
+    if media_generate_entry(entry) and (has_local or len(sources) > 1):
         schema = media_model_schema(entry, entry.get('model'))
-        # Check the selected mode before uploading user media.
-        probe = 'https://reference.invalid/video.mp4'
-        params = build_media_video_params(entry, {**job, 'sourceVideos': [probe]}, schema or {})
-        if not any(value == probe or value == [probe] for value in params.values()):
-            raise ValueError('所选模型和模式未提供参考视频输入，请选择支持视频参考的模式。')
+        probes = [f'https://reference.invalid/{index}.mp4' for index in range(len(sources))]
+        params = build_media_video_params(entry, {**job, 'sourceVideos': probes}, schema or {})
+        if not any(value == probes or len(probes) == 1 and value == probes[0] for value in params.values()):
+            raise ValueError('所选模型和模式未提供参考视频输入，或无法接收选中的全部参考视频。')
+    elif len(sources) > 1 and accepts_video_reference_url(entry):
+        generic_video_reference_param(entry, media_model_schema(entry, entry.get('model')) or {}, sources)
+    if not has_local:
+        return sources
     enabled_hevc = video_reference_store.can_use_original(entry.get('id'))
     delivered = []
     for source in sources:
@@ -6283,12 +6523,30 @@ def deliver_video_sources(entry, job):
         file = resolve_media_file(source.removeprefix('/media/'))
         if not file:
             raise ValueError('参考视频文件不存在')
-        delivered.append(video_reference_store.publish(file, job['userId']))
+        upload_path = video_provider_upload_path(entry)
+        if upload_path:
+            mime = mimetypes.guess_type(file.name)[0] or 'video/mp4'
+            delivered.append(upload_video_bytes(globals(), entry, upload_path, file.read_bytes(), mime))
+        else:
+            delivered.append(video_reference_store.publish(file, job['userId']))
     return delivered
 
 # 上游对「源视频」这类参数的命名比图片更不统一：单数 `video_url` / 复数 `videos` 都有，
 # 还有 `video` 这种裸名。按优先级依次试（`spec_field_candidates` 里登记表声明的 field 排第一）。
 VIDEO_INPUT_FIELD_CANDIDATES = ('video_url', 'videoUrl', 'video', 'videos', 'video_urls', 'input_video')
+
+
+def generic_video_reference_param(entry, schema, sources):
+    names = [name for row in spec_input_video_rows(entry) for name in spec_field_candidates(row)]
+    names = list(dict.fromkeys([*names, *VIDEO_INPUT_FIELD_CANDIDATES, *VIDEO_UPLOAD_FIELDS['video']]))
+    declared = [name for name in names if schema.get(name, {}).get('type') == 'upload']
+    candidates = declared or names[:1]
+    if len(sources) > 1:
+        candidates = [name for name in candidates if name.endswith('s')]
+        if not candidates:
+            raise ValueError('所选视频接口只接收一段参考视频，请使用一段视频或切换模型。')
+    key = candidates[0]
+    return {key: sources if key.endswith('s') else sources[0]}
 
 
 def provider_video_value(videos):
@@ -6419,7 +6677,14 @@ def video_param_available(definition, params):
                for key, allowed in conditions.items())
 
 
-def build_media_video_params(entry, job, schema):
+VIDEO_UPLOAD_FIELDS = {
+    'image': ('images', 'image', 'image_url', 'image_urls', 'reference_images', 'reference_urls', 'input_image', 'lip_ref_url'),
+    'video': ('video_url', 'videos', 'video', 'reference_video', 'source_video', 'clips', 'reference_videos', 'video_urls'),
+    'audio': ('audio_url', 'audio', 'sound_file', 'audio_file', 'reference_audio', 'reference_audios', 'audio_urls'),
+}
+
+
+def build_media_video_payload(entry, job, schema):
     """Use the registered model fields; keep media inputs out of protocol fields."""
     settings = job.get('generationSettings') or {}
     advanced = job.get('advancedSettings') or {}
@@ -6427,16 +6692,23 @@ def build_media_video_params(entry, job, schema):
     params.update(build_media_audio_params(schema,spec=settings.get('modelOptions') or {}))
     semantic = {'aspectRatio': settings.get('aspectRatio'),
                 'resolution': settings.get('resolution'), 'duration': settings.get('duration'),
-                'count': settings.get('generateCount'), 'generateAudio': settings.get('generateAudio')}
-    for row in spec_rows_for_entry(entry, 'video') or []:
+                'count': settings.get('generateCount')}
+    video_rows = spec_rows_for_entry(entry, 'video') or []
+    # Some native schemas provide duration before the local model registry is configured.
+    if 'duration' in schema and not any(row.get('key') == 'duration' for row in video_rows):
+        video_rows = [*video_rows, {'key': 'duration', 'field': 'duration'}]
+    for row in video_rows:
         key = str(row.get('key') or '')
         value = semantic.get(key)
-        if key == 'duration' and value not in (None, '', 'auto'):
-            match = re.search(r'\d+(?:\.\d+)?', str(value))
-            value = match.group(0) if match else value
+        if key == 'generateAudio':
+            continue  # Resolve audio after setting the reference mode and source uploads.
         for name in spec_field_candidates(row):
             if name not in schema or schema[name].get('type') == 'upload':
                 continue
+            if key == 'duration' and value not in (None, '', 'auto', 'adaptive', '智能时长', '-1'):
+                seconds = requested_video_seconds(value)
+                params[name] = seconds if schema[name].get('type') == 'number' else str(seconds)
+                break
             if key not in semantic and name in params:
                 # User-selected model options take precedence over registry defaults.
                 break
@@ -6449,8 +6721,6 @@ def build_media_video_params(entry, job, schema):
     for source, name in [('negativePrompt', 'negative_prompt'), ('seed', 'seed')]:
         params.update(build_media_audio_params(schema, spec={name: advanced.get(source)}))
     # The reference mode chooses the provider's declared upload slot, not a guessed field.
-    if 'script_content' in schema:
-        params.setdefault('script_content', str(job.get('prompt') or ''))
     if 'script_name' in schema:
         params.setdefault('script_name', str(job.get('prompt') or '').split('\n')[0][:60])
     reference = str(settings.get('referenceMode') or '')
@@ -6478,12 +6748,11 @@ def build_media_video_params(entry, job, schema):
             continue
         if definition.get('type') != 'upload':
             continue
-        if name in ('audio_url', 'audio', 'sound_file', 'audio_file', 'reference_audio'):
+        if name in VIDEO_UPLOAD_FIELDS['audio']:
             values = audios
-        elif name in ('video_url', 'videos', 'video', 'reference_video', 'source_video', 'clips'):
+        elif name in VIDEO_UPLOAD_FIELDS['video']:
             values = videos
-        elif name in ('images', 'image', 'image_url', 'image_urls', 'reference_images',
-                      'reference_urls', 'input_image', 'lip_ref_url'):
+        elif name in VIDEO_UPLOAD_FIELDS['image']:
             values = images
         else:
             continue
@@ -6491,7 +6760,15 @@ def build_media_video_params(entry, job, schema):
             # A reference-generation image_url slot can represent several references.
             multiple = name.endswith('s') or (len(values) > 1 and params.get('mode') == 'cankaosheng')
             params[name] = values if multiple else values[0]
-    return params
+    native_audio = set_video_audio_parameter(params, settings, video_rows, schema)
+    prompt = video_prompt_with_audio(str(job.get('prompt') or ''), settings, native_audio)
+    if 'script_content' in schema and video_param_available(schema['script_content'], params):
+        params.setdefault('script_content', prompt)
+    return {'model': entry.get('model'), 'prompt': prompt, 'params': params}
+
+
+def build_media_video_params(entry, job, schema):
+    return build_media_video_payload(entry, job, schema)['params']
 
 
 def submit_video_media_generate(entry, job, trace=None):
@@ -6499,13 +6776,24 @@ def submit_video_media_generate(entry, job, trace=None):
     schema = media_model_schema(entry, model)
     if not schema:
         return None, '暂时无法读取该视频模型的参数表，请稍后重试；尚未提交生成任务'
-    params = build_media_video_params(entry, job, schema)
+    payload = build_media_video_payload(entry, job, schema)
+    params = payload['params']
+    for kind, field in [('image', 'referenceImages'), ('video', 'sourceVideos'), ('audio', 'sourceAudios')]:
+        uploads = [params[key] for key in VIDEO_UPLOAD_FIELDS[kind] if key in params and schema.get(key, {}).get('type') == 'upload']
+        error = bound_reference_error(job.get('boundMediaSlots', {}), kind, job.get(field, []), uploads)
+        if error:
+            return None, error
+    if (job.get('generationSettings') or {}).get('elementEditMode') in ('replace', 'motion'):
+        for field, label in [('sourceVideos', '参考视频'), ('referenceImages', '参考图片')]:
+            values = job[field]
+            if not any(value == values or (len(values) == 1 and value == values[0]) for key, value in params.items()
+                       if schema.get(key, {}).get('type') == 'upload'):
+                return None, f'所选模型当前的请求格式无法传递本次选择的全部{label}。请检查供应商模型配置或更换模型。'
     missing = [str(p.get('label') or name) for name, p in schema.items()
                if p.get('required') and name != 'prompt' and video_param_available(p, params)
                and params.get(name) in (None, '', [])]
     if missing:
         return None, '该模型还缺少必传素材或参数：' + '、'.join(missing)
-    payload = {'model': model, 'prompt': str(job.get('prompt') or ''), 'params': params}
     result, hit, error = request_json_candidates(
         [provider_base_url(entry) + '/v1/media/generate'], payload,
         headers=auth_headers(entry, None, {'Content-Type': 'application/json'}),
@@ -6577,15 +6865,23 @@ def zhongheng_reference(entry, value, media_kind):
 def provider_video_payload(entry, job):
     profile = entry.get('requestProfile');contract = effective_provider_contract(entry)
     settings = job.get('generationSettings') or {};advanced = job.get('advancedSettings') or {}
-    duration = parse_video_seconds(settings.get('duration'))
-    if duration < float(contract.get('minDuration') or 1) or duration > float(contract.get('maxDuration') or 30) or (contract.get('durationOptions') and duration not in contract['durationOptions']):
-        raise ValueError('所选视频时长超过该模型上限')
+    raw_duration = settings.get('duration')
+    duration = parse_video_seconds(raw_duration) if raw_duration in (None, '', 'auto', 'adaptive', '智能时长', '-1') else requested_video_seconds(raw_duration)
     images = provider_image_values(job.get('referenceImages'), limit=None)
     sources = job.get('sourceVideos') or []
     videos = sources if profile == 'zhongheng-video' else [url for source in sources if (url := provider_video_value(source))]
     audios = job.get('sourceAudios') or []
     limits = [('image', images), ('video', videos), ('audio', audios)]
     for kind, values in limits:
+        transmitted = (values[:2] if kind == 'image' and settings.get('referenceMode') == 'frames2video' and profile == 'zhongheng-video'
+                       else [] if kind == 'video' and profile == 'sanyuan-video' else values)
+        original = job.get({'image':'referenceImages','video':'sourceVideos','audio':'sourceAudios'}[kind]) or []
+        error = bound_reference_error(job.get('boundMediaSlots', {}), kind, original, [transmitted])
+        if error:
+            raise ValueError(error)
+    for kind, values in limits:
+        if not contract and profile == 'zhongheng-video' and settings.get('elementEditMode') in ('replace', 'motion'):
+            continue  # Uncatalogued models on this profile use the same media arrays.
         cap = int(contract.get('max_' + kind, 0))
         if len(values) > cap:
             raise ValueError('该模型最多支持 ' + str(cap) + ' 个' + {'image':'参考图','video':'参考视频','audio':'参考音频'}[kind])
@@ -6597,7 +6893,7 @@ def provider_video_payload(entry, job):
         supported = contract.get('resolutions') or []
         result['resolution'] = resolution if resolution in supported or not supported else contract['defaultResolution']
         if advanced.get('negativePrompt'):result['negative_prompt'] = advanced['negativePrompt']
-        if settings.get('generateAudio') is not None:result['generate_audio'] = bool(settings['generateAudio'])
+        if settings.get('generateAudio') is not None:result['generate_audio'] = video_audio_enabled(settings['generateAudio'])
         image_urls = [zhongheng_reference(entry, v, 'image') for v in images]
         if settings.get('referenceMode') == 'frames2video' and image_urls:
             result['start_frame'] = image_urls[0]
@@ -6607,7 +6903,7 @@ def provider_video_payload(entry, job):
         if audios:result['reference_audios'] = [zhongheng_reference(entry, v, 'audio') for v in audios]
         return '/v1/videos', result
     # The workflow API uses base64 inputs, POST polling, and authenticated downloads.
-    result = {'workflow': entry['model'], 'prompt': job.get('prompt') or '', 'duration': duration,
+    result = {'workflow': entry['model'], 'prompt': video_prompt_with_audio(job.get('prompt') or '', settings), 'duration': duration,
               'context_ir_enabled': False}
     resolutions = contract.get('resolutions') or []
     wanted = str(settings.get('resolution') or '')
@@ -6615,9 +6911,6 @@ def provider_video_payload(entry, job):
         tier = wanted.lower().replace('p', '')
         orientation = '竖' if str(settings.get('aspectRatio') or '9:16') in ('9:16','3:4','2:3') else '横'
         wanted = next((r for r in resolutions if r.lower().startswith(tier) and r.endswith(orientation)), contract.get('defaultResolution'))
-    limit = (contract.get('maxByResolution') or {}).get(wanted)
-    if limit and duration > float(limit):
-        raise ValueError('所选清晰度最多支持 ' + str(limit) + ' 秒')
     if wanted and not contract.get('omitResolution'):result['resolution'] = wanted
     if images:result['image_data_urls'] = [provider_inline_reference(v, 'image') for v in images]
     if audios:result['audio_data_urls'] = [provider_inline_reference(v, 'audio') for v in audios]
@@ -6677,6 +6970,7 @@ def call_video_submit(entry, job, trace=None):
     model = str(entry.get('model') or '').strip()
     if not base or not provider_has_credentials(entry) or not model:
         return None, '视频模型配置不完整（接口地址 / API Key / 模型标识）'
+    settings = job.get('generationSettings') or {}
     if entry.get('requestProfile') in {'zhongheng-video', 'sanyuan-video'}:
         return submit_provider_video(entry, job, trace)
     if media_generate_entry(entry):
@@ -6694,13 +6988,16 @@ def call_video_submit(entry, job, trace=None):
     # （同一家供应商里既有标准异步任务模型、又有可灵/百炼专属模型的场景）。
     if str(entry.get('requestProfile') or '').strip() == 'async-video-task':
         protocol = 'openai-video'
+    video_rows = spec_rows_for_entry(entry, 'video') or []
+    schema = None
+    required_slots = job.get('boundMediaSlots', {})
     headers = {}
     if protocol == 'kling':
         token, error = kling_auth(api_key)
         if error: return None, error
         headers = {'Authorization': f'Bearer {token}'}
         path = '/v1/videos/image2video' if mode == 'image-to-video' else '/v1/videos/text2video'
-        payload = {'model_name': model, 'prompt': prompt, 'duration': str(seconds)}
+        payload = {'model_name': model, 'prompt': prompt, 'duration': format(seconds, 'g')}
         if aspect: payload['aspect_ratio'] = aspect
         if image: payload['image'] = image
         # ★ r830：可灵的 image2video 用 `image_tail` 承载尾帧（首尾帧模式的官方字段名）。
@@ -6733,12 +7030,11 @@ def call_video_submit(entry, job, trace=None):
         #   ★ 判据必须用 `spec_rows_registered_for_entry`（**自己**登记过吗）而不是
         #     `spec_rows_for_entry`（含 `'*'` 兜底）—— 否则老模型会落到兜底行、被判成"登记了"、
         #     时长整段停发（实测踩到）。没自己登记 = 零回归，继续发 `seconds`。
-        video_rows = spec_rows_for_entry(entry, 'video')
         duration_field = spec_semantic_field(entry, 'video', 'duration', 'seconds')
         has_duration_row = any(str((row or {}).get('key') or '').strip() == 'duration' for row in (video_rows or []))
         payload = {'model': model, 'prompt': prompt}
         if not spec_rows_registered_for_entry(entry, 'video') or has_duration_row:
-            payload[duration_field] = str(seconds)
+            payload[duration_field] = format(seconds, 'g')
         # ★★★ r873：**其余语义键**（清晰度 / 数量 / 生成音频…）也要有机会进请求体。
         #   起因：视频超分的 `resolution` 是**必传**（720p/1080p/2k/4k/8k），而这条协议分支
         #   以前只映射了 aspectRatio 与 duration —— `resolution` 属于语义键，又被下面那段
@@ -6765,12 +7061,10 @@ def call_video_submit(entry, job, trace=None):
             #   以前写死发 `size` → 对声明了 `ratio` 的模型等于发了个不存在的键 + 用户选择丢失。
             'aspectRatio': aspect,
         }
-        audio_setting = job_settings.get('generateAudio')
-        if audio_setting is not None:
-            semantic_defaults['generateAudio'] = 'true' if audio_setting is not False else 'false'
-        for row in (video_rows if spec_rows_registered_for_entry(entry, 'video') else []):
+        registered = spec_rows_registered_for_entry(entry, 'video')
+        for row in video_rows or []:
             key = str((row or {}).get('key') or '').strip()
-            if not key or key == 'duration' or key not in SPEC_SEMANTIC_KEYS['video']:
+            if not registered or key in ('duration', 'generateAudio') or key not in SPEC_SEMANTIC_KEYS['video']:
                 continue
             value = semantic_defaults.get(key) or row.get('default')
             if value in (None, ''):
@@ -6785,10 +7079,17 @@ def call_video_submit(entry, job, trace=None):
                 break
         # ★ 比例：**登记了自己有 aspectRatio 行的模型**由上面那一趟按行里的 field 发（已发出）；
         #   其余（老模型 / 只有 `'*'` 兜底）保持老行为发 `size`，零回归。
-        registered = spec_rows_registered_for_entry(entry, 'video')
         if aspect and not (registered and any(k in payload for k in ('ratio', 'aspect_ratio', 'aspectRatio'))):
             payload['size'] = aspect
-        if image: payload['input_reference'] = image
+        if image and (job_settings.get('elementEditMode') in ('replace', 'motion') or required_slots.get('image', 0) > 1):
+            images = provider_image_values(job.get('referenceImages'), limit=None)
+            image_field = next((name for name in ('images', 'image_urls', 'reference_images', 'input_reference', 'image_url', 'input_image', 'image')
+                                if schema.get(name, {}).get('type') == 'upload'), 'input_reference')
+            if len(images) > 1 and not image_field.endswith('s'):
+                return None, '所选视频接口仅登记了单张参考图片输入。请使用一张参考图片，或选择支持多图的视频接口。'
+            payload[image_field] = images if image_field.endswith('s') else image
+        elif image:
+            payload['input_reference'] = image
         if negative: payload['negative_prompt'] = negative
         if seed.isdigit(): payload['seed'] = int(seed)
         # ★ r860：登记表里的**模型专有行**（key 不在 SPEC_SEMANTIC_KEYS['video'] 里的）合并进请求体
@@ -6812,20 +7113,11 @@ def call_video_submit(entry, job, trace=None):
         #   字段名：登记行声明的 `field` 优先（含蛇形/驼峰变体），再回落通用候选；
         #   复数名一律传数组（平台点名过：直接传字符串可能被判参数格式错误）。
         if source_video:
-            names = []
-            for row in spec_input_video_rows(entry, 'video'):
-                for name in spec_field_candidates(row):
-                    if name not in names:
-                        names.append(name)
-            for name in VIDEO_INPUT_FIELD_CANDIDATES:
-                if name not in names:
-                    names.append(name)
-            for name in names:
-                if name in payload:
-                    break
-                plural = name.endswith('s') and not name.endswith('ss')
-                payload[name] = [source_video] if plural else source_video
-                break
+            sources = [url for value in job.get('sourceVideos', []) if (url := provider_video_value(value))]
+            try:
+                payload.update(generic_video_reference_param(entry, schema or {}, sources))
+            except ValueError as error:
+                return None, str(error)
         submit_path = str(entry.get('submitPath') or '').strip()
         if submit_path.startswith('http'):
             submit_urls = [submit_path]
@@ -6837,6 +7129,30 @@ def call_video_submit(entry, job, trace=None):
             submit_urls = endpoint_candidates(base, 'videos') + endpoint_candidates(base, 'videos/generations')
     else:
         return None, f'不支持的视频协议：{protocol}'
+    audio_params = payload['parameters'] if protocol == 'dashscope' else payload
+    native_audio = set_video_audio_parameter(audio_params, settings, video_rows, schema, protocol)
+    prompt_params = payload['input'] if protocol == 'dashscope' else payload
+    if required_slots:
+        # Only physical input fields count; prompt text and output audio settings cannot carry a reference.
+        for kind, field in [('image','referenceImages'),('video','sourceVideos'),('audio','sourceAudios')]:
+            if not required_slots.get(kind):
+                continue
+            names = set(VIDEO_UPLOAD_FIELDS[kind])
+            if kind == 'image':
+                names.update(('input_reference', 'img_url', 'first_frame_url'))
+            if kind == 'video':
+                names.update(VIDEO_INPUT_FIELD_CANDIDATES)
+                for row in spec_input_video_rows(entry, 'video'):
+                    names.update(spec_field_candidates(row))
+            uploads = [prompt_params[key] for key in names if key in prompt_params]
+            if kind == 'image':
+                for first, last in [('image','image_tail'),('first_frame_url','last_frame_url')]:
+                    if last in prompt_params:
+                        uploads.append([prompt_params.get(first), prompt_params[last]])
+            error = bound_reference_error(required_slots, kind, job.get(field, []), uploads)
+            if error:
+                return None, error
+    prompt_params['prompt'] = video_prompt_with_audio(prompt_params['prompt'], settings, native_audio)
     result, hit_url, error = request_json_candidates(submit_urls, payload, headers=headers, timeout=provider_timeout_value(entry, 'videoSubmit', 180))
     if trace is not None and hit_url:
         trace['endpoint'] = hit_url
@@ -7330,6 +7646,15 @@ def create_video_job(user, incoming, workspace_id='', *, retry_of=None):
         return None, {'error': 'video_model_not_configured', 'message': message, 'status': 400}
     if not prompt and not upstream_contract(entry).get('promptOptional'):
         return None, {'error': 'missing_prompt', 'message': '请输入视频提示词', 'status': 400}
+    element_edit = settings.get('elementEditMode') in ('replace', 'motion')
+    if element_edit:
+        videos, images = incoming.get('sourceVideos'), incoming.get('referenceImages')
+        if not isinstance(videos, list) or len(videos) != 1 or not isinstance(images, list) or not 1 <= len(images) <= 30:
+            return None, {'error':'invalid_reference', 'message':'编辑视频需要一段参考视频和 1–30 张参考图片。', 'status':400}
+        profile = entry.get('requestProfile')
+        if profile == 'sanyuan-video' or (not media_generate_entry(entry)
+                and profile not in ('async-video-task','zhongheng-video') and entry.get('protocol') in ('kling','dashscope')):
+            return None, {'error':'unsupported_edit_input', 'message':'所选模型当前配置的请求接口无法同时传递参考视频和图片。请检查供应商接口配置或更换模型。', 'status':400}
     try:validate_generation_contract(entry,'video',incoming,strict=True)
     except ValueError as error:return None,{'error':'invalid_model_parameters','message':str(error),'status':400}
     job = {
@@ -7344,13 +7669,18 @@ def create_video_job(user, incoming, workspace_id='', *, retry_of=None):
     #   （text2video / singleImage2video / frames2video / image2video / video2video /
     #    videoEdit2video / audio2video / mixed2video / videoExtend2video / longVideo2video）。
     #   漏了它就等于前端选了个模式、服务端完全不知道（旧版就是这个状态：模式只是标签）。
-    job['generationSettings'] = {key: settings.get(key) for key in ('modelId', 'videoMode', 'referenceMode', 'aspectRatio', 'resolution', 'duration', 'cameraMove', 'generateAudio', 'generateCount', 'modelOptions') if settings.get(key) is not None}
+    job['generationSettings'] = {key: settings.get(key) for key in ('modelId', 'videoMode', 'referenceMode', 'aspectRatio', 'resolution', 'duration', 'cameraMove', 'generateAudio', 'audioPreferenceExplicit', 'generateCount', 'modelOptions') if settings.get(key) is not None}
+    if element_edit:
+        job['generationSettings']['elementEditMode'] = settings['elementEditMode']
     attach_studio_draft(job, incoming)
     if isinstance(incoming.get('advancedSettings'), dict):
         job['advancedSettings'] = {key: incoming['advancedSettings'].get(key) for key in ('seed', 'motion', 'negativePrompt') if incoming['advancedSettings'].get(key) is not None}
     if isinstance(incoming.get('upstreamInputs'), list): job['upstreamInputs'] = [str(item)[:120] for item in incoming['upstreamInputs'] if str(item).strip()][:8]
     images = incoming.get('referenceImages') if isinstance(incoming.get('referenceImages'), list) else []
     try:
+        slots = bound_media_slots(incoming)
+        if slots:
+            job['boundMediaSlots'] = slots
         job['sourceVideos'] = video_job_sources(entry, user['id'], incoming.get('sourceVideos'))
         source_audios = incoming.get('sourceAudios') or []
         if not isinstance(source_audios, list):
@@ -7651,8 +7981,8 @@ def finish_background_image(payload):
 
 
 ROLE_STYLING_SKILLS = {
-    'libtv-7efd8f0969b04bf391dc3589f8aebdc9': ('妆造复刻', '三视图+换装+换发型'),
-    'libtv-2247c88d1ecc496abdd7d8246eead1bb': ('人设定制造型', '角色一致性定妆师'),
+    'catalog-7efd8f0969b04bf391dc3589f8aebdc9': ('妆造复刻', '三视图+换装+换发型'),
+    'catalog-2247c88d1ecc496abdd7d8246eead1bb': ('人设定制造型', '角色一致性定妆师'),
 }
 
 
@@ -7661,12 +7991,14 @@ def role_styling_prompt(selection, prompt):
     if selection is None:
         return prompt, None
     skill_id = selection.get('skillId') if isinstance(selection, dict) else None
-    if not isinstance(skill_id, str) or skill_id not in ROLE_STYLING_SKILLS:
+    # Historic projects can have a different catalog namespace for the same immutable template.
+    template = skill_id.rsplit('-', 1)[-1] if isinstance(skill_id, str) else ''
+    skill_id = 'catalog-' + template
+    if skill_id not in ROLE_STYLING_SKILLS:
         raise ValueError('所选造型技能不可用，请重新选择。')
     action, title = ROLE_STYLING_SKILLS[skill_id]
-    template = skill_id.removeprefix('libtv-')
     try:
-        bundle_file = PUBLIC_DIR / 'assets' / 'agent-skills' / 'libtv' / template / 'bundle.bin'
+        bundle_file = PUBLIC_DIR / 'assets' / 'agent-skills' / 'catalog' / template / 'bundle.bin'
         if not PUBLIC_FILES.allowed(bundle_file):
             raise ValueError()
         bundle = json.loads(bundle_file.read_text(encoding='utf-8'))
@@ -7937,6 +8269,394 @@ def sanitize_audio_spec(raw, reserved=None):
     return out
 
 
+_AUDIO_REFERENCE_FIELDS = ('reference_audio', 'reference_audio_url', 'audio_url', 'audio_file', 'sound_file')
+_AUDIO_MODE_NAMES = {'speech': '配音旁白', 'music': '音乐配乐', 'sound-effect': '音效', 'voice-design': '音色生成'}
+
+
+@lru_cache(maxsize=1)
+def audio_control_catalog():
+    with (PUBLIC_DIR / 'audio-model-controls.json').open(encoding='utf-8') as source:
+        return json.load(source)
+
+
+def official_audio_schema(entry):
+    key = str(entry.get('model') or '').strip().lower().replace('_', '-')
+    return audio_control_catalog().get(key.replace('mureka-v', 'mureka-'), {})
+
+
+def audio_workflow_capabilities(entry):
+    model = str(entry.get('model') or '').lower()
+    params = {p.get('name') for p in upstream_contract(entry).get('params', []) if isinstance(p, dict)}
+    media = media_generate_entry(entry)
+    audio_generation = entry.get('requestProfile') == 'openai-audio-generation'
+    if media or audio_generation:
+        params.update(row.get('field') or row.get('key') for row in (spec_rows_for_entry(entry, 'audio') or []) if isinstance(row, dict))
+    design = []
+    ref_field = next((k for k in _AUDIO_REFERENCE_FIELDS if k in params), '') if media or audio_generation else ''
+    reference_limit = int(bool(ref_field))
+    if native_minimax_voice(entry):
+        modes = ['voice-design'] if model == 'minimax-voice-design' else ['speech','voice-design']
+        if model == 'minimax-voice-design':
+            design = ['text']
+        elif model.startswith('speech-2.8-'):
+            design = ['clone']
+        else:
+            design = ['text','clone']
+    elif re.search(r'whisper|transcrib|(?:^|[-_])asr(?:$|[-_])', model):
+        modes = []
+    elif eleven_voice_model(entry):
+        modes, design = ['speech', 'voice-design'], ['text', 'clone']
+    elif model in ('eleven_text_to_sound_v2', 'eleven_text_to_sound_v3') and native_eleven_origin(entry):
+        modes = ['sound-effect']
+    elif re.search(r'suno|mureka|music|lyria|(?:^|[-_ ])udio(?:$|[-_ ])', model) or params.intersection(('lyrics', 'is_instrumental', 'make_instrumental')):
+        modes = ['music'] if media or audio_generation else []
+    elif re.search(r'(?:sound[-_ ]?effect|text[-_]to[-_]sound|(?:^|[-_])sfx(?:$|[-_]))', model):
+        modes = ['sound-effect'] if media or audio_generation else []
+    elif re.search(r'(?:voice|speaker)[-_](?:design|clone)', model):
+        modes = ['voice-design'] if media or audio_generation else []
+        if modes:
+            design = ['clone'] if 'clone' in model and reference_limit else ([] if 'clone' in model else ['text'])
+            if not design:
+                modes = []
+    else:
+        modes = ['speech']
+    if model in ('seed-audio-1.0', 'seed-audio-1.5') and (audio_generation or (media and 'lyrics' in params)):
+        if 'music' not in modes:
+            modes.append('music')
+    official_config = official_audio_schema(entry).get('config') or {}
+    # The audio/generations adapter routes tasks by mode. A multi-purpose
+    # media-generate checkpoint needs a scene field to select these tasks.
+    if not native_minimax_voice(entry) and (audio_generation or (media and 'scene' in params)):
+        if (official_config.get('audioToolScenes') or {}).get('soundEffect') and 'sound-effect' not in modes:
+            modes.append('sound-effect')
+        methods = (official_config.get('voiceDesign') or {}).get('modes', [])
+        if methods:
+            design = [method for method in methods if method == 'text' or (method == 'clone' and reference_limit)]
+            if design and 'voice-design' not in modes:
+                modes.append('voice-design')
+    music = {'music': audio_music_controls(model, official_audio_schema(entry), params, audio_generation)} if 'music' in modes else {}
+    return {'modes': modes, 'designModes': design, 'referenceLimit': reference_limit, 'referenceField':ref_field, **music,
+            **({'cloneDenoise':True} if 'clone' in design and (native_minimax_voice(entry) or eleven_voice_model(entry)) else {}),
+            'voiceProvider':'minimax' if native_minimax_voice(entry) else 'elevenlabs' if eleven_voice_model(entry) else ''}
+
+
+_MUSIC_STYLE_FIELDS = ('musicStyleTags', 'style_tags', 'styleTags', 'tags', 'styles', 'musicStyle', 'style', 'genre')
+
+
+def music_style_request(text, composer, schema):
+    """Return the provider's dedicated style field or a single prompt representation."""
+    tags = composer.get('styleTags') or []
+    if not tags:
+        return text, {}
+    for field in _MUSIC_STYLE_FIELDS:
+        if field not in schema:
+            continue
+        row = schema[field] or {}
+        kind = str(row.get('type') or row.get('component') or '').lower()
+        multiple = field == 'musicStyleTags' or kind in ('array','multiselect','multi-select','checkbox')
+        options = [str(item.get('value')) for item in row.get('options') or [] if isinstance(item,dict)]
+        if options and (not all(tag in options for tag in tags) or (not multiple and len(tags) > 1)):
+            continue
+        return text, {field:tags if multiple else ', '.join(tags)}
+    style = (composer.get('styleSeparator') or ', ').join(tags)
+    if composer.get('inputType') == 'lyrics':
+        return style, {}
+    return style + '\n' + text, {}
+
+
+def audio_music_controls(model, official, params, audio_generation):
+    mureka = bool(re.fullmatch(r'mureka[-_]v?(8|9|9\.5)', model))
+    vocal = model in ('music_v1', 'vocal-music')
+    known_styles = mureka or vocal or model in ('seed-audio-1.0', 'seed-audio-1.5')
+    config = official.get('config') or {}
+    properties = official.get('properties') or {}
+    forms = config.get('textModes') or ['text2audio']
+    lyrics = 'lyrics' in params or audio_generation
+    instrumental = bool(params.intersection(('is_instrumental', 'make_instrumental', 'force_instrumental'))) or audio_generation
+    singing = bool(params.intersection(('voice_id','voice'))) or audio_generation
+    official_model = model.replace('_', '-').replace('mureka-v', 'mureka-')
+    if official:
+        singing = singing and official_model in ('mureka-8', 'mureka-9.5')
+        setting_fields = []
+        for section in ('settings', 'advancedSettings'):
+            settings = config.get(section) or []
+            if isinstance(settings, dict):
+                settings = settings.get('text2audio') or []
+            setting_fields.extend(settings)
+        instrumental = instrumental and any((properties.get(field) or {}).get('originalField', field) == 'force_instrumental' for field in setting_fields)
+        lyrics = lyrics and 'lyrics2audio' in forms
+    features = config.get('musicFeatures') or {}
+    return {
+        'instrumental': instrumental, 'lyrics': lyrics, 'lyricsOnly': lyrics and forms == ['lyrics2audio'],
+        'singingVoice': singing if official else bool(params.intersection(('voice_id','voice'))),
+        'voiceFilterModel': official_model if singing and official_model in ('mureka-8', 'mureka-9.5') else '',
+        'styleTags': features.get('styleTags', known_styles or bool(params.intersection(('style', 'genre', 'style_tags', 'styleTags', 'tags', 'styles', 'musicStyle')))),
+        'lyricsSections': features.get('lyricsSections', known_styles),
+        'maxSelected': (properties.get('musicStyle') or {}).get('maxSelected'),
+        'limits': {'style':1024, 'lyrics':5000, 'description':1024} if mureka else {'combined':4096} if vocal else {},
+    }
+
+
+# Content hashes verified against the public recordings bundled with the role studio.
+# Keep unknown/custom recordings local until an actual provider request needs them.
+_ROLE_SAMPLE_ORIGIN = 'https://video.zzzapi.xyz/catalog-media/sd-gen-save-img/genius_playground/audio/26867b52384f44d6ad5f717dbd710ff7'
+_ROLE_SAMPLE_HASHES = frozenset({
+    '11080d6319949b36ee672e29c0e1b5fe3885ef1fbf091a5a92ff808778db2b65',
+    '0321bf9f4090c15e06e4095c77209cbc3cda734a63b1fb5d4c4f100b6ec60a84',
+    '9df683839b3a53e7ed0e365502f211cb83bda112167d1461b25622194c727167',
+    '1449319beb97fdae8cc4e232afc5a2468a5076ce857a976b5449ffd6416b8948',
+    'ee0824250ea5f40b45c3a0cf136f7c309f678a71ba045f62579f92f48bd97f1c',
+    '4e8575ff6da629cec9fe2a44eefd8ac409cca6b7c1436ce1d03b3761b0159b6b',
+    'ece0854be56db1b1678ca949c118fd3276a241151bd76bc9f01b9dfb004c0b80',
+    'fbaae1bc4728c73f4dd4e48949af38eaaa6c1fcc3ab1b93fabdeeb7a19b85c2a',
+    '34aa6f178dd988b5825d25f51cda8b6a8fadd72183a779741454fee7d4c159bf',
+    '89c1ff8b93205f0bd11c26326f7a43d4a8f914165ce9881f9bfe701ea121c81b',
+    'f78bdaff47a57d0dc43f02e7cc3ce008da81f80d6b7ddcd0fd4c591fbee77d3a',
+    'ed4975bb8d702870fb9a00bf1ba5ba423486311139c2e37177ea38751a58c6c9',
+    'b09f85209569d67fb18e68fe0b07a45cc655041c588907db051962f6930e7e26',
+    '4a00ff1c7b6bd59adff533f745db409f28255abfec2d340445e65e6abf301bbf',
+    'd904c6fd08f71f2261c6f0c0c5bd9159aea7d0a85347a1648e6fc0fa7e22003d',
+    '3cd28df25645ea2f72e63f2b53c69dd643a09f007b2c1dbd484458bdb304aaca',
+    '963d43e9da14a38d240774da3d49bc3bceec4f081d5c1e82553933c4033e6f23',
+    '480fb26f320d3b350297059e1427a77beca4f9a454804b0af36bbc2672724140',
+    'bd3c8553f2daec3b102462238bff825c65524e2cfdc98329a65df3d29387eaf4',
+    '74bab327b65c371b975f70bb8e25b800a09d21a049f80fb77aba94f6471f090e',
+})
+
+
+def speaker_sample_url(value, user_id):
+    """Resolve only the selected local samples to provider-readable links at submission."""
+    if re.fullmatch(r'/?assets/role-studio/voices/[a-z0-9-]+\.mp3', value):
+        file = PUBLIC_DIR / value.lstrip('/')
+        if file.is_file():
+            digest = hashlib.sha256(file.read_bytes()).hexdigest()
+            if digest in _ROLE_SAMPLE_HASHES:
+                return f'{_ROLE_SAMPLE_ORIGIN}/{digest}.mp3'
+    elif value.startswith('/media/') and MEDIA_SAFE_NAME.fullmatch(value[7:]):
+        validate_new_media(user_id, value)
+        file = resolve_media_file(value[7:])
+    elif urlparse(value).scheme in ('https', 'http') and urlparse(value).hostname:
+        return value
+    else:
+        raise ValueError('参考音色缺少可访问的音频地址')
+    if not file or not file.is_file():
+        raise ValueError('本地参考音色文件不存在')
+    from file_formats import validate_asset_media
+    validate_asset_media('audio', path=file)
+    if not video_reference_store.configured():
+        raise ValueError('当前模型需要可访问的音色链接。使用本地音色前请配置私有中转存储，或选择供应商的在线音色。')
+    return video_reference_store.publish(file, user_id)
+
+
+def speech_speaker_inputs(entry, text, selections, reference_count, user_id=''):
+    config = (official_audio_schema(entry).get('properties', {}).get('voiceCard') or {}).get('voiceConfig') or {}
+    if config.get('submitMode') != 'speakers':
+        if selections:
+            raise ValueError('所选配音模型不支持多个参考音色')
+        return text, []
+    if not isinstance(selections, list) or len(selections) > config['maxReferenceAudios']:
+        raise ValueError('参考音色数量超过模型上限')
+    by_id, by_slot = {}, {}
+    for item in selections:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or type(item.get('slot')) is not int:
+            raise ValueError('参考音色无效，请重新选择')
+        url = item.get('voiceUrl')
+        if not isinstance(url, str) or not url:
+            raise ValueError('参考音色缺少可访问的音频地址')
+        by_id[item['id']] = url
+        by_slot[str(item['slot'])] = item['id']
+    ordered = []
+
+    def reference(match):
+        voice_id = unquote(match[1]) if match[1] else by_slot.get(match[2])
+        if voice_id not in by_id:
+            raise ValueError('提示词中的音色已移除，请重新引用')
+        if voice_id not in ordered:
+            ordered.append(voice_id)
+        return '{{Voice %d}}' % (ordered.index(voice_id) + 1)
+
+    tag = re.compile(r'\{\{Voice(?::([^{}\s]+)|\s+(\d+))\}\}')
+    if re.search(r'\{\{\s*voice(?::|\s|\d)', tag.sub('', text), re.I):
+        raise ValueError('提示词中的音色引用格式无效')
+    text = tag.sub(reference, text)
+    if not ordered:
+        if len(by_id) > 1:
+            raise ValueError('已选多个音色，请在提示词中引用对应的音色')
+        ordered = list(by_id)
+    if reference_count + len(ordered) > config['maxReferenceAudios']:
+        raise ValueError('参考音频与音色总数超过模型上限')
+    return text, [{'voiceUrl':speaker_sample_url(by_id[voice_id], user_id)} for voice_id in ordered]
+
+
+def checked_clone_sample(entry, value, recorded):
+    """Validate a local sample against its model and encode a microphone take for Mureka."""
+    if not value.startswith('data:'):
+        return value
+    mureka = bool(re.fullmatch(r'mureka[-_]v?9\.5', str(entry.get('model') or ''), re.I))
+    mime, raw = decode_data_uri(value)
+    if not raw:
+        raise ValueError('无法读取音色样本，请重新选择音频')
+    media_format = {'audio/mpeg':'mp3','audio/mp3':'mp3','audio/mp4':'mov','audio/x-m4a':'mov',
+                    'audio/wav':'wav','audio/x-wav':'wav'}.get(mime)
+    if mureka:
+        hint = 'MP3 或 M4A，小于 10MB；至少 15 秒，建议 15～30 秒，超过 30 秒由上游裁剪。'
+        allowed = ('mp3','mov','wav') if recorded else ('mp3','mov')
+        valid_size = len(raw) < 10 * 1048576
+    else:
+        hint = '单个 MP3、M4A 或 WAV 文件，不超过 20MB；时长须为 10 秒至 5 分钟的清晰人声。'
+        allowed = ('mp3','mov','wav')
+        valid_size = len(raw) <= 20 * 1048576
+    if media_format not in allowed or not valid_size:
+        raise ValueError(hint)
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'sample'
+            source.write_bytes(raw)
+            input_options = ['-v','error','-protocol_whitelist','file,pipe','-f',media_format,'-i',str(source)]
+            metadata = run_media([media_executable(ROOT,'ffprobe'), *input_options,'-show_entries',
+                                  'format=duration','-of','default=noprint_wrappers=1:nokey=1'],15)
+            try:
+                duration = float(metadata)
+            except ValueError as exc:
+                raise ValueError('无法读取音频时长，请重新选择有效的音频文件') from exc
+            minimum = 15 if mureka else 10
+            maximum = (30 if mureka else 60) if recorded else (math.inf if mureka else 300)
+            if not minimum <= duration <= maximum:
+                raise ValueError(hint)
+            if mureka and recorded and media_format == 'wav':
+                mp3 = run_media([media_executable(ROOT,'ffmpeg'), '-nostdin', *input_options,
+                                 '-map','0:a:0','-ar','24000','-ac','1','-codec:a','libmp3lame','-b:a','192k','-f','mp3','pipe:1'],30)
+                return 'data:audio/mpeg;base64,' + base64.b64encode(mp3).decode()
+    except DepthError as exc:
+        raise ValueError('未能读取克隆音频，请确认 FFmpeg 和 FFprobe 已安装并检查音频格式') from exc
+    return value
+
+
+def prepare_audio_composition(user_id, entry, incoming):
+    composer = incoming.get('audioComposer')
+    if not isinstance(composer, dict):
+        raise ValueError('音频节点参数无效')
+    mode = str(incoming.get('mode') or '')
+    caps = audio_workflow_capabilities(entry)
+    if mode not in caps['modes'] or mode != composer.get('mode'):
+        raise ValueError('当前模型的接口不支持' + _AUDIO_MODE_NAMES.get(mode, '此音频模式'))
+    submode = composer.get('voiceDesignMode', 'text') if mode == 'voice-design' else ''
+    if mode == 'voice-design' and submode not in caps['designModes']:
+        raise ValueError('当前模型不支持所选的音色生成方式')
+    if composer.get('removeNoise') and (submode != 'clone' or not caps.get('cloneDenoise')):
+        raise ValueError('当前模型的接口未提供克隆音频降噪')
+    refs = incoming.get('sourceAudios') or []
+    limit = 1 if submode == 'clone' else caps['referenceLimit']
+    if not isinstance(refs, list) or len(refs) > limit:
+        raise ValueError('当前模型不接收参考音频' if not limit else f'此模式最多接收 {limit} 个参考音频')
+    if submode == 'clone' and len(refs) != 1:
+        raise ValueError('请先上传、录制或从画布选择一段用于克隆的音频')
+    inputs = [video_reference_values(user_id, ref, 'audio')[1] for ref in refs]
+    if submode == 'clone' and official_audio_schema(entry):
+        inputs[0] = checked_clone_sample(entry, inputs[0], composer.get('recorded') is True)
+    text = str(incoming.get('text') or '').strip()
+    text_size = len(text)
+    prompt_spec = official_audio_schema(entry).get('properties', {}).get('prompt', {})
+    text_mode = 'lyrics2audio' if mode == 'music' and composer.get('inputType') == 'lyrics' else 'text2audio'
+    limit = prompt_spec.get('modeTypeMaxLengths', {}).get(text_mode) or prompt_spec.get('maxLength') or 4000
+    if submode == 'text' and not 20 <= text_size <= 1000:
+        raise ValueError('音色描述需为 20–1000 字')
+    if prompt_spec and not submode and text_size > limit:
+        raise ValueError(f'超过当前模型的字数限制（{limit} 字）')
+    if submode != 'clone' and not text:
+        raise ValueError('请先填写' + _AUDIO_MODE_NAMES[mode] + '的内容')
+    spec = dict(incoming.get('spec') or {}) if isinstance(incoming.get('spec'), dict) else {}
+    if inputs and entry.get('requestProfile') == 'openai-audio-generation' and caps['referenceField']:
+        spec[caps['referenceField']] = inputs[0]
+    voice = str(composer.get('voice', incoming.get('voice')) or '').strip()
+    speaker_inputs = []
+    if mode == 'speech':
+        text, speaker_inputs = speech_speaker_inputs(entry, text, composer.get('speakers', []), len(inputs), user_id)
+        expression = composer.get('expression')
+        language = composer.get('language')
+        if voice:
+            if 'voice_id' in spec:
+                spec['voice_id'] = voice
+        language_key = next((key for key in ('language','language_code','language_boost') if key in spec), None)
+        expression_key = next((key for key in ('expression','emotion','emotion_type','stability') if key in spec), None)
+        if language and language_key:
+            spec[language_key] = language
+        if expression not in (None, '') and expression_key:
+            spec[expression_key] = expression
+        # Older projects may carry a composer-only direction. New controls send the typed value
+        # in the model's declared field (including numeric stability = 0).
+        missing_expression = expression not in (None, '', 'natural') and not expression_key
+        missing_language = language not in (None, '', 'auto', 'zh', 'zh-CN') and not language_key
+        if missing_expression or missing_language:
+            directions = []
+            if missing_expression:
+                directions.append('声音表现力 ' + {'deep':'深沉','bright':'明亮','soft':'柔和','warm':'温暖'}.get(expression, str(expression)))
+            if missing_language:
+                directions.append('朗读语言 ' + str(language))
+            if native_minimax_voice(entry):
+                if missing_language:
+                    spec['language'] = language
+                if missing_expression:
+                    spec['expression'] = expression
+            elif str(entry.get('model') or '').startswith('gpt-4o-mini-tts') or 'instructions' in spec:
+                spec['instructions'] = '。'.join(filter(None, [spec.get('instructions'), *directions]))
+            elif re.match(r'^(?:gem-3\.1-tts|gemini-.*-tts)$', str(entry.get('model') or '')):
+                text = '。'.join(directions) + '\n请只朗读以下台词：\n' + text
+            else:
+                raise ValueError('此模型的接口不支持所选的表现力或语言，请调整参数或切换配音模型')
+    elif mode == 'music':
+        form = composer.get('inputType', 'instrumental')
+        if form not in ('instrumental', 'description', 'lyrics'):
+            raise ValueError('请选择有效的音乐输入形态')
+        if caps['music']['lyricsOnly'] and form != 'lyrics':
+            raise ValueError('此模型的音乐输入形态为歌词创作')
+        tags = composer.get('styleTags') or []
+        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+            raise ValueError('音乐风格选项无效')
+        tags = list(dict.fromkeys(tag.strip() for tag in tags if tag.strip()))
+        music = caps['music']
+        composer = {**composer, 'styleTags':tags, 'styleSeparator':', ' if music['styleTags'] else '、'}
+        if music.get('voiceFilterModel'):
+            spec.pop('voice', None)
+            spec.pop('voice_id', None)
+            if voice and form != 'instrumental':
+                spec['voice_id'] = voice
+        if music['maxSelected'] and len(tags) > music['maxSelected']:
+            raise ValueError('最多选择 ' + str(music['maxSelected']) + ' 个音乐风格')
+        style = composer['styleSeparator'].join(tags)
+        spec.pop('lyrics', None)
+        if form == 'lyrics':
+            if not caps['music']['lyrics']:
+                raise ValueError('此模型的接口没有歌词输入字段')
+            if caps['music']['lyricsSections']:
+                sections = {'主歌':'Verse', '副歌':'Chorus', '前奏':'Intro', '预副歌':'Pre-Chorus', '桥段':'Bridge', '尾奏':'Outro'}
+                def section_line(match):
+                    name = match.group(1)
+                    start, end = match.span()
+                    before = '\n' if start and text[start - 1] != '\n' else ''
+                    after = '\n' if end < len(text) and text[end] != '\n' else ''
+                    return before + '[' + sections.get(name, name) + ']' + after
+                labels = '|'.join((*sections, *sections.values()))
+                text = re.sub(r'[ \t]*[\[【](' + labels + r')[\]】][ \t]*', section_line, text)
+        limits = caps['music']['limits']
+        combined = '\n'.join(filter(None, (style, text)))
+        if ((limits.get('style') and len(style) > limits['style'])
+                or (form == 'lyrics' and limits.get('lyrics') and len(text) > limits['lyrics'])
+                or ((maximum := limits.get('combined') or (form != 'lyrics' and limits.get('description'))) and len(combined) > maximum)):
+            raise ValueError('音乐风格、歌词或描述超过当前模型的字数限制')
+        if form == 'lyrics':
+            spec['lyrics'], text = text, '根据所给歌词创作人声歌曲'
+        if form == 'instrumental':
+            text = '纯乐器演奏，无人声。' + text
+            voice = ''
+            for key in ('voice_id', 'voice', 'vocal_gender'):
+                spec.pop(key, None)
+    if not text and submode == 'clone' and not (eleven_voice_model(entry) or native_minimax_voice(entry)):
+        text = '根据所提供的参考音频克隆音色'
+    return {**incoming, 'text':text, 'voice':voice, 'spec':spec, 'sourceAudios':inputs,
+            'audioComposer':{**composer, 'speakerInputs':speaker_inputs, 'voiceDesignMode':submode}}
+
+
 def run_audio_job_in_background(job_id):
     """音频（TTS）任务：后台线程里跑完整合成，完成后把结果写回 job 快照。"""
     with AUDIO_JOB_LOCK:
@@ -7950,8 +8670,9 @@ def run_audio_job_in_background(job_id):
         if job.get('roleVoiceProfile', {}).get('kind') == 'preview':
             save_eleven_voice_previews(job, entry)
             return
-        audio_data, error = call_tts(
+        audio_data, error = call_audio_composer(
             entry, payload.get('text'),
+            job=job, composer=payload.get('audioComposer'), refs=payload.get('sourceAudios') or [],
             voice=payload.get('voice') or 'alloy',
             speed=payload.get('speed') or 1.0,
             pitch=payload.get('pitch') or 0,
@@ -7979,18 +8700,25 @@ def create_audio_job(user, incoming, workspace_id=''):
     与 /api/ai/tts 的同步路径共用同一套模型校验，区别只在「立即等结果」还是「先返回 jobId 再轮询」。
     """
     text = str(incoming.get('text') or '').strip()
-    if not text:
+    if not text and 'audioComposer' not in incoming:
         return None, {'error': 'missing_text', 'message': '请先写下要朗读的文本', 'status': 400}
     model_id = str(incoming.get('modelId') or '').strip()
     entry = next((m for m in visible_ai_models(user['id'])
                   if m.get('id') == model_id and m.get('enabled') and model_has_usage(m, 'tts')), None) if model_id else None
     if not entry:
         return None, {'error': 'tts_model_not_found', 'message': '所选 TTS 模型不存在或未启用，请在管理后台「模型接入」中配置文字转语音模型', 'status': 400}
+    if 'audioComposer' in incoming:
+        try:
+            incoming = prepare_audio_composition(user['id'], entry, incoming)
+        except ValueError as exc:
+            return None, {'error':'invalid_audio_options', 'message':str(exc), 'status':400}
+    original_text = text
+    text = str(incoming.get('text') or '').strip()
     job = {
         'id': f'job-{uuid.uuid4().hex[:10]}', 'kind': 'audio', 'userId': user['id'],
         'projectId': incoming.get('projectId'), 'outputId': str(incoming.get('outputId') or '')[:100],
         'modelId': model_id, 'provider': entry.get('provider') or entry.get('protocol') or 'tts',
-        'prompt': text, 'audioMode': str(incoming.get('mode') or 'speech')[:20],
+        'prompt': original_text, 'audioMode': str(incoming.get('mode') or 'speech')[:20],
         'status': 'queued', 'stage': 'submitted', 'progress': None,
         'simulated': False, 'createdAt': now(), 'workspaceId': workspace_id,
     }
@@ -8005,6 +8733,9 @@ def create_audio_job(user, incoming, workspace_id=''):
             if not 20 <= len(description) <= 1000 or not 100 <= len(text) <= 1000:
                 return None, {'error':'invalid_voice_design','message':'音色描述需 20–1000 字，试听台词需 100–1000 字。','status':400}
             job['roleVoiceProfile'].update(kind='preview', voice='', provider='elevenlabs')
+    if job['audioMode'] == 'voice-design' and eleven_voice_model(entry) and incoming.get('audioComposer', {}).get('voiceDesignMode') == 'text':
+        job['roleVoiceName'] = original_text[:30]
+        job['roleVoiceProfile'] = {'kind':'preview', 'provider':'elevenlabs', 'modelId':model_id, 'description':original_text}
     job['charge'] = open_generation_charge(user, entry, prompt_text=text, calls=1, label=entry.get('name'))
     # ★★ 统一媒体端点（`POST /v1/media/generate`）是**天生异步**的：提交拿任务号，进度靠轮询。
     #    与图片那边（create_image_job）同款分流 —— 不进「后台线程 + 无任务号」的同步模式。
@@ -8012,7 +8743,7 @@ def create_audio_job(user, incoming, workspace_id=''):
     if media_generate_entry(entry):
         submitted, submit_error = submit_audio_media_generate(
             entry, text, voice=str(incoming.get('voice') or ''),
-            spec=media_audio_spec(incoming))
+            spec=media_audio_spec(incoming), **({'composer':incoming['audioComposer'], 'refs':incoming['sourceAudios']} if 'audioComposer' in incoming else {}))
         provider_id = extract_provider_job_id(submitted) if submitted else ''
         if provider_id:
             job.update({'providerJobId': provider_id, 'providerProtocol': entry.get('protocol') or 'audio',
@@ -8033,6 +8764,7 @@ def create_audio_job(user, incoming, workspace_id=''):
             'voice': incoming.get('voice'), 'speed': incoming.get('speed'),
             'pitch': incoming.get('pitch'), 'volume': incoming.get('volume'),
             'mode': incoming.get('mode'),
+            'audioComposer': incoming.get('audioComposer'), 'sourceAudios': incoming.get('sourceAudios') or [],
             # ★ 音频规格（模型专有参数）必须显式带上 —— 白名单漏一个键 = 静默丢弃。
             'spec': sanitize_audio_spec(incoming.get('spec')),
         }
@@ -8200,12 +8932,12 @@ def recover_studio_video(job, depth_service=None):
         return {**job, 'videoUrl': '', 'videoPersistError': '没有可查询的供应商任务编号'}
     if job.get('providerProtocol') == DEPTH_PROTOCOL:
         if depth_service is None:
-            return {**job, 'videoUrl': '', 'videoPersistError': 'MediaKit 服务暂不可用'}
+            return {**job, 'videoUrl': '', 'videoPersistError': '深度提取服务暂不可用'}
         current = dict(job)
         try:
             depth_service.fetch_result(current)
         except DepthPaused:
-            return {**job, 'videoUrl': '', 'videoPersistError': 'MediaKit 服务正在关闭，请在重新打开画布后取回'}
+            return {**job, 'videoUrl': '', 'videoPersistError': '深度提取服务正在关闭，请在重新打开画布后取回'}
         except (DepthError, ValueError, OSError) as error:
             return {**job, 'videoUrl': '', 'videoPersistError': str(error)}
         return current
@@ -8228,6 +8960,21 @@ def recover_studio_video(job, depth_service=None):
     if failure:
         return {**job, 'videoUrl': '', 'videoPersistError': failure}
     return {**job, 'videoUrl': ''}
+
+
+def media_result_view(job):
+    """Return the output a canvas node can use, omitting the job's input media."""
+    kind = job.get('kind') or 'video'
+    fields = ('id', 'status', 'projectId', 'outputId', 'name', 'prompt', 'createdAt', 'rating')
+    result = {key: job[key] for key in fields if key in job}
+    result['kind'] = kind
+    if kind in {'image', 'video', 'audio'}:
+        url_key, data_key = kind + 'Url', kind + 'Data'
+        if job.get(url_key):
+            result[url_key] = job[url_key]
+        elif job.get(data_key):
+            result[data_key] = job[data_key]
+    return result
 
 
 def studio_job_view(job):
@@ -8474,6 +9221,71 @@ def finite_canvas_number(value, default=0.0):
     return number if math.isfinite(number) else default
 
 
+def clean_element_draft(value):
+    draft = value if isinstance(value, dict) else {}
+
+    def media(item):
+        if not isinstance(item, dict):
+            return None
+        name = str(item.get('name') or '')[:200]
+        node_id = item.get('nodeId')
+        if isinstance(node_id, str) and node_id.strip():
+            return {'nodeId': node_id.strip()[:100], 'name': name}
+        url = item.get('url')
+        if not isinstance(url, str) or not url or len(url) > 8192 or any(ord(c) < 32 for c in url):
+            return None
+        if not re.fullmatch(r'/media/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*', url):
+            try:
+                parts = urlparse(url)
+                if parts.scheme not in ('https', 'http') or not parts.hostname or parts.username is not None or '\\' in url:
+                    return None
+            except ValueError:
+                return None
+        return {'url':url, 'name':name}
+
+    images = draft.get('images')
+    return {'mode':'motion' if draft.get('mode') == 'motion' else 'replace',
+            'images':[m for item in images[:30] if (m := media(item))] if isinstance(images, list) else [],
+            'video':media(draft.get('video')),
+            **{key:str(draft.get(key) or '')[:limit] for key, limit in (
+                ('prompt', 60000), ('modelId', 200), ('resolution', 80), ('duration', 40))}}
+
+
+def clean_film_camera(value):
+    return {'enabled': value.get('enabled') is True,
+            **{key: str(value.get(key) or '')[:120] for key in ('camera', 'lens', 'focal', 'aperture')}}
+
+
+def clean_film_source(source):
+    if not isinstance(source, dict) or source.get('kind') not in ('style', 'palette', 'composition', 'rhythm'):
+        return None
+    item = source.get('item')
+    if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip() for k in ('id','name','prompt')):
+        return None
+    cleaned = {k: item[k][:limit] for k,limit in (('id',120),('name',180),('prompt',24000))}
+    if isinstance(item.get('linkedPrompt'), str):
+        cleaned['linkedPrompt'] = item['linkedPrompt'][:24000]
+    for key in ('source','authorName','category','paletteRule'):
+        if isinstance(item.get(key), str):
+            cleaned[key] = item[key][:160]
+    for key in ('cover','preview','sourceImageUrl','coverUrl'):
+        url = item.get(key)
+        if not isinstance(url, str):
+            continue
+        if len(url) <= 4096 and url.startswith(('assets/','_relight_presets/','/assets/','/media/','https://')):
+            cleaned[key] = url
+        elif len(url) <= 1500000 and re.fullmatch(r'data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+=*', url):
+            cleaned[key] = url
+    if isinstance(item.get('colors'), list):
+        cleaned['colors'] = [v for v in item['colors'][:32] if isinstance(v,str) and re.fullmatch(r'#[0-9a-fA-F]{3,8}', v)]
+    if isinstance(item.get('models'), list):
+        cleaned['models'] = [v[:120] for v in item['models'][:40] if isinstance(v,str)]
+    if isinstance(item.get('samplePoints'), list):
+        cleaned['samplePoints'] = [{k:max(0, min(1, finite_canvas_number(point.get(k)))) for k in ('x','y')}
+                                   for point in item['samplePoints'][:32] if isinstance(point,dict)]
+    return {'kind':source['kind'], 'owner':str(source.get('owner') or '')[:100], 'item':cleaned}
+
+
 def clean_graph(incoming):
     incoming = incoming if isinstance(incoming, dict) else {}
     for field in ('nodes', 'edges', 'groups'):
@@ -8503,7 +9315,33 @@ def clean_graph(incoming):
         title, copy_text = str(item.get('title') or ''), str(item.get('copy') or '')
         if item.get('title') is not None: node['title'] = title
         if item.get('copy') is not None: node['copy'] = copy_text
-        if node_type in ('image', 'model', 'output') and 'mediaPrompt' in item and (item['mediaPrompt'] is None or isinstance(item['mediaPrompt'], str)):
+        if node_type == 'prompt' and (guide := clean_film_source(item.get('filmSource'))):
+            node['filmSource'] = guide
+        if node_type in ('image','model','output'):
+            tone = item.get('styleTone')
+            if isinstance(tone, dict):
+                selections = {}
+                for field, kind in [('filmStyle','style'), ('palette','palette'), ('composition','composition'), ('rhythm','rhythm')]:
+                    if kind == 'rhythm' and node_type == 'image':
+                        continue
+                    if guide := clean_film_source({'kind':kind, 'item':tone.get(field)}):
+                        selections[field] = guide['item']
+                if selections:
+                    node['styleTone'] = selections
+            if item.get('filmGuideClosed') is True:
+                node['filmGuideClosed'] = True
+            if isinstance(item.get('filmCamera'), dict):
+                node['filmCamera'] = clean_film_camera(item['filmCamera'])
+        if node_type == 'element-replace':
+            node['elementDraft'] = clean_element_draft(item.get('elementDraft'))
+        if node_type == 'shot-breakdown':
+            from shot_breakdown import DIMENSIONS, request_marker
+            dimensions = item.get('breakdownDimensions', list(DIMENSIONS))
+            node['breakdownDimensions'] = [key for key in DIMENSIONS if isinstance(dimensions, list) and key in dimensions]
+            node['breakdownModel'] = str(item.get('breakdownModel') or '')[:200]
+            if item.get('breakdownRequest') is not None:
+                node['breakdownRequest'] = request_marker(item['breakdownRequest'])
+        if node_type in ('image', 'model', 'output', 'audio') and 'mediaPrompt' in item and (item['mediaPrompt'] is None or isinstance(item['mediaPrompt'], str)):
             node['mediaPrompt'] = item['mediaPrompt']
             mentions = item.get('mediaPromptMentions')
             if isinstance(mentions, list) and isinstance(item['mediaPrompt'], str):
@@ -8523,19 +9361,32 @@ def clean_graph(incoming):
                         entry['mediaType'] = str(mention['mediaType'])[:40]
                     saved_mentions.append(entry)
                 if saved_mentions: node['mediaPromptMentions'] = saved_mentions
+        if node_type in ('image', 'model', 'output', 'audio'):
+            for key in ('modelId', 'modelName'):
+                if isinstance(item.get(key), str) and item[key].strip():
+                    node[key] = item[key].strip()[:128]
+            if isinstance(item.get('referenceNodeIds'), list):
+                node['referenceNodeIds'] = [r[:100] for r in item['referenceNodeIds'] if isinstance(r, str) and r]
         profile = item.get('generationProfile')
         if node_type in ('image', 'model', 'output', 'script') and isinstance(profile, dict) and isinstance(profile.get('model'), str):
             cleaned = {'model': profile['model'][:128], 'specs': []}
-            for key in ('mode', 'operation'):
+            for key in ('mode', 'operation', 'modelId'):
                 if isinstance(profile.get(key), str):
                     cleaned[key] = profile[key][:80]
             if isinstance(profile.get('specs'), list):
                 cleaned['specs'] = [s[:80] for s in profile['specs'][:12] if isinstance(s, str)]
+            if isinstance(profile.get('boundMediaSlots'), dict):
+                cleaned['boundMediaSlots'] = {kind: count for kind,count in profile['boundMediaSlots'].items()
+                                             if kind in ('image','video','audio') and type(count) is int and count > 0}
             for key in ('audio', 'useWorkspace', 'firstFrameOnly'):
                 if isinstance(profile.get(key), bool):
                     cleaned[key] = profile[key]
             if cleaned['model']:
                 node['generationProfile'] = cleaned
+        if node_type in ('prompt', 'image', 'model', 'output', 'audio'):
+            for field in ('expandedGeneratorWidth', 'expandedGeneratorHeight'):
+                if type(item.get(field)) is int and 0 < item[field] <= 32768:
+                    node[field] = item[field]
         # Text generation instructions and generated body are independent fields.
         if node_type == 'prompt' and item.get('textInstruction') is not None:
             node['textInstruction'] = str(item.get('textInstruction') or '')
@@ -8548,11 +9399,22 @@ def clean_graph(incoming):
             node['audioUrl'] = audio_url
         if item.get('audioName'):
             node['audioName'] = str(item['audioName'])[:200]
+        if item.get('type') == 'audio' and isinstance(item.get('audioComposer'), dict):
+            composer = item['audioComposer']
+            modes = ('speech', 'music', 'sound-effect', 'voice-design')
+            values = composer.get('byMode')
+            node['audioComposer'] = {
+                'mode': composer.get('mode') if composer.get('mode') in modes else 'speech',
+                'byMode': {key: values[key] for key in modes if isinstance(values.get(key), dict)}
+                    if isinstance(values, dict) else {},
+            }
         if item.get('type') == 'audio' and isinstance(item.get('roleVoice'), str):
             node['roleVoice'] = item['roleVoice'][:20000]
         for field in ('generationJobId', 'appliedGenerationJobId'):
             if item.get(field):
                 node[field] = str(item[field])[:100]
+        if node_type in ('image', 'model', 'output', 'audio') and item.get('mediaReplaced') is True:
+            node['mediaReplaced'] = True
         # The full base64 preview (previewData) stays client-side only; the server keeps just the
         # asset reference so projects.json does not balloon to tens of megabytes.
         generated = item.get('generated')
@@ -8567,6 +9429,21 @@ def clean_graph(incoming):
         # 服务端不存它 → 刷新后这个节点没有任何图片来源 → 空白卡。
         preview_media = str(item.get('previewMedia') or '').strip()[:300]
         if preview_media: node['previewMedia'] = preview_media
+        if node_type == 'image':
+            results = item.get('imageResults')
+            if isinstance(results, list):
+                images = []
+                for result in results:
+                    if not isinstance(result, dict):
+                        continue
+                    url = result.get('url')
+                    if isinstance(url, str) and url.startswith('/media/') and MEDIA_SAFE_NAME.fullmatch(url[7:]):
+                        images.append({'url': url, 'name': str(result.get('name') or '')[:200],
+                                       'jobId': str(result.get('jobId') or '')[:100]})
+                if images:
+                    node['imageResults'] = images
+            if item.get('imageBatchAction') in ('start', 'append'):
+                node['imageBatchAction'] = item['imageBatchAction']
         # 卡片层级（右键「置于顶层 / 置于底层」）：`applySavedNodeLayers` 载入时按它排序。
         # 同样漏了 → 刷新后叠放次序悄悄回到默认，用户只会觉得「怎么又乱了」。
         try:
@@ -8684,6 +9561,9 @@ def clean_graph(incoming):
         if node_type == 'prompt':
             rich_html = sanitize_rich_text(item.get('copyHtml'))
             if rich_html: node['copyHtml'] = rich_html
+            baseline = item.get('promptPresetBaseline')
+            if isinstance(baseline, dict) and isinstance(baseline.get('hash'), str) and re.fullmatch(r'[0-9a-z]{1,8}-[0-9a-z]{1,7}', baseline['hash']):
+                node['promptPresetBaseline'] = {'hash': baseline['hash']}
         # 分组成员标记：分组框渲染依赖它。
         node_group = str(item.get('groupId') or '').strip()[:60]
         if node_group: node['groupId'] = node_group
@@ -8751,7 +9631,8 @@ def clean_graph(incoming):
         for field in ('x', 'y', 'w', 'h'):
             entry[field] = round(finite_canvas_number(group.get(field)), 2)
         groups.append(entry)
-    node_ids, edges, seen_edges = {item['id'] for item in nodes}, [], set()
+    node_ids = {item['id'] for item in nodes} | {group['id'] for group in groups}
+    edges, seen_edges = [], set()
     for item in incoming.get('edges') or []:
         if not isinstance(item, dict): continue
         source, target = str(item.get('source') or '').strip(), str(item.get('target') or '').strip()
@@ -8811,7 +9692,8 @@ def clean_project(incoming, project_id=None):
             'duration': duration,
             'resolution': str(generation.get('resolution') or '720P')[:40],
             'cameraMove': str(generation.get('cameraMove') or '')[:120],
-            'generateAudio': generation.get('generateAudio', True) is True,
+            'generateAudio': video_audio_enabled(generation.get('generateAudio', True)),
+            **({'audioPreferenceExplicit': True} if generation.get('audioPreferenceExplicit') is True else {}),
             'generateCount': generation.get('generateCount') if generation.get('generateCount') in (1, 2, 4) else 1,
             **({'modelOptions': generation['modelOptions']} if isinstance(generation.get('modelOptions'), dict) else {}),
             **({'referenceMode': reference_mode} if reference_mode else {}),
@@ -8834,10 +9716,7 @@ def clean_project(incoming, project_id=None):
         project['imageGenerationSettings']['quality'] = str(image_generation.get('quality') or 'standard')[:40]
         camera = image_generation.get('cameraControl')
         if isinstance(camera, dict):
-            project['imageGenerationSettings']['cameraControl'] = {
-                'enabled': camera.get('enabled') is True,
-                **{key: str(camera.get(key) or '')[:120] for key in ('camera', 'lens', 'focal', 'aperture')},
-            }
+            project['imageGenerationSettings']['cameraControl'] = clean_film_camera(camera)
         options = image_generation.get('modelOptions')
         if isinstance(options, dict):
             project['imageGenerationSettings']['modelOptions'] = options
@@ -9037,6 +9916,18 @@ TEXT_GENERATION_SYSTEM_HINT = (
 
 
 def text_generation_profile(purpose='text'):
+    if purpose == 'script_storyboard':
+        return (
+            '你是分镜师。依据用户提供的故事、人物参考图和风格，用中文编写完整、连续、可拍摄的分镜。'
+            '参考图按发送顺序从1编号。保持人物、服装、道具和空间关系一致，遵守用户要求的镜头数与节奏。'
+            '只返回一个完整合法的 JSON 对象，结构为 '
+            '{"style":"全局风格","assets":[{"kind":"character|scene|prop","name":"资产名","desc":"外观或环境设定",'
+            '"referenceImage":0}],"shots":[{"duration":5,"description":"画面动作与构图，用 @资产名 引用出镜资产",'
+            '"shotSize":"景别","emotion":"情绪","lighting":"光影","cameraMove":"运镜","props":"道具",'
+            '"dialogueLines":[{"type":"line|narration","roleName":"说话角色","text":"台词或旁白"}],'
+            '"sfx":"声音设计","prompt":"可直接使用的静帧分镜提示词","videoPrompt":"可直接使用的动作及运镜提示词"}]}。'
+            '资产名与台词角色名保持统一。仅在参考图确实对应资产时填入其编号，否则填0。'
+            '每镜必须有画面描述，时长为5至15之间的整数秒。若无对白或资产，对应数组留空。', 12000, 180)
     if purpose == 'scene_agent':
         return ('你是3D预演场景助手。严格遵循用户提供的数据工具协议，只输出完整合法JSON。'
                 '使用当前场景和对话记录进行增量修改，不输出代码，不编造已执行的结果。', 12000, 180)
@@ -9126,7 +10017,7 @@ def _translate_segment(segment, entry):
     return (cleaned or None), None
 
 
-def translate_prompt_text(text, model_id='', user_id=''):
+def translate_prompt_text(text, entry):
     """把提示词在中英之间互译，结构标记原样保留。返回 (译文, error, direction)。
 
     **所有分支都必须返回三元组** —— 之前有两个分支漏了 direction，调用方按三个值解包，
@@ -9137,16 +10028,6 @@ def translate_prompt_text(text, model_id='', user_id=''):
     direction = 'zh->en' if re.search(r'[\u4e00-\u9fff]', raw) else 'en->zh'
     if not raw.strip():
         return None, '请先填写提示词，再进行翻译', direction
-    entry = None
-    if model_id:
-        entry = next((item for item in visible_ai_models(user_id) if item.get('id') == model_id and item.get('enabled')), None)
-        if not entry:
-            return None, '所选文本模型不存在或未启用，请在管理后台「模型接入」中配置', direction
-    if not entry:
-        entry = next((item for item in visible_ai_models(user_id)
-                      if model_supports_vision(item) and item.get('enabled') and provider_has_credentials(item)), None)
-    if not entry:
-        entry = default_text_model_entry()
     if not entry:
         return None, '未配置语言模型：请在管理后台「模型接入」添加并启用一个文本模型', direction
     parts = PROMPT_PLACEHOLDER_RE.split(raw)   # 带捕获组 → 奇数下标就是被保护的标记
@@ -9238,14 +10119,18 @@ def probe_models_endpoint_cached(entry, timeout=15):
 
 
 
-def eleven_voice_model(entry):
-    """Voice Design and speech are enabled only on the native ElevenLabs TTS API."""
-    if not entry or media_generate_entry(entry) or not re.fullmatch(r'eleven_(?:v4(?:_turbo)?|v3(?:_conversational)?|multilingual_v2|(?:flash|turbo)_v2(?:_5)?|monolingual_v1)', str(entry.get('model') or '')):
-        return False
+def native_eleven_origin(entry):
     try:
-        return http_origin(entry.get('baseUrl')) == ('https','api.elevenlabs.io',443) and urlparse(entry['baseUrl']).path.rstrip('/') in ('','/v1')
+        return (bool(entry) and not media_generate_entry(entry)
+                and http_origin(entry.get('baseUrl')) == ('https','api.elevenlabs.io',443)
+                and urlparse(entry['baseUrl']).path.rstrip('/') in ('', '/v1'))
     except (ValueError, urllib_error.URLError):
         return False
+
+
+def eleven_voice_model(entry):
+    return bool(entry and re.fullmatch(r'eleven_(?:v4(?:_turbo)?|v3(?:_conversational)?|multilingual_v2|(?:flash|turbo)_v2(?:_5)?|monolingual_v1)',
+                                        str(entry.get('model') or '')) and native_eleven_origin(entry))
 
 
 def eleven_headers(entry):
@@ -9254,8 +10139,13 @@ def eleven_headers(entry):
 
 def save_eleven_voice_previews(job, entry):
     profile = job['roleVoiceProfile']
+    body = {'voice_description':profile['description']}
+    if job.get('audioMode') == 'voice-design':
+        body['auto_generate_text'] = True
+    else:
+        body['text'] = job['prompt']
     _, response, error = http_json_request('https://api.elevenlabs.io/v1/text-to-voice/design',
-        {'voice_description':profile['description'], 'text':job['prompt']}, eleven_headers(entry), timeout=120)
+        body, eleven_headers(entry), timeout=120)
     if error:
         raise ValueError(error)
     candidates = []
@@ -9287,6 +10177,7 @@ def save_eleven_voice_previews(job, entry):
         if i:
             candidate['id'] = 'job-' + uuid.uuid4().hex[:10]
             candidate.pop('charge',None)
+            candidate.pop('outputId',None)
         append_job(candidate)
 
 
@@ -9357,6 +10248,123 @@ def registered_role_voice(job, user_id, name, metadata):
         return {'kind':'registered','provider':'elevenlabs','modelId':profile['modelId'],'voice':state['voiceId']}
 
 
+def native_minimax_voice(entry):
+    if not entry or not re.fullmatch(r'(?:speech-(?:2\.[68]|0[12])-(?:hd|turbo)|minimax-voice-design)', str(entry.get('model') or '')):
+        return False
+    url = urlparse(str(entry.get('baseUrl') or ''))
+    return not media_generate_entry(entry) and url.scheme == 'https' and url.netloc in ('api.minimax.io','api.minimaxi.com') and url.path.rstrip('/') in ('','/v1')
+
+
+def clone_upload(entry, ref, path, file_key, fields):
+    mime, data = decode_data_uri(provider_inline_reference(ref, 'audio'))
+    if not data or not mime.startswith('audio/'):
+        raise ValueError('克隆音色需要有效的音频文件')
+    boundary = 'CanvasFlow' + uuid.uuid4().hex
+    ext = media_ext(mime) or '.wav'
+    parts = ''.join(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n' for key, value in fields.items())
+    body = (parts + f'--{boundary}\r\nContent-Disposition: form-data; name="{file_key}"; filename="sample{ext}"\r\n'
+            f'Content-Type: {mime}\r\n\r\n').encode() + data + f'\r\n--{boundary}--\r\n'.encode()
+    headers = eleven_headers(entry) if native_eleven_origin(entry) else auth_headers(entry)
+    headers['Content-Type'] = 'multipart/form-data; boundary=' + boundary
+    _, result, error = http_body_request(path, body, headers, timeout=120)
+    if error or not isinstance(result, dict):
+        raise ValueError(error or '供应商没有返回音色素材上传结果')
+    return result
+
+
+def minimax_voice_request(entry, path, body):
+    url = 'https://' + urlparse(entry['baseUrl']).netloc + '/v1/' + path
+    _, result, error = http_json_request(url, body, auth_headers(entry), timeout=120)
+    status = (result.get('base_resp') or {}) if isinstance(result, dict) else {}
+    if error or status.get('status_code') != 0:
+        raise ValueError(error or status.get('status_msg') or 'MiniMax 未返回成功状态')
+    return result
+
+
+def minimax_audio_hex(value):
+    raw = bytes.fromhex(value or '')
+    mime = sniff_media_mime(raw)
+    if not mime.startswith('audio/'):
+        raise ValueError('MiniMax 未返回有效的试听音频')
+    return 'data:' + mime + ';base64,' + base64.b64encode(raw).decode()
+
+
+def call_audio_composer(entry, text, *, job, composer, refs, mode='speech', spec=None, **options):
+    if composer is None or mode == 'speech':
+        if composer and composer.get('speakerInputs'):
+            spec = {**(spec or {}), 'speakers':composer['speakerInputs']}
+        if composer and eleven_voice_model(entry) and not composer.get('voice') and options.get('voice') in ('', None, 'alloy'):
+            voices, error = fetch_model_voices(entry, entry['model'])
+            if not voices:
+                return None, error or '该账户没有可用音色，请在供应商处添加音色'
+            options['voice'] = voices[0]['id']
+        return call_tts(entry, text, mode=mode, spec=spec, **options)
+    if native_minimax_voice(entry) and mode == 'voice-design':
+        preview = (official_audio_schema(entry).get('properties') or {}).get('previewText') or {}
+        sample = preview.get('default') or '你好，欢迎试听这段声音。'
+        if composer['voiceDesignMode'] == 'clone':
+            base = 'https://' + urlparse(entry['baseUrl']).netloc
+            uploaded = clone_upload(entry, refs[0], base + '/v1/files/upload', 'file', {'purpose':'voice_clone'})
+            file_id = (uploaded.get('file') or {}).get('file_id')
+            if not file_id:
+                raise ValueError((uploaded.get('base_resp') or {}).get('status_msg') or 'MiniMax 未返回文件 ID')
+            voice = 'CanvasFlow-' + uuid.uuid4().hex
+            result = minimax_voice_request(entry, 'voice_clone', {'file_id':file_id, 'voice_id':voice, 'text':text or sample,
+                                          'model':entry['model'], 'need_noise_reduction':composer.get('removeNoise') is True})
+            audition = result.get('demo_audio') or ''
+            if not isinstance(audition, str) or not audition.startswith('https://'):
+                raise ValueError('MiniMax 已创建音色 ' + voice + '，但未返回试听音频地址')
+        else:
+            result = minimax_voice_request(entry, 'voice_design', {'prompt':text, 'preview_text':sample})
+            audition, voice = minimax_audio_hex(result.get('trial_audio')), result.get('voice_id')
+        if not isinstance(voice, str) or not voice:
+            raise ValueError('MiniMax 未返回音色 ID')
+        job.update(roleVoiceName=(text or '克隆音色')[:30], roleVoiceProfile={'provider':'minimax','kind':'registered','modelId':entry['id'],'voice':voice})
+        return audition, None
+    if native_eleven_origin(entry):
+        if mode == 'sound-effect':
+            body = {'text':text, 'model_id':entry['model']}
+            body.update({k:v for k,v in (spec or {}).items() if k in ('duration_seconds','prompt_influence','loop')})
+            raw, _, error = request_bytes_candidates(['https://api.elevenlabs.io/v1/sound-generation'],
+                body, eleven_headers(entry), 120, expected_audio=True)
+            return ('data:audio/mpeg;base64,' + base64.b64encode(raw).decode(), None) if raw else (None, error)
+        if mode == 'voice-design' and composer['voiceDesignMode'] == 'clone':
+            name = 'CanvasFlow ' + job['id']
+            fields = {'name':name, 'remove_background_noise':'true' if composer.get('removeNoise') is True else 'false'}
+            result = clone_upload(entry, refs[0], 'https://api.elevenlabs.io/v1/voices/add', 'files', fields)
+            if not re.fullmatch(r'[\w-]{1,160}', str(result.get('voice_id') or '')):
+                raise ValueError('供应商未返回克隆音色 ID')
+            voice_id = result['voice_id']
+            job.update(roleVoiceName=name, roleVoiceProfile={'provider':'elevenlabs', 'kind':'registered', 'modelId':entry['id'], 'voice':voice_id})
+            if result.get('requires_verification'):
+                raise ValueError('音色已创建，需在 ElevenLabs 完成声音验证后才能试听。音色 ID ' + voice_id)
+            sample, error = call_tts(entry, text or '你好，欢迎试听这段声音。', voice=voice_id)
+            return sample, ('音色已创建（' + voice_id + '），试听失败：' + str(error)) if error else None
+    if entry.get('requestProfile') == 'openai-audio-generation':
+        params = sanitize_audio_spec(spec)
+        if mode == 'music':
+            style_schema = {row.get('field') or row.get('key'):row for row in (spec_rows_for_entry(entry, 'audio') or [])}
+            style_schema.update({row['name']:row for row in upstream_contract(entry).get('params', []) if row.get('name')})
+            if official_audio_schema(entry).get('config', {}).get('musicFeatures', {}).get('styleTags'):
+                style_schema.setdefault('musicStyleTags', {})
+            text, style_params = music_style_request(text, composer, style_schema)
+            if composer.get('styleTags') or composer.get('styleSelectionExplicit'):
+                for key in _MUSIC_STYLE_FIELDS:
+                    params.pop(key, None)
+            params.update(style_params)
+            params['is_instrumental'] = composer.get('inputType') == 'instrumental'
+        if composer.get('voice') and mode == 'music' and composer.get('inputType') != 'instrumental':
+            music = audio_workflow_capabilities(entry).get('music', {})
+            if not music.get('singingVoice'):
+                raise ValueError('此音乐模型的接口不支持选择歌声音色')
+            params['voice_id' if music.get('voiceFilterModel') else 'voice'] = composer['voice']
+        body = {**params, 'model':entry['model'], 'input':text, 'mode':mode}
+        raw, _, error = request_bytes_candidates(endpoint_candidates(entry['baseUrl'], 'audio/generations'),
+            body, auth_headers(entry, entry.get('apiKey'), {'Content-Type':'application/json'}), 120, expected_audio=True)
+        return ('data:' + (sniff_media_mime(raw) or 'audio/mpeg') + ';base64,' + base64.b64encode(raw).decode(), None) if raw else (None, error)
+    raise ValueError('此音频模式需要支持它的生成接口')
+
+
 def call_tts(entry, text, voice='alloy', speed=1.0, pitch=0, volume=1.0, mode='speech', timeout=None, trace=None, spec=None):
     """OpenAI Audio Speech 协议（POST {baseUrl}/audio/speech），返回 mp3 的 data URI。"""
     timeout = timeout or provider_timeout_value(entry, 'textExec', 60)
@@ -9388,6 +10396,40 @@ def call_tts(entry, text, voice='alloy', speed=1.0, pitch=0, volume=1.0, mode='s
         safe_volume = 1.0
     safe_mode = str(mode or 'speech').strip() or 'speech'
     payload = {'model': model, 'input': text, 'voice': str(voice or 'alloy'), 'speed': safe_speed, 'response_format': 'mp3'}
+    properties = official_audio_schema(entry).get('properties', {}) if safe_mode == 'speech' else {}
+    if (properties.get('voiceCard') or {}).get('voiceConfig', {}).get('submitMode') == 'speakers' and voice in (None, '', 'alloy'):
+        payload.pop('voice')
+    output_format = (spec or {}).get('format')
+    if output_format in ('wav', 'mp3', 'ogg_opus') and 'format' in properties:
+        payload['response_format'] = 'opus' if output_format == 'ogg_opus' else output_format
+    if native_minimax_voice(entry):
+        spec = spec or {}
+        # Design-only entries can speak with a registered MiniMax voice using the provider's preview synthesis model.
+        upstream = 'speech-2.8-hd' if model == 'minimax-voice-design' else model
+        setting = {'voice_id':spec.get('voice_setting_voice_id') or (voice if voice and voice != 'alloy' else 'male-qn-qingse'),
+                   'speed':spec.get('voice_setting_speed', safe_speed), 'pitch':spec.get('voice_setting_pitch', safe_pitch),
+                   'vol':spec.get('voice_setting_vol', safe_volume)}
+        expression = spec.get('emotion') or spec.get('expression')
+        if expression and expression not in ('自然', 'natural', 'auto'):
+            setting['emotion'] = 'calm' if expression == '平静' else expression
+        lang = spec.get('language_boost') or spec.get('language') or spec.get('language_code') or 'auto'
+        languages = {'zh':'Chinese', 'zh-CN':'Chinese', 'zh-HK':'Chinese,Yue', 'en':'English', 'en-US':'English',
+                     'ja':'Japanese', 'ko':'Korean', 'es':'Spanish', 'es-MX':'Spanish', 'es-ES':'Spanish',
+                     'de':'German', 'fr':'French', 'pt-BR':'Portuguese', 'pt-PT':'Portuguese', 'th':'Thai',
+                     'id':'Indonesian', 'vi':'Vietnamese', 'ms':'Malay', 'ar':'Arabic', 'fil':'Filipino',
+                     'it':'Italian', 'ru':'Russian', 'nl':'Dutch', 'pl':'Polish', 'tr':'Turkish'}
+        body = {'model':upstream, 'text':text, 'stream':False, 'voice_setting':setting, 'output_format':'hex',
+                'language_boost':languages.get(lang, lang),
+                'audio_setting':{k:spec[k] for k in ('sample_rate','bitrate','format','channel') if k in spec}}
+        modify = {key:spec['voice_modify_' + key] for key in ('pitch','intensity','timbre','sound_effects')
+                  if spec.get('voice_modify_' + key) not in (None, '')}
+        if modify:
+            body['voice_modify'] = modify
+        try:
+            response = minimax_voice_request(entry, 't2a_v2', body)
+            return minimax_audio_hex((response.get('data') or {}).get('audio')), None
+        except ValueError as exc:
+            return None, str(exc)
     # 请求形态 = 兼容 Audio Generations 时改走 audio/generations（与标准 audio/speech 是两条接口）。
     profile = str(entry.get('requestProfile') or '').strip()
     speech_path = 'audio/generations' if profile == 'openai-audio-generation' else 'audio/speech'
@@ -9413,7 +10455,8 @@ def call_tts(entry, text, voice='alloy', speed=1.0, pitch=0, volume=1.0, mode='s
         return None, error
     if not audio_bytes:
         return None, 'AI 接口未返回音频数据'
-    return f'data:audio/mpeg;base64,{base64.b64encode(audio_bytes).decode("ascii")}', None
+    mime = prefer_sniffed_mime({'wav':'audio/wav','ogg_opus':'audio/ogg'}.get(output_format, 'audio/mpeg'), audio_bytes)
+    return f'data:{mime};base64,{base64.b64encode(audio_bytes).decode("ascii")}', None
 
 
 
@@ -9813,11 +10856,23 @@ def build_image_reference_body(body_kind, model, prompt, size, reference_images,
     return payload, None, None, None
 
 
+def missing_image_receipt(payload):
+    # send_request retains non-JSON bodies under "raw" for legacy adapters.
+    # A JSON fragment may contain URLs before the response has completed.
+    raw = payload.get('raw') if isinstance(payload, dict) and payload.keys() == {'raw'} else None
+    if not payload or isinstance(raw, str) and raw.lstrip().startswith(('{', '[')):
+        return UnconfirmedProviderRequest('供应商未返回完整的图片生成回执')
+    return None
+
+
 def finish_image_result(result, deadline):
     """把上游响应收敛成 data URI：先抠结果地址，再（必要时）下载。
 
     下载也计入「图片总等待」预算，避免结果地址很慢时整次生成被无限拖长。
     """
+    error = missing_image_receipt(result)
+    if error:
+        return None, error
     urls = prefer_media_files(extract_generation_urls(result))
     if not urls:
         return None, 'AI 接口未返回图片数据'
@@ -9880,7 +10935,7 @@ def poll_image_task(entry, submitted, base_url, api_key, deadline, trace=None):
     if not status_path and media_generate_entry(entry):
         status_path = MEDIA_STATUS_PATH
     if not provider_id:
-        return None, '已按异步模式提交，但供应商没有返回任务号'
+        return None, missing_image_receipt(submitted) or '已按异步模式提交，但供应商没有返回任务号'
     if not status_path:
         return None, '异步模式需要填写「查询接口」（用 {task_id} 占位上游任务号）'
     interval = max(1, min(10, int(provider_timeout_value(entry, 'statusPoll', 60) // 10) or 3))
@@ -10683,6 +11738,10 @@ def submit_media_generate(entry, prompt, size='1024x1024', reference_image=None,
             quality_candidates=[mapped, quality_text, {'standard': 'medium'}.get(quality_text, '')],
             references=references, overrides=media_param_overrides(entry),
             spec_rows=rows, source_videos=source_videos, selected=entry.get('_imageSelectedParams'))
+        uploads = [params[key] for key in ('images', 'image_urls', 'reference_images', 'referenceImages', 'input_image') if key in params]
+        error = bound_reference_error(entry.get('_boundMediaSlots', {}), 'image', references, uploads)
+        if error:
+            return None, error
         # Image jobs store one output each. Multi-image runs submit independent jobs.
         for name in ('n', 'count'):
             if name in schema:
@@ -10711,7 +11770,7 @@ def submit_media_generate(entry, prompt, size='1024x1024', reference_image=None,
     if isinstance(result, dict) and result.get('code') is not None and str(result.get('code')) != '200':
         return None, provider_error(f'供应商拒绝了本次请求（code={result.get("code")}）：{media_error_text(result, entry)}', entry)
     if not extract_task_id(result):
-        return None, f'供应商未返回任务号：{str(result)[:200]}'
+        return None, missing_image_receipt(result) or f'供应商未返回任务号：{str(result)[:200]}'
     return result, None
 
 
@@ -10800,7 +11859,7 @@ def build_media_audio_params(schema, spec=None, voice='', overrides=None):
     for key, value in (overrides or {}).items():
         put(key, value)
     if voice:
-        for name in ('voice_id', 'voice'):
+        for name in ('voice_id', 'voice', 'voice_setting_voice_id', 'speaker_id', 'speaker'):
             if put(name, voice):
                 break
     for key, value in (spec or {}).items():
@@ -10808,7 +11867,7 @@ def build_media_audio_params(schema, spec=None, voice='', overrides=None):
     return params
 
 
-def submit_audio_media_generate(entry, text, voice='', spec=None, timeout=None, trace=None):
+def submit_audio_media_generate(entry, text, voice='', spec=None, timeout=None, trace=None, *, composer=None, refs=()):
     """音频的统一媒体端点提交（POST /v1/media/generate）。返回 (submitted, error)。
 
     ★ 请求体形状与图片完全一致：顶层只放 `model` / `prompt`，模型参数进 `params`。
@@ -10827,8 +11886,63 @@ def submit_audio_media_generate(entry, text, voice='', spec=None, timeout=None, 
     if not text:
         return None, '请先写下要生成的内容'
     schema = media_model_schema(entry, model)
+    if not schema and composer and composer.get('mode') == 'speech':
+        properties = official_audio_schema(entry).get('properties', {})
+        if properties:
+            schema = {name:{} for name in MEDIA_AUDIO_PARAM_FALLBACK}
+            schema.update({prop.get('originalField') or key:{} for key,prop in properties.items()})
     params = build_media_audio_params(
         schema, spec=spec, voice=voice, overrides=media_param_overrides(entry))
+    if composer:
+        if composer.get('mode') in ('voice-design','sound-effect') and 'scene' in schema:
+            tool = 'soundEffect' if composer['mode'] == 'sound-effect' else 'voiceDesign'
+            scenes = (official_audio_schema(entry).get('config') or {}).get('audioToolScenes') or {}
+            params['scene'] = scenes.get(tool) or ('Sound-Effect' if tool == 'soundEffect' else 'Voice-Design')
+        if refs:
+            field = next((name for name in _AUDIO_REFERENCE_FIELDS if name in schema), None)
+            if not field:
+                return None, '此模型的参数表没有参考音频输入'
+            params[field] = refs[0]
+        if composer.get('mode') == 'music':
+            text, style_params = music_style_request(text, composer, schema)
+            if composer.get('styleTags') or composer.get('styleSelectionExplicit'):
+                for key in _MUSIC_STYLE_FIELDS:
+                    params.pop(key, None)
+            params.update(style_params)
+            form = composer.get('inputType', 'instrumental')
+            scene = (official_audio_schema(entry).get('config') or {}).get('audioToolScenes', {}).get('music')
+            if 'scene' in schema and scene:
+                params['scene'] = scene
+            if form == 'lyrics':
+                if 'lyrics' not in schema:
+                    return None, '此模型的接口没有歌词输入字段'
+                params['lyrics'] = spec['lyrics']
+            elif 'lyrics' in params:
+                del params['lyrics']
+            if form == 'description' and str(entry.get('model') or '').lower() == 'music-2.5+' and 'lyrics' in schema and 'is_instrumental' in schema:
+                return None, '此模型的人声歌曲需要歌词，请切换到歌词输入'
+            field = next((k for k in ('make_instrumental','is_instrumental') if k in schema), None)
+            if field:
+                values = media_param_options(schema, field)
+                params[field] = ('instrumental' if form == 'instrumental' else 'song') if 'instrumental' in values else (form == 'instrumental')
+            if 'force_instrumental' in schema:
+                if form == 'instrumental':
+                    params['force_instrumental'] = 1
+                else:
+                    params.pop('force_instrumental', None)
+            if form == 'instrumental' or (not voice and official_audio_schema(entry) and str(model).lower().startswith('mureka')):
+                params.pop('voice_id', None)
+                params.pop('voice', None)
+            if voice and form != 'instrumental' and not any(params.get(k) == voice for k in ('voice','voice_id')):
+                return None, '此音乐模型的接口不支持选择歌声音色'
+        if composer.get('mode') == 'speech' and composer.get('speakerInputs'):
+            if schema and 'speakers' not in schema:
+                return None, '当前供应商的此模型没有多音色输入字段 speakers'
+            params['speakers'] = composer['speakerInputs']
+        if composer.get('mode') == 'speech' and composer.get('expression', 'natural') != 'natural' and 'emotion' in (spec or {}) and params.get('emotion') != spec['emotion']:
+            return None, '此模型的情绪选项不包含所选表现力，请选择模型支持的表现力'
+        if composer.get('mode') == 'speech' and composer.get('voice') and not any(params.get(key) == voice for key in ('voice_id','voice','voice_setting_voice_id','speaker_id','speaker')):
+            return None, '此模型不支持所选音色'
     payload = {'model': model, 'prompt': text}
     if params:
         payload['params'] = params
@@ -11077,7 +12191,7 @@ def agent_anthropic_tools(tools):
     ]
 
 
-def upstream_error_detail(body, reason='', credentials=()):
+def upstream_error_detail(body, reason='', credentials=(), fallback=''):
     """把上游的错误响应压成一句人话。
 
     各家格式五花八门（{error:{message}} / {message} / {msg} / {detail} / 纯文本），
@@ -11090,7 +12204,7 @@ def upstream_error_detail(body, reason='', credentials=()):
     if text:
         try:
             payload = json.loads(text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             payload = None
         if isinstance(payload, dict):
             error = payload.get('error')
@@ -11107,7 +12221,7 @@ def upstream_error_detail(body, reason='', credentials=()):
                     if isinstance(code, str) and code.strip() and code.strip() != message:
                         message = f'{message}（{code.strip()}）'
                     return safe_provider_diagnostic(message, credentials)
-    return safe_provider_diagnostic(text or reason or '请求失败', credentials, 500)
+    return fallback or safe_provider_diagnostic(text or reason or '请求失败', credentials, 500)
 
 
 def agent_open_stream(entry, messages, tools, timeout, include_usage=True):
@@ -11127,7 +12241,7 @@ def agent_open_stream(entry, messages, tools, timeout, include_usage=True):
     if tools:
         payload['tools'] = tools
         payload['tool_choice'] = 'auto'
-    headers = auth_headers(entry, api_key, {'Content-Type': 'application/json', 'Accept': 'text/event-stream'})
+    headers = auth_headers(entry, api_key, {'Content-Type': 'application/json', 'Accept': 'text/event-stream', 'User-Agent': 'CanvasFlow/1.0'})
     body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     candidates = endpoint_candidates(base_url, 'chat/completions')
     last_error = ''
@@ -11148,7 +12262,7 @@ def agent_open_stream(entry, messages, tools, timeout, include_usage=True):
                 break
             continue
         except Exception as exc:
-            last_error = type(exc).__name__ + '：' + safe_provider_diagnostic(exc, [api_key])
+            last_error = provider_connection_error(exc, [api_key])
             break  # A timeout may follow successful submission; never resubmit.
     return None, '', last_error or '没有可用的上游端点'
 
@@ -11197,7 +12311,8 @@ def agent_chat_stream(entry, messages, tools, trace=None):
             if deltas:
                 accumulator.feed(deltas)
     except Exception as exc:
-        yield ('error', f'读取模型流式响应中断：{type(exc).__name__}：' + provider_error(exc, entry))
+        detail = 'TLS 连接提前中断。' if is_tls_eof(exc) else type(exc).__name__ + '：' + provider_error(exc, entry)
+        yield ('error', '读取模型流式响应中断：' + detail)
         return
     finally:
         try:
@@ -11413,6 +12528,361 @@ def import_film_workspace_materials(workspace, valid, project_key, project_name,
     return result
 
 
+def treatment_directory(user_id, workspace_id, project_id):
+    scope = json.dumps([user_id, workspace_id, project_id]).encode()
+    return DATA_DIR / 'agent-deliveries' / hashlib.sha256(scope).hexdigest()
+
+
+def agent_generation_receipts(scope, find_job=None):
+    """Claim before dispatch so an interrupted request cannot silently rebill."""
+    scope_key = json.dumps(scope, ensure_ascii=False, separators=(',', ':'))
+
+    def lookup(task_id):
+        with auth_db() as db:
+            row = db.execute('SELECT payload FROM agent_generation_receipts WHERE scope=? AND task_id=?',
+                             (scope_key, task_id)).fetchone()
+        if row is None:
+            return {'ok':False, 'taskId':task_id, 'reason':'本会话未找到该任务'}, []
+        record = json.loads(row[0])
+        result = record['result']
+        if result.get('jobId') and find_job:
+            job = find_job(result['jobId'])
+            if job:
+                result.update({key:job[key] for key in ('status','stage','progress','error') if key in job})
+        return result, record.get('effects', [])
+
+    def dispatch(task_id, fingerprint, perform):
+        pending = {'ok':False, 'taskId':task_id, 'status':'unconfirmed',
+                   'reason':'已有提交记录，尚无完成回执。请查询状态，避免重复计费。'}
+        with auth_db() as db:
+            claimed = db.execute(
+                'INSERT OR IGNORE INTO agent_generation_receipts(scope,task_id,fingerprint,payload) VALUES(?,?,?,?)',
+                (scope_key, task_id, fingerprint, json.dumps({'result':pending}))).rowcount
+            if not claimed:
+                existing = db.execute('SELECT fingerprint FROM agent_generation_receipts WHERE scope=? AND task_id=?',
+                                      (scope_key,task_id)).fetchone()
+                if existing[0] != fingerprint:
+                    return {'ok':False, 'taskId':task_id, 'reason':'此任务 ID 已用于另一组参数，请为不同任务使用独立 ID'}, []
+        if not claimed:
+            result, effects = lookup(task_id)
+            return {**result, 'replayed':True}, effects
+        try:
+            result, effects = perform()
+        except agent.ToolError as exc:
+            result, effects = {'ok':False, 'reason':str(exc)}, []
+        except Exception as exc:
+            result, effects = {'ok':False, 'status':'unconfirmed', 'reason':str(exc)}, []
+        result = {**result, 'taskId':task_id}
+        if isinstance(result.get('reason'), UnconfirmedProviderRequest):
+            result.update(status='unconfirmed', reason='未收到完整的供应商回执，生成结果待确认。请先核对供应商任务记录，避免重复提交。')
+        result.setdefault('status', 'completed' if result.get('ok') else 'failed')
+        payload = json.dumps({'result':result,'effects':effects}, ensure_ascii=False)
+        with auth_db() as db:
+            db.execute('UPDATE agent_generation_receipts SET payload=? WHERE scope=? AND task_id=?',
+                       (payload,scope_key,task_id))
+        return result, effects
+    return dispatch, lookup
+
+
+def agent_image_request(entry, size, quality, references, options):
+    """Translate the same image specifications shown in get_model into the normal image adapter's inputs."""
+    if options is not None and not isinstance(options, dict):
+        raise ValueError('modelOptions 必须是参数对象')
+    options = dict(options or {})
+    rows = {row['key']: row for row in spec_rows_for_entry(entry, 'image') or []}
+    if str(options.pop('count', '1')) != '1' or str(options.pop('n', '1')) != '1':
+        raise ValueError('generate_image 每次生成一张，多张请分别提交')
+    spec = {}
+    for key in ('aspectRatio', 'resolution', 'quality'):
+        field = (rows.get(key) or {}).get('field') or key
+        value = options.pop(key, None)
+        if field != key and field not in ('size', 'quality') and field in options:
+            supplied = options.pop(field)
+            if value is not None and str(value) != str(supplied):
+                raise ValueError(f'两处填写的 {key} 不一致')
+            value = supplied
+        if value is not None:
+            spec[key] = str(value)
+    if 'quality' in spec:
+        if quality and quality != spec['quality']:
+            raise ValueError('两处填写的画质不一致')
+        quality = spec['quality']
+    aspect = spec.get('aspectRatio') or '1:1'
+    resolution = spec.get('resolution') or ''
+    if re.fullmatch(r'\d+x\d+', resolution):
+        size = resolution
+    elif aspect.lower() in ('auto','adaptive') or resolution.lower() in ('auto','adaptive'):
+        size = 'auto'
+    elif 'aspectRatio' in spec or resolution:
+        ratio = re.fullmatch(r'(\d+):(\d+)', aspect)
+        tier = re.fullmatch(r'(0\.5|[1-4])k', resolution or resolution_tier(size) or '1K', re.I)
+        if not ratio or not tier or min(map(int,ratio.groups())) < 1:
+            raise ValueError('请使用模型已登记的比例与分辨率')
+        width, height = map(int, ratio.groups())
+        side = int(float(tier[1]) * 1024)
+        size = f'{round(side*width/max(width,height))}x{round(side*height/max(width,height))}'
+    incoming = {'size': size, 'quality': quality, 'referenceImages': references, 'modelOptions': options,
+                'imageSpec': spec, 'boundMediaSlots': {'image': len(references)} if references else {}}
+    validate_generation_contract(entry, 'image', incoming)
+    return image_entry_options(entry, incoming), size, quality
+
+
+def model_voice_directory(entry, query):
+    upstream = str(entry.get('model') or '')
+    voices, error = fetch_model_voices(entry, upstream)
+    source = 'provider' if voices else ''
+    if not voices and spec_rows_registered_for_entry(entry, 'audio'):
+        rows = spec_rows_for_entry(entry, 'audio') or []
+        row = next((r for r in rows if (r.get('field') or r.get('key')) in SPEC_FREETEXT_PARAMS), {})
+        voices = [{'id': str(o['value']), 'name': str(o.get('label') or o['value'])}
+                  for o in row.get('options', []) if o.get('value') not in ('', None)]
+        source = 'spec' if voices else ''
+    return {'model': upstream, 'source': source, 'error': '' if voices else error,
+            'warning': error if voices and source == 'provider' else '', **role_voice_page(voices or [], query)}
+
+
+def canvas_creation_catalog(user, workspace, project_id, snapshot, working, pick, resolve_image):
+    owner = user['id']
+
+    def current_project():
+        if not project_id:
+            return {}
+        project = next((r for r in read_projects() if r['id'] == project_id and r.get('ownerId') == owner
+                        and in_workspace(r, workspace, workspace_id_set())), None)
+        if project is None:
+            raise ValueError('当前项目不存在或不可访问')
+        return project
+
+    def materials():
+        project = current_project()
+        if not project:
+            return []
+        valid = workspace_id_set()
+        def visible(row, wid):
+            return in_workspace(row, wid, valid) and (row.get('ownerId') or row.get('userId') or owner) == owner
+        own_assets = [r for r in read_assets() if visible(r, workspace) or r.get('shared')]
+        own_music = [r for r in read_music() if visible(r, workspace) or r.get('shared')]
+        catalog = build_catalog(workspace, [project], own_assets, own_music, [],
+            latest_jobs(user_id=owner, project_id=project_id, workspace_id=workspace, valid_ids=valid, limit=None),
+            visible, read_material_settings(DATA_DIR / 'workspace-materials.json', workspace))
+        return [r for r in catalog if r['kind'] in ('image','audio','video') and film_material_in_project(r, project_id)]
+
+    def characters():
+        server_view = visible_preset_roles(owner)
+        incoming = snapshot.get('roleLibrary') if isinstance(snapshot,dict) else []
+        base = [r for r in (incoming or []) if isinstance(r,dict)]
+        roles = {}
+        for r in [*base, *server_view['custom']]:
+            key = r.get('id')
+            if isinstance(key, str) and key and key not in server_view['deleted']:
+                roles[key] = {**r, **server_view['overrides'].get(key, {}), 'id': key}
+        for key, override in server_view['overrides'].items():
+            if key not in server_view['deleted'] and key not in roles:
+                roles[key] = {**override, 'id': key}
+        project = current_project()
+        for container in [project, *(project.get('nodes') or [])]:
+            for role in container.get('roleSnapshots') or []:
+                if isinstance(role,dict) and role.get('ref'):
+                    key = 'snapshot:' + str(role['ref'])
+                    roles[key] = {**role,'id':key, 'value':role.get('prompt') or role.get('originalPrompt')}
+        return list(roles.values())
+
+    def bind_media(value, kind):
+        if not isinstance(value,str) or not value:
+            raise ValueError('素材文件不可用')
+        bundled = role_source_image(value)
+        if bundled.startswith('role-library/web/') and kind == 'image':
+            path = PUBLIC_DIR / bundled
+            if not PUBLIC_FILES.allowed(path) or not path.is_file():
+                raise ValueError('内置角色图不存在')
+            return save_media_blob(path.read_bytes(), 'image/jpeg', path.name, owner_id=owner)['url']
+        if value.startswith('data:' + kind + '/'):
+            mime, raw = decode_data_uri(value)
+            if raw:
+                return save_media_blob(raw, mime, owner_id=owner)['url']
+        if value.startswith('/media/'):
+            validate_new_media(owner, value)
+            file = resolve_media_file(urlparse(value).path[7:])
+            if file and (mimetypes.guess_type(file.name)[0] or '').startswith(kind + '/'):
+                return value
+        if value.startswith(('https://','http://')):
+            return value
+        raise ValueError('素材格式无效或文件已不可用')
+
+    def add(name, kind, value='', prompt=''):
+        identifier = agent.new_node_id()
+        node_type = {'image':'image','audio':'audio','video':'output','text':'prompt'}[kind]
+        effect = {'op':'create_node','nodeId':identifier,'type':node_type,'title':str(name)[:80],'copy':str(prompt or '')}
+        if value:
+            effect.update({kind: bind_media(value, kind), kind+'Name':effect['title']})
+        return {'ok': True,'nodeId':identifier,'type':node_type,'title':effect['title']}, [effect]
+
+    def source_media(node_id):
+        node = working.node(node_id)
+        if not node:
+            raise ValueError('当前画布没有指定节点')
+        kind = {'image':'image', 'audio':'audio','output':'video','model':'video'}.get(node.get('type'))
+        if not kind:
+            raise ValueError('来源必须是图片、音频或视频节点')
+        value = resolve_image(node_id) if kind == 'image' else node.get(kind+'Url')
+        if not value:
+            saved = next((n for n in current_project().get('nodes',[]) if n.get('id') == node_id), {})
+            value = saved.get(kind+'Url')
+        if not value:
+            raise ValueError('节点尚未生成或上传素材')
+        validate_new_media(owner, value)
+        return node, kind, value
+
+    def prepare(args):
+        kind, prompt = args.get('kind'), args.get('prompt')
+        if kind not in ('image','video','audio') or not isinstance(prompt,str) or not prompt.strip():
+            raise ValueError('请选择生成类型并填写提示词')
+        if set(args) - {'kind','prompt','title','modelId','mode','referenceNodeIds'}:
+            raise ValueError('此准备工具只写入模型、提示词、音频模式和参考节点')
+        refs = args.get('referenceNodeIds', [])
+        if not isinstance(refs,list) or any(not isinstance(r,str) for r in refs) or len(set(refs)) != len(refs):
+            raise ValueError('参考节点必须是有序且不重复的节点 ID')
+        kinds = [source_media(identifier)[1] for identifier in refs]
+        if kind != 'video' and any(k != kind for k in kinds):
+            raise ValueError('参考素材类型与生成节点不匹配')
+        requested = str(args.get('modelId') or '').strip()
+        entry = pick({'image':'t2i','video':'video','audio':'tts'}[kind], requested) if requested else None
+        mode = str(args.get('mode') or ('speech' if kind == 'audio' else ''))
+        if mode and (kind != 'audio' or mode not in ('speech','music','sound-effect','voice-design')):
+            raise ValueError('mode 仅用于指定音频节点的有效创作模式')
+        result, effects = add(args.get('title') or prompt[:40], kind, prompt=prompt)
+        if entry and kind == 'audio' and mode not in audio_workflow_capabilities(entry)['modes']:
+            raise ValueError('该音频模型未声明此创作模式，请改选模型或模式')
+        model_name = (entry.get('name') or entry.get('model') or entry['id']) if entry else requested
+        prepared = {'kind':kind,'modelId':requested,'mode':mode}
+        prepared['boundMediaSlots'] = {media_kind:kinds.count(media_kind) for media_kind in set(kinds)}
+        if kind == 'video':
+            prepared['videoMode'] = ('文生视频' if not kinds else '首帧' if kinds == ['image'] else
+                                     '视频参考' if kinds == ['video'] else '全能参考')
+        effects[0].update(preparedGeneration=prepared, referenceNodeIds=refs)
+        if requested:
+            effects[0].update(modelId=requested, modelName=model_name)
+        if refs:
+            effects.append({'op':'connect_nodes','edges':[{'source':r,'target':result['nodeId']} for r in refs]})
+        result.update(status='requires_manual_run', modelId=requested, modelName=model_name,
+                      configured=bool(entry), referenceNodeIds=refs,
+                      message='节点已准备，请在画布上核对设置并手动运行。' if entry else '节点已准备，请选择已接入的模型后在画布手动运行。')
+        return result, effects
+
+    def save_asset(args):
+        if not current_project():
+            raise ValueError('请先打开或保存当前画布项目')
+        node, kind, source = source_media(args.get('nodeId'))
+        if not source.startswith(('/media/','data:')):
+            raise ValueError('请先将外部媒体上传到此工作区再保存为素材')
+        source_hash = hashlib.sha256(source.encode()).hexdigest()
+        title = str(args.get('name') or node.get('title') or '画布素材').strip()[:160]
+        with LOCK:
+            assets = read_assets()
+            existing = next((item for item in assets if item.get('ownerId') == owner and item.get('workspaceId') == workspace
+                             and item.get('projectId') == project_id and item.get('name') == title
+                             and (item.get('agentSourceHash') == source_hash or item.get('mediaUrl') == source)), None)
+            if existing:
+                return {'ok':True,'assetId':existing['id'],'name':existing['name'],'existing':True}, []
+            url = bind_media(source,kind)
+            media_id = urlparse(url).path.removeprefix('/media/')
+            path = resolve_media_file(media_id)
+            validate_asset_media(kind,path,'')
+            if user_storage_usage(owner) > ACCOUNT_STORAGE.quota(owner):
+                raise ValueError('个人存储空间不足，无法保存素材')
+            item = {'id':'asset-'+uuid.uuid4().hex[:12], 'mediaId':media_id,'mediaUrl':'/media/'+media_id,'name':title,
+                    'kind':kind,'size':human_bytes(path.stat().st_size),'workspaceId':workspace,'projectId':project_id,
+                    'ownerId':owner,'ownerName':user.get('nickname') or 'CanvasFlow','ownerAvatar':user.get('avatar') or 'C',
+                    'agentSourceHash':source_hash,'hasPreview':True,'shared':False,'createdAt':now()}
+            validate_new_media(owner,item)
+            assets.append(item)
+            write_file(ASSETS_FILE,assets)
+        return {'ok':True,'assetId':item['id'],'name':title}, []
+
+    def save_character(args):
+        title, ids, tags = str(args.get('name') or '').strip(), args.get('nodeIds'), args.get('tags',[])
+        if not title or len(title)>40 or not isinstance(ids,list) or not 1<=len(ids)<=4 or any(not isinstance(r,str) for r in ids) or len(set(ids))!=len(ids):
+            raise ValueError('请提供 1–40 字角色名称及一至四个不同的图片节点')
+        if not isinstance(tags,list) or len(tags)>8 or any(not isinstance(t,str) or len(t)>20 for t in tags):
+            raise ValueError('角色标签最多八个，每个最多二十字')
+        sources = [source_media(node_id) for node_id in ids]
+        if any(kind != 'image' or not value.startswith(('data:image/','/media/')) for _,kind,value in sources):
+            raise ValueError('请使用已上传到此工作区的图片创建角色')
+        value = str(args.get('description') or '')
+        role_id = 'role-' + hashlib.sha256(json.dumps([owner,project_id,title,value,tags,
+            [url for _,_,url in sources]],ensure_ascii=False).encode()).hexdigest()[:24]
+        with LOCK:
+            bucket = scoped_preset_roles('mine',owner)
+            if any(r['id']==role_id for r in bucket['custom']):
+                return {'ok':True,'characterId':role_id,'name':title,'existing':True}, []
+            if role_id in bucket.get('deleted',[]):
+                raise ValueError('该角色已被删除，请使用新名称另存')
+            if len(bucket['custom'])>=200:
+                raise ValueError('我的角色库已达到 200 个角色的上限')
+            role = _clean_role({'id':role_id,'name':title,'value':value,'tags':tags,
+                               'images':[bind_media(url,'image') for _,_,url in sources]})
+            invalid = role_image_validation(role,owner)
+            if invalid:
+                raise ValueError(invalid)
+            if user_storage_usage(owner)+role_storage_bytes(role)>ACCOUNT_STORAGE.quota(owner):
+                raise ValueError('个人存储空间不足，无法保存角色')
+            bucket['custom'].insert(0,role)
+            write_scoped_preset_roles('mine',owner,bucket)
+        return {'ok':True,'characterId':role_id,'name':title}, [{'op':'refresh_character_library'}]
+
+    def catalog(name, args):
+        if name == 'prepare_generation':
+            return prepare(args)
+        if name == 'save_asset_from_node':
+            return save_asset(args)
+        if name == 'save_character_from_nodes':
+            return save_character(args)
+        page = args.get('page', 1)
+        if type(page) is not int or page < 1:
+            raise ValueError('页码必须是正整数')
+        query = str(args.get('query') or '').strip().casefold()
+        if name == 'list_voices':
+            model_id = str(args.get('modelId') or '').strip()
+            entry = pick('tts', model_id) if model_id else None
+            if not entry:
+                raise ValueError('请指定已接入且已启用的音频模型 ID')
+            data = model_voice_directory(entry, {'page':[str(page)], 'q':[query]})
+            return {'ok': bool(data['voices']) or not data['error'], 'modelId': model_id, 'source':data['source'],
+                    'reason':data.get('error') or data.get('warning') or '', 'page':page,
+                    'total':data['total'],'hasMore':data['hasMore'],
+                    'voices':[{k:v.get(k) for k in ('id','name','language','gender','description') if v.get(k)}
+                              for v in data['voices']]}, []
+        if name in ('list_canvas_materials', 'add_canvas_material'):
+            rows = materials()
+            if name == 'add_canvas_material':
+                material = next((r for r in rows if r['id'] == args.get('materialId')), None)
+                if not material:
+                    raise ValueError('当前项目没有这个素材，请先搜索项目素材')
+                return add(material['name'], material['kind'], material['url'])
+            kind = args.get('kind')
+            rows = [{k:r[k] for k in ('id','name','kind','category')} for r in rows if not kind or kind == r['kind']]
+            field = 'materials'
+        else:
+            roles = characters()
+            if name == 'use_character':
+                role = next((r for r in roles if r['id'] == args.get('characterId')), None)
+                if not role:
+                    raise ValueError('当前角色库中没有该角色')
+                pictures = role.get('images') or []
+                slot = args.get('slot')
+                if slot is not None and (type(slot) is not int or not 1 <= slot <= min(4,len(pictures)) or not pictures[slot-1]):
+                    raise ValueError('该角色没有此图位')
+                value = pictures[slot-1] if slot else next((url for url in pictures[:4] if url), '')
+                return add(role.get('name') or role['id'], 'image' if value else 'text', value, role.get('value'))
+            rows = [{'id':r['id'],'name':r.get('name') or r['id'], 'tags':r.get('tags') or [],
+                     'slots':[n for n,img in enumerate((r.get('images') or [])[:4],1) if img]} for r in roles]
+            field = 'characters'
+        rows = [r for r in rows if query in ' '.join(str(v) for v in r.values()).casefold()]
+        start = (page - 1) * 20
+        return {'ok':True,field:rows[start:start+20], 'page':page, 'total':len(rows),'hasMore':start+20 < len(rows)}, []
+    return catalog
+
+
 def build_agent_ctx(user, canvas, brain, project_id='', anchor_node_id='', workspace_id='',
                     image_model_id='', video_model_id='', mode='', gen_mode='manual'):
     """组装 agent_runtime.execute_tool 需要的上下文（把服务端能力注入进去）。
@@ -11422,8 +12892,63 @@ def build_agent_ctx(user, canvas, brain, project_id='', anchor_node_id='', works
       **指定优先、但不静默回退**：指定了却不可用时，如实报「指定的模型不可用」，
       而不是偷偷换一个别的模型去生成（换了用户不知道，出来的东西跟预期不符更难查）。
     """
+    working = agent.as_working_canvas(canvas)
+    from agent_production import blender_action, edit_previs
+
+    def saved_director_scene(node_id):
+        project = next((row for row in read_projects() if row['id'] == project_id and row['ownerId'] == user['id']
+                        and in_workspace(row, workspace_id, workspace_id_set())), None)
+        return next((n.get('directorProject') or '' for n in (project or {}).get('nodes', [])
+                     if n.get('id') == node_id and n.get('type') == 'director'), '')
+
+    def available_models():
+        return [item for item in visible_ai_models(user['id']) if item.get('enabled') and provider_has_credentials(item)]
+
     def list_models():
-        return [ai_model_public(item) for item in visible_ai_models(user.get('id')) if item.get('enabled') and provider_has_credentials(item)]
+        return [{**{key: item.get(key) for key in ('id', 'name', 'type', 'model')},
+                 'usages': model_usages(item), 'supportsVision': model_supports_vision(item)} for item in available_models()]
+
+    def get_model(model_id):
+        entry = next((item for item in available_models() if item['id'] == model_id), None)
+        if not entry:
+            return None
+        usages = model_usages(entry)
+        doc = image_parameter_contract(entry) if 'image' in usages else upstream_contract(entry)
+        result = {'id': entry['id'], 'name': entry.get('name') or entry['id'], 'usages': usages,
+                  'type': entry.get('type'), 'supportsVision': model_supports_vision(entry)}
+        params = []
+        for field in doc.get('params') or []:
+            row = {key: field[key] for key in ('name','type','required','default','min','max','step','max_count','min_count')
+                   if key in field}
+            if field.get('options'):
+                row['options'] = [opt['value'] for opt in field['options'] if 'value' in opt and not opt.get('currently_unavailable')]
+            params.append(row)
+        result['parameters'] = params
+        if 'image' in usages:
+            result['referenceLimits'] = {'image': image_reference_limits(entry)}
+            result['referenceInputModes'] = reference_modes(entry)
+            result['qualityOptions'] = supported_image_qualities(entry.get('model'), entry.get('name'))
+            result['generate_image'] = {'required': ['prompt'], 'modelId': entry['id'],
+                'modelOptions': '可留空。specs.image 中的 key 或 parameters 中的附加模型参数。每次仅 1 张。',
+                'references': 'referenceNodeIds 按顺序填写实际图片节点 ID'}
+        if 'video' in usages:
+            provider = effective_provider_contract(entry)
+            result['video'] = {key: provider[key] for key in ('apiReferenceModes', 'resolutions', 'minDuration','maxDuration',
+                              'max_image','max_audio','max_video') if key in provider}
+            if 'referenceLimits' in doc:
+                result['video']['referenceLimits'] = doc['referenceLimits']
+        if 'audio' in usages:
+            capabilities = audio_workflow_capabilities(entry)
+            result['audio'] = {key: capabilities[key] for key in ('modes','designModes','referenceLimit','referenceField','music')
+                               if key in capabilities}
+        for kind in ('image','video','audio'):
+            if kind in usages:
+                rows = spec_rows_for_entry(entry, kind) or []
+                result.setdefault('specs', {})[kind] = [
+                    {'name': row.get('field') or row['key'], 'key': row['key'], 'default': row.get('default'),
+                     'options': [o['value'] for o in row.get('options') or [] if 'value' in o and not o.get('currently_unavailable')]}
+                    for row in rows if row.get('key')]
+        return result
 
     def save_skill(name, description='', prompt=''):
         # 注入给 create_skill 工具用；运行时本身不碰文件
@@ -11450,31 +12975,77 @@ def build_agent_ctx(user, canvas, brain, project_id='', anchor_node_id='', works
             brain, [{'type': 'text', 'text': prompt}], max_tokens=1400,
             timeout=provider_timeout_value(brain, 'textExec', 90), trace=trace), max_tokens=1400)
 
-    def generate_image(prompt, size, quality):
-        entry = pick('t2i', image_model_id)
+    def generate_canvas_image(prompt, size, quality, requested_id='', references=(), options=None):
+        selected_id = requested_id or image_model_id
+        entry = pick('t2i', selected_id)
         if not entry:
-            return None, (f'指定的图片模型不可用或没配全（{image_model_id}），请在「模型」面板里重新选一个'
-                          if image_model_id else
+            return None, (f'指定的图片模型不可用或未接入（{selected_id}）' if selected_id else
                           '还没有启用中的生图模型，请先在设置里接入一个图片生成模型')
-        return agent_billed_call(user, entry, prompt, lambda trace: call_image_generation(
-            entry, prompt, size=size or '1024x1024',
-            quality=quality if isinstance(quality, str) else None,
-            timeout=provider_timeout_value(entry, 'imageExec', 300), trace=trace))
+        try:
+            validate_new_media(user['id'], references)
+            configured, size, quality = agent_image_request(entry, size, quality, references, options)
+        except ValueError as exc:
+            return None, str(exc)
+
+        def generate_and_store(trace):
+            image, error = call_image_generation(configured, prompt, size=size or '1024x1024',
+                quality=quality, reference_images=references, timeout=provider_timeout_value(entry, 'imageExec', 300), trace=trace)
+            if error:
+                return None, error
+            mime, raw = decode_data_uri(image)
+            detected = sniff_media_mime(raw) if raw else ''
+            if not detected or not detected.startswith('image/') or not mime.startswith('image/'):
+                return None, '模型返回了无法读取的图片'
+            media = save_media_blob(raw, detected, owner_id=user['id'])
+            return {'image': media['url'], 'modelId': entry['id'],
+                    'artifact':{'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw),'mime':detected},
+                    'modelName': entry.get('name') or entry.get('model') or entry['id']}, None
+
+        return agent_billed_call(user, entry, prompt, generate_and_store)
+
+    def generate_image(prompt, size, quality):
+        output, error = generate_canvas_image(prompt, size, quality)
+        return (output['image'] if output else None), error
 
     def analyze_image(image, instruction):
-        entry = pick('i2t') or brain
+        entry = pick('i2t')
+        if not entry:
+            return None, '请先接入支持图像理解的视觉模型，以便实际检查画面'
         validate_new_media(user['id'], image)
+        image = local_image_reference(image)
         return agent_billed_call(user, entry, instruction, lambda trace: call_chat_completion(
             entry, [{'type': 'text', 'text': instruction}, {'type': 'image_url', 'image_url': {'url': image}}],
             max_tokens=500, trace=trace), max_tokens=500)
 
+    def submit_audio(options, node_id, ref_ids):
+        mode = options['mode']
+        model_id = str(options.get('modelId') or '').strip()
+        candidates = [item for item in visible_ai_models(user['id']) if item.get('enabled') and
+                      model_has_usage(item,'tts') and provider_has_credentials(item) and
+                      (not model_id or item.get('id') == model_id) and mode in audio_workflow_capabilities(item)['modes']]
+        if not candidates:
+            return None, '没有已接入且支持此音频模式的模型，请检查模型设置'
+        entry = candidates[0]
+        refs = []
+        if ref_ids:
+            for key in ref_ids:
+                node = working.node(key) or {}
+                handle = str(node.get('audioUrl') or node.get('audioMedia') or '')
+                if not handle.startswith('/media/'):
+                    return None, '参考音频尚未上传，请先从画布上传该节点素材'
+                refs.append(handle)
+        composer = {key:options[key] for key in ('mode','voice','language','voiceDesignMode','inputType') if key in options}
+        incoming = {'projectId':project_id,'outputId':node_id,'modelId':entry['id'],'text':options['prompt'],
+                    'mode':mode,'audioComposer':composer,'sourceAudios':refs}
+        job, error = create_audio_job(user, incoming, workspace_id)
+        if error:
+            return None, error.get('message') or error.get('error')
+        return {**job, 'modelId':entry['id'], 'modelName':entry.get('name') or entry.get('model') or entry['id']}, None
+
     def submit_video(prompt, model_id, options):
         settings = {}
-        # ★★★ r838：用户在「模型」面板里显式选的视频模型**优先于** Agent 自己传的 modelId。
-        #   理由：面板选择是用户当下的明确意图，Agent 传的只是它自己的猜测 —— 让猜测盖掉用户选择，
-        #   会出现「我在面板里选了 A，结果用 B 生成」这种无法解释的行为。
-        #   （面板没选时，才轮到 Agent 传的 modelId，最后才是 create_video_job 的自动挑。）
-        chosen = str(video_model_id or model_id or '').strip()
+        # Each named comparison variant may override the default selected in the dock.
+        chosen = str(model_id or video_model_id or '').strip()
         if chosen:
             settings['modelId'] = chosen
         if options.get('aspectRatio'):
@@ -11489,32 +13060,96 @@ def build_agent_ctx(user, canvas, brain, project_id='', anchor_node_id='', works
         reference_mode = normalize_reference_mode(options.get('referenceMode'))
         if reference_mode:
             settings['referenceMode'] = reference_mode
-        incoming = {'prompt': prompt, 'projectId': project_id, 'generationSettings': settings}
-        reference = str(options.get('reference') or '')
-        if reference:
-            validate_new_media(user['id'], reference)
-            incoming['referenceImages'] = [reference]
+        incoming = {'prompt': prompt, 'projectId': project_id, 'outputId':options.get('outputId'), 'generationSettings': settings}
+        for key in ('resolution','generateAudio'):
+            if options.get(key) is not None:
+                settings[key] = options[key]
+        if 'generateAudio' in settings:
+            settings['audioPreferenceExplicit'] = True
+        for key in ('referenceImages','sourceVideos','sourceAudios'):
+            if options.get(key):
+                incoming[key] = options[key]
+        if options.get('reference') and not incoming.get('referenceImages'):
+            incoming['referenceImages'] = [options['reference']]
+        entry = pick('video',chosen)
+        supported_modes = (effective_provider_contract(entry).get('apiReferenceModes') or []) if entry else []
+        if supported_modes and reference_mode and reference_mode not in supported_modes:
+            return None, '所选模型不支持此参考模式，请保留当前参考并选择支持该模式的模型'
         job, failure = create_video_job(user, incoming, workspace_id)
         if failure:
             return None, failure.get('message') or failure.get('error')
+        entry = pick('video', job.get('modelId') or chosen) if job else None
+        if entry:
+            job = {**job, 'modelId':entry['id'], 'modelName':entry.get('name') or entry.get('model') or entry['id']}
         return job, None
 
     def resolve_node_image(node_id):
-        working = agent.as_working_canvas(canvas)
-        return str((working.images or {}).get(str(node_id)) or '')
+        node = working.node(node_id)
+        if not node:
+            return ''
+        image = working.images.get(node_id) or node.get('previewMedia')
+        saved = None
+        if not image and project_id and workspace_id:
+            project = next((row for row in read_projects() if row['id'] == project_id and row['ownerId'] == user['id']
+                            and in_workspace(row, workspace_id, workspace_id_set())), None)
+            saved = next((n for n in (project or {}).get('nodes', []) if n.get('id') == node_id), {})
+            image = saved.get('previewMedia')
+        asset_id = node.get('previewAsset') or (saved or {}).get('previewAsset')
+        if not image and asset_id and workspace_id:
+            asset = next((a for a in read_assets() if a.get('id') == asset_id and a.get('ownerId') == user['id']
+                          and in_workspace(a, workspace_id, workspace_id_set())), {})
+            image = asset.get('mediaUrl') or asset.get('data')
+        if not isinstance(image, str) or not image.startswith(('data:image/', '/media/', 'https://', 'http://')):
+            return ''
+        validate_new_media(user['id'], image)
+        return image
+
+    def export_treatment(args):
+        from urllib.parse import quote
+        from agent_treatment import build
+        if not project_id:
+            raise ValueError('请在已保存的画布中导出提案')
+        def resolve(key):
+            node = working.node(key) or {}
+            kind = {'model':'video','output':'video'}.get(node.get('type'),node.get('type'))
+            handle = resolve_node_image(key) if kind == 'image' else node.get(str(kind)+'Url')
+            if not isinstance(handle,str) or not handle:
+                raise ValueError('节点没有可导出的素材：'+key[:100])
+            validate_new_media(user['id'], handle)
+            if handle.startswith('data:'):
+                mime, raw = decode_data_uri(handle)
+                if not raw or not mime.startswith(str(kind)+'/'):
+                    raise ValueError('内联素材类型无效')
+                handle = save_media_blob(raw,mime,owner_id=user['id'])['url']
+            media_id = handle.removeprefix('/media/')
+            if not handle.startswith('/media/') or not MEDIA_SAFE_NAME.fullmatch(media_id):
+                raise ValueError('请将所选素材保存在本机后再导出离线提案')
+            path = resolve_media_file(media_id)
+            if not path:
+                raise ValueError('提案素材已无法读取，请重新选择')
+            return kind, path
+        token, count = build(treatment_directory(user['id'],workspace_id,project_id),args['title'],args['slides'],args.get('studio'),resolve)
+        return {'ok':True,'downloadUrl':'/api/agent/treatment/'+quote(project_id,safe='')+'/'+token,
+                'slideCount':len(args['slides']), 'mediaCount':count}
 
     return {
-        'canvas': agent.as_working_canvas(canvas),
+        'canvas': working, 'export_treatment':export_treatment,
         'film_brain_id': brain.get('id') if brain else None,
-        'list_models': list_models,
+        'list_models': list_models, 'get_model': get_model,
+        'saved_director_scene':saved_director_scene, 'previs_scene':lambda raw, args:edit_previs(ROOT, raw, args),
+        'blender':lambda args, submit:blender_action(BLENDER_BRIDGE, workspace_id, args, submit),
+        'canvas_catalog': canvas_creation_catalog(user, workspace_id, project_id, canvas, working, pick, resolve_node_image),
+        'project_directory':lambda:agent_project_directory(user['id'],workspace_id),
+        'current_workspace_id':workspace_id,
         'generate_text': generate_text,
-        'generate_image': generate_image,
+        'generate_image': generate_image, 'generate_canvas_image': generate_canvas_image,
         'analyze_image': analyze_image,
-        'submit_video': submit_video,
+        'submit_video': submit_video, 'submit_audio': submit_audio,
+        'image_model_id':image_model_id, 'video_model_id':video_model_id,
         'resolve_node_image': resolve_node_image,
         'save_skill': save_skill,
         'update_skill': lambda skill_id, changes: update_agent_skill(user.get('id'), skill_id, changes),
-        'list_skills': lambda: [agent_skill_view(s) for s in read_agent_skills() if s.get('userId') == user.get('id')],
+        'list_skills': lambda: [*builtin_creation_skills(), *(agent_skill_view(s) for s in read_agent_skills() if s.get('userId') == user.get('id'))],
         'anchorNodeId': str(anchor_node_id or ''),
         'mode': mode, 'genMode': gen_mode,
     }
@@ -11816,13 +13451,16 @@ class Handler(SimpleHTTPRequestHandler):
             owner = user['id']
             if path == '/api/media-tools/depth/settings':
                 if method == 'GET':
-                    configured = self.server.depth_service.credential(owner)
-                else:
-                    data = self.read_json()
-                    if not isinstance(data, dict) or not isinstance(data.get('apiKey'), str):
-                        raise DepthError('请输入 MediaKit API Key')
-                    configured = self.server.depth_service.credential(owner, data['apiKey'].strip())
-                return self.send_json({'configured': bool(configured)})
+                    return self.send_json(self.server.depth_service.settings(owner))
+                data = self.read_json()
+                if not isinstance(data, dict):
+                    raise DepthError('请提交有效的深度提取设置')
+                if 'provider' not in data:
+                    if not isinstance(data.get('apiKey'), str):
+                        raise DepthError('请选择深度提取方案')
+                    data['provider'] = 'volcengine'
+                self.server.depth_service.configure(owner, data)
+                return self.send_json(self.server.depth_service.settings(owner))
             if method != 'POST':
                 return self.send_json({'error': 'not_found'}, 404)
             data = self.read_json()
@@ -12073,6 +13711,71 @@ class Handler(SimpleHTTPRequestHandler):
         self.close_connection = True
     def find_project(self, project_id):
         return next((item for item in read_projects() if item.get('id') == project_id), None)
+    def shot_breakdown_request(self, user, incoming, *, status_only):
+        import shot_breakdown as shots
+        from video_prompt import VideoServiceError, generate, selected_video_file, source_video_file
+        owner = user['id']
+        workspace, valid = self.workspace_scope(user)
+        project_id, node_id = incoming.get('projectId'), incoming.get('nodeId')
+        req = shots.request_id(incoming.get('requestId'))
+        if self.request_workspace_id() and self.request_workspace_id() != workspace:
+            return self.send_json({'message':'工作区不存在'},404)
+        key = (owner,workspace,project_id,node_id,req)
+        ledger = shots.request_ledger(DATA_DIR)
+        def claim_saved_request():
+            project = self.find_project(project_id)
+            if not project or project.get('ownerId')!=owner or not in_workspace(project,workspace,valid):
+                return None, ({'message':'项目不存在或不属于当前工作区'},404)
+            node = next((n for n in project.get('nodes',[]) if n.get('id')==node_id and n.get('type')=='shot-breakdown'),None)
+            if not node:
+                return None, ({'message':'拉片节点已删除或不存在'},404)
+            cached = ledger.status(key)
+            if status_only or cached['status'] != 'missing':
+                return None, (cached,200)
+            request = shots.validate_saved_request(project,node,incoming)
+            if ledger.claim(key):
+                return request, None
+            return None, (ledger.status(key),200)
+
+        with LOCK:
+            request, reply = claim_saved_request()
+        if reply:
+            return self.send_json(*reply)
+        # Store the result before writing to the socket. Closing the client cannot cancel a paid request.
+        try:
+            entry = next((m for m in visible_ai_models(owner) if m.get('enabled') and
+                          m.get('id')==request['modelId'] and model_video_understanding(m)), None)
+            if not entry or not provider_has_credentials(entry):
+                raise ValueError('请在供应商设置中启用支持整段视频理解的模型并配置凭证。')
+            with source_video_file(request['videoUrl'],owner,check_media=validate_new_media,resolve_media=resolve_media_file,
+                                   media_opener=open_media_url,size_limit=MEDIA_FETCH_MAX_BYTES) as source:
+                with selected_video_file(source,ROOT,request.get('trimStart'),request.get('trimEnd')) as clip:
+                    duration, has_audio = shots.probe(clip, ROOT)
+                    offset = request.get('trimStart',0)
+                    if 'trimEnd' in request:
+                        duration = min(duration, request['trimEnd']-offset)
+                    dimensions = request['dimensions']
+                    instruction = shots.instruction(dimensions,duration,has_audio)
+                    charge = open_generation_charge(user,entry,prompt_text=instruction)
+                    try:
+                        text,usage = generate(clip,entry,open_http_url,auth_headers(entry),
+                                              provider_timeout_value(entry,'textExec',120),instruction=instruction)
+                        groups = shots.parse_result(text,dimensions,duration,has_audio)
+                        warnings = shots.attach_media(groups,clip,ROOT,request['videoUrl'],offset,has_audio,
+                            lambda raw,mime,name:save_media_blob(raw,mime,name,owner_id=owner),MEDIA_MAX_BYTES)
+                    except Exception:
+                        settle_generation_charge(charge,failed=True)
+                        raise
+            settlement = settle_generation_charge(charge,usage)
+            result = {'status':'completed','groups':groups,'warnings':warnings,'model':entry.get('name'),
+                      'billing':billing_payload(charge,settlement,usage)}
+        except (ValueError, StorageError, VideoServiceError, InsufficientCredits) as error:
+            result = {'status':'failed','message':str(error)}
+        except Exception:
+            result = {'status':'failed','message':'本地拉片处理失败，请检查模型或媒体服务日志。'}
+        ledger.finish(key,result)
+        return self.send_json(result)
+
     def find_job(self, job_id, user_id=None, workspace_id=None, valid_ids=None):
         # 不传工作区时按调用者身份自行推导 —— 任务天然属于它所在的工作区，
         # 这样各处调用点不必逐个改造，也不会出现「在新工作区里翻到旧空间的任务」。
@@ -12219,11 +13922,11 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_json({'session': agent_session_view(session, with_messages=True)})
 
     def agent_session_rename(self, user, session_id, incoming):
-        """重命名对话（照 LibTV 的 update-title）。
+        """重命名对话。
 
         三条规矩：
           - 上限 100 字，跟创建时记 projectId 的口径一致，别让标题把历史列表撑爆；
-          - 空标题**不接受**（LibTV 的提交逻辑也是 `if(n && n!==原值)` 才发请求）——
+          - 空标题**不接受**——
             清了输入框按回车等于放弃，不该把标题改成空串；
           - 改完要动 updatedAt，否则列表按时间排序后它不往上走，用户会以为没生效。
         """
@@ -12247,7 +13950,7 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_json({'session': agent_session_view(target)})
 
     def agent_share_create(self, user, incoming):
-        """为当前会话生成一条只读分享链接（照 LibTV 的 createProjectShare）。
+        """为当前会话生成一条只读分享链接。
 
         返回 {"shareId": ..., "url": "/share/<id>"}。url 用相对路径，让前端自己拼 origin
         —— 服务端口可能被换成 5174，硬编码 5173 会让链接指向一个没在跑的服务。
@@ -12414,21 +14117,27 @@ class Handler(SimpleHTTPRequestHandler):
                                  and in_workspace(item, workspace_id, valid))]
             if len(remaining) == len(items):
                 return self.send_json({'error': 'session_not_found', 'message': '对话不存在'}, 404)
+            removed = next(row for row in items if row not in remaining)
+            scope = json.dumps([user['id'],workspace_id,removed.get('projectId') or '',session_id],
+                               ensure_ascii=False,separators=(',', ':'))
+            with auth_db() as db:
+                db.execute('DELETE FROM agent_generation_receipts WHERE scope=?', (scope,))
             write_agent_sessions(remaining)
         return self.send_json({'deleted': True, 'id': session_id})
 
     def agent_chat(self, user, incoming):
-        key = (user['id'], str(incoming.get('sessionId') or ''))
+        session_id = str(incoming.get('sessionId') or '').strip()
+        key = (user['id'], session_id or agent.new_session_id())
         with LOCK:
             if key in AGENT_ACTIVE_SESSIONS:
                 return self.send_json({'error': 'agent_busy', 'message': '这段对话正在处理中，请等待完成'}, 409)
             AGENT_ACTIVE_SESSIONS.add(key)
         try:
-            return self._agent_chat_locked(user, incoming)
+            return self._agent_chat_locked(user, incoming, key[1])
         finally:
             with LOCK: AGENT_ACTIVE_SESSIONS.discard(key)
 
-    def _agent_chat_locked(self, user, incoming):
+    def _agent_chat_locked(self, user, incoming, locked_session_id):
         """对话主入口：跑一轮 Agent，把过程以 SSE 推给前端。
 
         请求体：
@@ -12462,10 +14171,12 @@ class Handler(SimpleHTTPRequestHandler):
         if session and not in_workspace(session, workspace_id, valid): session = None
         if session_id and not session:
             return self.send_json({'error': 'session_not_found', 'message': '对话不存在'}, 404)
+        if session and session.get('projectId') and session.get('projectId') != project_id:
+            return self.send_json({'error':'session_project_mismatch', 'message':'请在该对话所属的画布中继续'},409)
         if not session:
             stamp = now()
             session = {
-                'id': agent.new_session_id(), 'userId': user['id'], 'workspaceId': workspace_id, 'projectId': project_id,
+                'id': locked_session_id, 'userId': user['id'], 'workspaceId': workspace_id, 'projectId': project_id,
                 'title': '新对话', 'messages': [], 'pendingAsk': None,
 
                 'mode': mode, 'createdAt': stamp, 'updatedAt': stamp,
@@ -12506,7 +14217,6 @@ class Handler(SimpleHTTPRequestHandler):
             messages.append({'role': 'user', 'content': message})
             if session.get('title') in (None, '', '新对话'):
                 session['title'] = agent.session_title_from(message)
-        messages = agent.trim_history(messages, keep=agent.HISTORY_KEEP)
         if project_id:
             session['projectId'] = project_id
 
@@ -12514,12 +14224,29 @@ class Handler(SimpleHTTPRequestHandler):
                               workspace_id=self.workspace_scope(user)[0],
                               image_model_id=str(incoming.get('imageModelId') or '').strip()[:100],
                               video_model_id=str(incoming.get('videoModelId') or '').strip()[:100], mode=mode, gen_mode=gen_mode)
+        receipt_scope = [user['id'], workspace_id, project_id, session['id']]
+        def generation_job(job_id):
+            job = self.find_job(job_id, user['id'], workspace_id, valid)
+            return job_view(job) if job and job.get('projectId') == project_id else None
+        ctx['generation_receipt'], ctx['generation_status'] = agent_generation_receipts(receipt_scope, generation_job)
+        ctx['generation_turn'] = sum(item.get('role') == 'user' for item in messages)
+        film = incoming.get('film') or {}
+        ctx['film_scope'] = str(film.get('projectId') or project_id) if isinstance(film,dict) else ''
+        if project_id:
+            def open_project_film():
+                bind_film_agent(ctx, user, workspace_id, valid, {'projectId':project_id})
+                session['canvasFilmTools'] = True
+            ctx['open_project_film'] = open_project_film
+            if session.get('canvasFilmTools'):
+                open_project_film()
+        if project_id and isinstance(incoming.get('film'),dict) and incoming['film'].get('projectId') != project_id:
+            return self.send_json({'error':'film_scope_mismatch','message':'成片必须属于当前画布'},409)
         if isinstance(incoming.get('film'),dict):
             if self.request_workspace_id() and self.request_workspace_id() != workspace_id:
                 return self.send_json({'error':'workspace_not_found','message':'工作区不存在'},404)
             try: bind_film_agent(ctx,user,workspace_id,valid,incoming['film'])
             except ValueError as exc: return self.send_json({'error':'film_not_found','message':str(exc)},404)
-        system = agent.build_system_prompt('CanvasFlow') + '\n\n' + agent.canvas_digest(ctx['canvas'])
+        system = canvas_agent_system_prompt(ctx)
         if ctx.get('film_call'): system += '\n\n' + agent.FILM_DIRECTIVE
         for directive in (agent.mode_directive(mode), agent.gen_mode_directive(gen_mode)):
             if directive:
@@ -12584,7 +14311,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_sse({'type': 'done', 'sessionId': session['id'], 'title': session['title'],
                            'awaiting': bool(pending),
                            # 上下文预算：前端拿它画「上下文剩余 N%」那个环
-                           'context': {'used': len(session.get('messages') or []),
+                           'context': {'used': sum(m.get('role') != 'system' for m in agent.model_context(messages)),
                                        'limit': agent.HISTORY_KEEP}})
         except ClientGone:
             pass
@@ -13302,6 +15029,10 @@ class Handler(SimpleHTTPRequestHandler):
                 payload['pricing'] = model_pricing(item)
                 if model_video_understanding(item):
                     payload['videoPromptInput'] = 'native'
+                if model_has_usage(item, 'tts'):
+                    payload['audioWorkflow'] = audio_workflow_capabilities(item)
+                    if controls := official_audio_schema(item):
+                        payload['audioControls'] = controls
                 if eleven_voice_model(item):
                     payload['roleVoiceRegistration'] = 'elevenlabs'
                 qualities = supported_image_qualities(item.get('model'), item.get('name'))
@@ -13312,9 +15043,7 @@ class Handler(SimpleHTTPRequestHandler):
                     payload['chatImage'] = item.get('requestProfile') == 'chat-image'
                 if model_has_usage(item, 'video'):
                     payload['videoProfile'] = item.get('requestProfile') or ''
-                    payload['videoLocalReferences'] = (item.get('requestProfile') == 'zhongheng-video' or
-                        ((video_reference_store.configured() or video_reference_store.can_use_original(item.get('id')))
-                         and accepts_video_reference_url(item)))
+                    payload['videoLocalReferences'] = supports_local_video_reference(item)
                     payload['videoProtocol'] = 'openai-video' if item.get('requestProfile') == 'async-video-task' else (item.get('protocol') or 'openai-video')
                 return payload
 
@@ -13342,18 +15071,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json({'error': 'tts_model_not_found',
                                        'message': '所选音频模型不存在或未启用'}, 400)
             upstream = str(entry.get('model') or '').strip()
-            voices, error = fetch_model_voices(entry, upstream)
             if 'page' in query:
-                source = 'provider'
-                if not voices:
-                    rows = (spec_rows_for_entry(entry, 'audio') or []) if spec_rows_registered_for_entry(entry, 'audio') else []
-                    row = next((r for r in rows if (r.get('field') or r.get('key')) in SPEC_FREETEXT_PARAMS), {})
-                    voices = [{'id': str(v['value']), 'name': str(v.get('label') or v['value'])}
-                              for v in row.get('options', []) if v.get('value') not in ('', None)]
-                    source = 'spec' if voices else ''
-                return self.send_json({'model': upstream, 'source': source, 'error': '' if voices else error,
-                                       'warning': error if voices and source == 'provider' else '',
-                                       **role_voice_page(voices, query)}, 200)
+                return self.send_json(model_voice_directory(entry, query), 200)
+            voices, error = fetch_model_voices(entry, upstream)
             if error and not voices:
                 return self.send_json({'model': upstream, 'voices': [], 'error': error}, 200)
             return self.send_json({'model': upstream, 'voices': voices,
@@ -13619,6 +15339,9 @@ class Handler(SimpleHTTPRequestHandler):
                         project = None
                     rows = role_voice_history(jobs, project_id, project)
                     return self.send_json({'jobs': rows[offset:offset+limit], 'total': len(rows)})
+                if query.get('view') == ['media-results']:
+                    page = [media_result_view(job) for job in jobs[offset:offset+limit]]
+                    return self.send_json({'jobs': page, 'total': len(jobs)})
                 page = [job_view(job, sync=False) for job in jobs[offset:offset+limit]]
                 if query.get('view') == ['studio']:
                     page = [studio_job_view(job) for job in page]
@@ -13660,6 +15383,21 @@ class Handler(SimpleHTTPRequestHandler):
             items = [agent_skill_view(i) for i in read_agent_skills() if i.get('userId') == user['id']]
             items.sort(key=lambda i: i.get('createdAt') or '', reverse=True)
             return self.send_json({'skills': items, 'supportsDocumentEditing': True, 'skillEditorVersion': 2})
+        if path.startswith('/api/agent/treatment/'):
+            user = self.authenticated_user()
+            if not user:
+                return self.send_json({'error':'unauthenticated'},401)
+            match = re.fullmatch(r'/api/agent/treatment/([^/]{1,100})/([a-f0-9]{64})', path)
+            if not match:
+                return self.send_json({'error':'not_found'},404)
+            workspace, valid = self.workspace_scope(user)
+            key, token = match.groups()
+            project = next((p for p in read_projects() if p.get('id') == key and p.get('ownerId') == user['id']
+                            and in_workspace(p, workspace, valid)),None)
+            if not project:
+                return self.send_json({'error':'not_found'},404)
+            target = treatment_directory(user['id'],workspace,key)/(token+'.zip')
+            return self.send_file_attachment(target,'CanvasFlow-Treatment.zip','application/zip')
         if path == '/api/agent/models':
             # 给对话面板的「选择模型」用：列出全部模型 + 标注哪些真能用（有 Key / 已启用），
             # 并告诉前端「不指定时服务端会自动挑哪个」—— 用户看到生成失败时能立刻知道为什么。
@@ -13791,7 +15529,7 @@ class Handler(SimpleHTTPRequestHandler):
             relative = Path(translated).relative_to(PUBLIC_FILES.root)
         except ValueError:
             relative = Path()
-        if relative.parts[:2] == ('_libtv_roles', 'web'):
+        if len(relative.parts) == 3 and relative.parts[1] == 'web' and re.fullmatch(r'_[a-z0-9-]+_roles', relative.parts[0]) and re.fullmatch(r'\d{3}-[1-4]\.jpg', relative.parts[2]):
             translated = str(PUBLIC_FILES.root / 'role-library' / Path(*relative.parts[1:]))
         if not PUBLIC_FILES.allowed(translated):
             return str(DATA_DIR / '.blocked')
@@ -13999,7 +15737,7 @@ class Handler(SimpleHTTPRequestHandler):
                         return self.send_json({'error': 'invalid_role_image', 'message': validation}, 400)
                 if single:
                     role = _clean_role(payload.get('record'))
-                    role_id = str(payload.get('id') or '').strip()[:80]
+                    role_id = canonical_preset_role_id(str(payload.get('id') or '').strip()[:80])
                     if not role_id or (not payload.get('remove') and (not role or role['id'] != role_id)):
                         return self.send_json({'error': 'invalid_role', 'message': '请填写有效的角色名称和标识'}, 400)
                     if 'derivatives' in payload:
@@ -14017,7 +15755,7 @@ class Handler(SimpleHTTPRequestHandler):
                         if role_id not in bucket['deleted']:
                             bucket['deleted'] = [role_id, *bucket['deleted'][:499]]
                     else:
-                        if role_id.startswith('libtv-') or role_id in bucket['deleted']:
+                        if canonical_preset_role_id(role_id).startswith('preset-') or role_id in bucket['deleted']:
                             return self.send_json({'error': 'invalid_role_id', 'message': '该角色已删除或需要另存副本'}, 409)
                         if not existing and len(bucket['custom']) >= 200:
                             return self.send_json({'error': 'role_limit', 'message': '角色库已达到 200 个角色的上限'}, 409)
@@ -14710,7 +16448,7 @@ class Handler(SimpleHTTPRequestHandler):
             # inputs, instead of maintaining a second, incomplete retry payload.
             retry_input = {key: clone(current[key]) for key in (
                 'prompt', 'projectId', 'modelId', 'generationSettings', 'advancedSettings',
-                'upstreamInputs', 'referenceImages', 'sourceVideos', 'sourceAudios') if key in current}
+                'upstreamInputs', 'referenceImages', 'sourceVideos', 'sourceAudios', 'boundMediaSlots') if key in current}
             retry_input['outputId'] = str(incoming.get('outputId') or current.get('outputId') or '')[:100]
             workspace_id, _ = self.workspace_scope(user)
             public_job, failure = create_video_job(user, retry_input, workspace_id, retry_of=current)
@@ -14722,7 +16460,7 @@ class Handler(SimpleHTTPRequestHandler):
         if path == '/api/ai/tts':
             # ★ 轮询式提交：前端传 asyncTask=true 时**立即返回 jobId**，进度与结果由 /api/jobs/{id} 轮询。
             #   不传则保持原来的「一次请求等结果」行为 —— 向后兼容旧前端与其它调用方。
-            if incoming.get('asyncTask') is True:
+            if incoming.get('asyncTask') is True or 'audioComposer' in incoming:
                 public_job, failure = create_audio_job(user, incoming, self.workspace_scope(user)[0])
                 if failure:
                     return self.send_json({key: value for key, value in failure.items() if key != 'status'}, failure['status'])
@@ -14833,10 +16571,13 @@ class Handler(SimpleHTTPRequestHandler):
                                        output_text=description or '',
                                        extra_input_tokens=VISION_INPUT_TOKEN_ALLOWANCE,
                                        label=(entry or {}).get('name'))})
-        if path in ('/api/ai/video-to-prompt', '/api/ai/video-prompt-frames'):
+        if path in ('/api/ai/shot-breakdown','/api/ai/shot-breakdown/status'):
+            return self.shot_breakdown_request(user, incoming, status_only=path.endswith('/status'))
+        if path in ('/api/ai/video-to-prompt', '/api/ai/video-prompt-frames', '/api/media-tools/element-video-source'):
             from video_prompt import INSTRUCTION, VideoServiceError, extract_frames, generate, selected_video_file, source_video_file
             frames_only = path == '/api/ai/video-prompt-frames'
-            if not frames_only:
+            element_source = path == '/api/media-tools/element-video-source'
+            if not frames_only and not element_source:
                 if incoming.get('mode') != 'video':
                     return self.send_json({'message':'请选择整段视频分析模式'}, 400)
                 model_id = str(incoming.get('modelId') or '').strip()
@@ -14857,6 +16598,21 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 with source_video_file(incoming.get('videoUrl'), user['id'], check_media=validate_new_media,
                         resolve_media=resolve_media_file, media_opener=open_media_url, size_limit=MEDIA_FETCH_MAX_BYTES) as source:
+                    if element_source:
+                        from shot_breakdown import probe
+                        duration, _ = probe(source, ROOT)
+                        start, end = incoming.get('trimStart'), incoming.get('trimEnd')
+                        if start is None and end is None:
+                            return self.send_json({'url':incoming['videoUrl'], 'duration':duration})
+                        if (type(start) not in (float, int) or type(end) not in (float, int)
+                                or not 0 <= start < end <= duration + .05):
+                            return self.send_json({'message':'截取范围必须在来源视频时长以内。'}, 400)
+                        with selected_video_file(source, ROOT, start, min(end, duration)) as clip:
+                            if clip.stat().st_size > MEDIA_MAX_BYTES:
+                                raise ValueError('截取的视频超过本地素材大小上限，请缩短截取范围。')
+                            actual, _ = probe(clip, ROOT)
+                            saved = save_media_blob(clip.read_bytes(), 'video/mp4', '元素替换参考片段.mp4', owner_id=user['id'])
+                        return self.send_json({'url':saved['url'], 'duration':actual})
                     if frames_only:
                         frames = extract_frames(source, ROOT, incoming.get('trimStart'), incoming.get('trimEnd'), incoming.get('frameCount'))
                         return self.send_json(frames)
@@ -14877,7 +16633,7 @@ class Handler(SimpleHTTPRequestHandler):
         if path == '/api/ai/text-generate':
             # 文本节点底部面板的「发送」：用户输入的是要求，交给语言大模型生成正文后再写回节点。
             prompt = str(incoming.get('prompt') or '').strip()
-            purpose = 'scene_agent' if incoming.get('purpose') == 'scene_agent' else 'text'
+            purpose = incoming.get('purpose')
             _, output_limit, _ = text_generation_profile(purpose)
             # ★★ 脚本节点的「智能合成」走**预设模板**：前端只传 `presetScene` + 这一镜的字段值，
             #   服务端把模板里的 `【字段】` 占位替换掉再送模型。
@@ -14900,6 +16656,8 @@ class Handler(SimpleHTTPRequestHandler):
             #   却收到「未配置语言模型」—— 要求每个调用点都知道 modelId 太脆了。
             if not entry:
                 entry = next((m for m in visible_ai_models(user['id']) if m.get('enabled') and model_has_usage(m, 'text')), None)
+            if purpose == 'script_storyboard' and entry and not model_has_usage(entry, 'text'):
+                return self.send_json({'message': '分镜脚本需要文本模型，请重新选择模型'}, 400)
             references = incoming.get('referenceImages', [])
             if references and not (entry and model_supports_vision(entry)):
                 return self.send_json({'message': '当前文本模型无法读取参考图，请选择支持多模态的文本模型'}, 400)
@@ -14941,17 +16699,20 @@ class Handler(SimpleHTTPRequestHandler):
             raw_text = str(incoming.get('text') or '')
             if not raw_text.strip():
                 return self.send_json({'error': 'empty_text', 'message': '提示词为空，请输入内容后点击'}, 400)
-            translated, error, direction = translate_prompt_text(raw_text, str(incoming.get('modelId') or '').strip(), user['id'])
+            model_id = str(incoming.get('modelId') or '').strip()
+            models = [model for model in visible_ai_models(user['id']) if model.get('enabled') and model_has_usage(model, 'text')]
+            if model_id:
+                entry = next((model for model in models if model.get('id') == model_id), None)
+                if not entry:
+                    return self.send_json({'error': 'ai_model_not_found', 'message': '所选语言模型不存在或未启用'}, 400)
+            else:
+                entry = next((model for model in models if provider_has_credentials(model)), None) or default_text_model_entry()
+            translated, error, direction = translate_prompt_text(raw_text, entry)
             if error:
                 return self.send_json({'error': 'translate_failed', 'message': error}, 502)
             # ★ r884：翻译按 Token 计费 —— 逐段并发调用，逐段汇总 usage 不划算，
             #   而我们**同时知道输入与输出文本**，按真实长度估算比预扣更贴近实际。
-            entry = next((m for m in visible_ai_models(user['id'])
-                          if m.get('id') == str(incoming.get('modelId') or '').strip()), None)
-            if not entry:
-                entry = next((m for m in visible_ai_models(user['id'])
-                              if m.get('enabled') and model_has_usage(m, 'text')), None)
-            return self.send_json({'text': translated, 'direction': direction,
+            return self.send_json({'text': translated, 'direction': direction, 'model': entry.get('model') or entry.get('name'),
                                    'billing': charge_generation_after(
                                        user, entry, prompt_text=raw_text, output_text=translated or '',
                                        label=(entry or {}).get('name'))})
@@ -15579,9 +17340,10 @@ class Handler(SimpleHTTPRequestHandler):
                 for node in (target.get('nodes') or []):
                     if not isinstance(node, dict):
                         continue
-                    for field in ('previewMedia', 'videoUrl'):
-                        value = str(node.get(field) or '')
-                        if value.startswith('/media/'):
+                    urls = [node.get('previewMedia'), node.get('videoUrl')]
+                    urls.extend(result.get('url') for result in node.get('imageResults', []) if isinstance(result, dict))
+                    for value in urls:
+                        if isinstance(value, str) and value.startswith('/media/'):
                             orphaned.add(value.split('/media/', 1)[1].split('?')[0])
                 purged_media = [mid for mid in orphaned if purge_media_if_unused(mid)[0]]
             return self.send_json({'deleted': True, 'id': item_id, 'remaining': len(remaining),

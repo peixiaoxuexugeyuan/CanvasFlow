@@ -22,6 +22,105 @@ class Response(io.BytesIO):
 
 
 class BackendAuditRegressions(unittest.TestCase):
+    def test_video_audio_switch_keeps_boolean_false_and_distinguishes_uploads(self):
+        doc = app.upstream_contract_catalog()['wan3.0']
+        row = next(row for row in app.upstream_spec_rows(doc) if row['key'] == 'generateAudio')
+        self.assertEqual(row['field'], 'audio')
+        self.assertFalse(app.is_video_audio_switch({'name':'audio','type':'upload'}))
+        schema = {field['name']: field for field in doc['params']}
+        with patch.object(app, 'spec_rows_for_entry', return_value=[row]):
+            for selected, expected in [(True,True),(False,False),('false',False)]:
+                settings = {'generateAudio':selected}
+                self.assertIs(app.build_media_video_params({'model':'wan3.0'}, {'generationSettings':settings}, schema)['audio'], expected)
+                self.assertIs(app.clean_project({'generationSettings':settings})['generationSettings']['generateAudio'], expected)
+
+    def test_video_audio_schema_controls_final_provider_body(self):
+        row = {'key':'generateAudio','field':'audio'}
+        cases = [
+            ('native', [row], {'audio':{'type':'switch'}}, True, False, True),
+            ('native on', [row], {'audio':{'type':'switch'}}, True, True, True),
+            ('schema only', [], {'audio':{'type':'switch'}}, True, False, True),
+            ('old project with undeclared switch', [], {'audio':{'type':'switch'}}, False, True, False),
+            ('missing', [row], {'prompt':{'type':'textarea'}}, True, False, False),
+            ('upload', [row], {'audio':{'type':'upload'}}, True, True, False),
+            ('unrelated enum', [row], {'audio':{'type':'select','options':[{'value':'stereo'}]}}, True, False, False),
+            ('legacy unknown', [], {'prompt':{'type':'textarea'}}, False, False, False),
+        ]
+        for profile in ['async-video-task','media-generate']:
+            for label, rows, schema, explicit, selected, native in cases:
+                with self.subTest(profile=profile, case=label):
+                    job = {'prompt':'车站镜头。','generationSettings':{'referenceMode':'text2video','generateAudio':selected}}
+                    if explicit:
+                        job['generationSettings']['audioPreferenceExplicit'] = True
+                    with patch.object(app,'media_model_schema',return_value=schema), \
+                         patch.object(app,'spec_rows_for_entry',return_value=rows), \
+                         patch.object(app,'request_json_candidates',return_value=({'code':200,'task_id':'test-task'},'https://example.invalid',None)) as send:
+                        _, error = app.call_video_submit({**self.entry,'requestProfile':profile},job)
+                    self.assertIsNone(error)
+                    payload = send.call_args.args[1]
+                    params = payload.get('params',payload)
+                    if native:
+                        self.assertIs(params['audio'], selected)
+                    else:
+                        self.assertNotIn('audio', params)
+                    self.assertEqual(payload['prompt'].splitlines()[0], '车站镜头。')
+                    self.assertEqual(len(payload['prompt'].splitlines()), 2 if explicit and not native else 1)
+                    if explicit and not native:
+                        self.assertIn('同步的声音' if selected else '无声视频',payload['prompt'])
+                    self.assertEqual(job['prompt'],'车站镜头。')
+
+    def test_media_audio_respects_mode_and_option_wire_format(self):
+        row = {'key':'generateAudio','field':'sound'}
+        schema = {
+            'mode': {'type':'select', 'options':[{'value':'wensheng'},{'value':'cankaosheng'}]},
+            'sound': {'type':'select','options':[{'value':'on'},{'value':'off'}],
+                      'available_when':{'mode':['cankaosheng']}}
+        }
+        settings = {'referenceMode':'text2video','audioPreferenceExplicit':True,'generateAudio':False}
+        job = {'prompt':'海边。','generationSettings':settings}
+        with patch.object(app,'spec_rows_for_entry',return_value=[row]):
+            plain = app.build_media_video_payload(self.entry, job, schema)
+            settings['referenceMode'] = 'mixed2video'
+            enabled = app.build_media_video_payload(self.entry, job, schema)
+        self.assertEqual(plain['params']['mode'],'wensheng')
+        self.assertNotIn('sound',plain['params'])
+        self.assertIn('无声视频',plain['prompt'])
+        self.assertEqual(enabled['params']['sound'],'off')
+        self.assertEqual(enabled['prompt'],job['prompt'])
+
+    def test_video_audio_workflow_and_native_profile_preserve_legacy_prompt(self):
+        for selected in (True, False):
+            for explicit in (True, False):
+                settings = {'generateAudio':selected,'duration':5}
+                if explicit:
+                    settings['audioPreferenceExplicit'] = True
+                clean = app.clean_project({'generationSettings':settings})['generationSettings']
+                self.assertEqual(clean.get('audioPreferenceExplicit') is True, explicit)
+                job = {'prompt':'站台。','generationSettings':clean}
+                with patch.object(app,'effective_provider_contract',return_value={}):
+                    _, native = app.provider_video_payload({**self.entry,'requestProfile':'zhongheng-video'},job)
+                    _, workflow = app.provider_video_payload({**self.entry,'requestProfile':'sanyuan-video'},job)
+                self.assertIs(native['generate_audio'],selected)
+                self.assertEqual(native['prompt'],job['prompt'])
+                self.assertNotIn('generate_audio',workflow)
+                self.assertEqual(len(workflow['prompt'].splitlines()),2 if explicit else 1)
+                self.assertEqual(workflow['prompt'],app.video_prompt_with_audio(workflow['prompt'],settings))
+
+    def test_film_guidance_survives_project_normalization_as_linked_inputs(self):
+        source = {'kind':'palette', 'owner':'target',
+                  'item':{'id':'amber','name':'Amber','colors':['#EEBB55'],'prompt':'Use amber light.'}}
+        camera = {'enabled':True,'camera':'film','lens':'auto','focal':'auto','aperture':'auto'}
+        project = app.clean_project({'nodes':[
+            {'id':'input','type':'prompt','copy':'Use amber light.','filmSource':source,'groupId':'guide'},
+            {'id':'target','type':'output','filmGuideClosed':True,'filmCamera':camera}],
+            'groups':[{'id':'guide','name':'影视指导'}], 'edges':[{'source':'input','target':'target'}]})
+        first, target = project['nodes']
+        self.assertEqual(first['filmSource'], source)
+        self.assertEqual(first['groupId'], project['groups'][0]['id'])
+        self.assertEqual((project['edges'][0]['source'],project['edges'][0]['target']), ('input','target'))
+        self.assertEqual(target['filmCamera'], camera)
+        self.assertTrue(target['filmGuideClosed'])
+
     @classmethod
     def tearDownClass(cls):
         DATA.cleanup()

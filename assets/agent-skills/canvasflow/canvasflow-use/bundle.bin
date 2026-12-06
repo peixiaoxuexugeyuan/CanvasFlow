@@ -1,0 +1,17 @@
+{
+  "templateUuid": "canvasflow-use",
+  "name": "画布创作",
+  "description": "根据创作目标选用模型、专项技能和画布工具，交付可继续编辑的结果。",
+  "ownerName": "CanvasFlow",
+  "version": "1",
+  "useScenario": "根据创作目标选用模型、专项技能和画布工具，交付可继续编辑的结果。",
+  "outputContent": "可编辑的画布产物，以及各模型的任务状态和结果。",
+  "primarySkillFilePath": "SKILL.md",
+  "files": [
+    {
+      "path": "SKILL.md",
+      "content": "# 画布创作\n用户直接描述创作目标即可使用。普通问答直接回答。创作时先识别要交付的图片、视频、音频、文本、分镜或可编辑成片，以及用户指定的模型、素材、目标节点和格式。定位项目用 get_project_context 核对当前绑定、模型与交付能力。用户明确指向其他画布时，list_canvas_projects 按名查找；同名请用户选定，取得精确 ID 后单独调用 open_canvas_project，等用户从工具卡进入目标画布再继续。在当前项目内已有画布先 read_canvas，使用实际节点 ID；需要时间线、字幕、工程文件或导出时直接 open_project_film，连接当前画布的成片工具，接着读取工程。\n\n## 选择执行路径\n导演阐述、提案 deck 或 treatment 读取 list_skills({skillId:\"canvasflow-to-treatment\"})。真人动作预演、Blender 调度或 live-action 读取 canvasflow-blender-live-action。音乐驱动的品牌片、产品广告读取 music-driven-product-ad。读取对应正文后继续执行。简单生图、视频、音频、脚本及跨模型对比直接走画布工具。按工具当轮提供的 schema 调用。\n- 文本创作用 generate_text，编辑分镜用 edit_storyboard。新建时先 create_node(type=script)，再 append 镜头，核对用 read，局部修改用 update 并保留资产准备与提示词合成阶段。用 manage_groups 管理真实分组，用 connect_nodes 连接镜头和素材。查画布素材用 list_canvas_materials / add_canvas_material；用户要收录结果时用 save_asset_from_node 或 save_character_from_nodes；角色用 list_characters / use_character，音色用 list_voices 查目标模型可用目录。已关联的成片工程可用 film_author 查询和编辑剧本、素材文件与时间线，读回保存的文件。\n- 对图片、视频和音频分别 list_models 按类型筛选，并用 get_model 核对输入类型、上限、输出规格和当前可用性。生成分别使用 generate_image、submit_video_job、generate_audio。音频按所需用途选 mode：旁白 speech、配乐 music、音效 sound-effect、音色设计 voice-design。用户指定模型须按匹配的 modelId 提交；同名模型或不支持的参数、参考需告诉用户。如用户要求仅制作计划，或模型未接入，使用 prepare_generation 保存可手动运行的节点、提示词与参考连线，明确仍待执行的步骤。\n- 成片工程内用 film_author 的 action=services 查询已配置服务，按 media 技能的 options 调 generate_film_media。向工具传入工程可读取的素材路径。多个备选的输出使用独立文件名。剪辑时核对实际素材、轨道、时长和可用导出工具；区分工程保存、生成成功和最终渲染。\n\n## 同一输入对比多个模型\n逐一核实指定模型是否支持同一组输入。固定原始提示词、同一组有序参考以及两边都支持的输出规格，分别创建结果节点并用模型名标识。向每个调用显式传 modelId、相同的 prompt。图像使用 referenceNodeIds，画布视频使用 referenceImageNodeId 传首帧；成片视频的图像、动作、音频参考按工具分别使用 input-reference、video、audio。保留每个模型自己的结果和任务标识。遇到排队、超时或连接中断，用 get_generation_status 查询同一 taskId；刷新后确实需要恢复画布结果时传 restore=true。不同模型使用不同的稳定 taskId。用户要求只重试某个模型时，查该模型原任务回执。若仍是 unconfirmed 或运行中，沿用原 taskId 查询进度。若已明确 failed 且用户已要求重试，保留原模型、提示词、参考和参数，以新的 taskId（如原 ID 加 -retry1）重新提交一次。已完成的其他模型保留原结果。比较时列出每个模型的实际状态、节点或产物；只有查看过真实输出，才能评价构图、参考一致性和表现差异。\n\n## 结果\n使用工具返回的真实节点、任务和文件。沿用当前会话的确认方式，完成可验证的步骤直到交付或有明确依赖。对正在生成、受限、失败或等待用户输入的部分说明原因。"
+    }
+  ],
+  "inputType": "输入创作目标，可指定画布参考、模型和输出规格。"
+}

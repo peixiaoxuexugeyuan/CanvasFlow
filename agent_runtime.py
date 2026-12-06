@@ -2,10 +2,9 @@
 
 与 HTTP 层解耦：本模块只依赖注入进来的「能力函数」，不 import server，便于单测。
 
-## 两条设计原则（对齐 LibTV 的做法，但适配 CanvasFlow 的架构差异）
+## 两条设计原则
 
 **1. 服务端决策、前端执行。**
-LibTV 的画布数据在服务端（有细粒度 CRUD 接口），所以它的 Agent 工具直接在服务端改数据。
 CanvasFlow 的画布活在浏览器 DOM 里，服务端只有整图快照 —— 如果服务端也去写 projects.json，
 就会和浏览器里未保存的状态打架。
 因此这里的规则是：**所有工具都在服务端执行，但凡会改动画布的工具一律不直接写数据，
@@ -20,10 +19,13 @@ CanvasFlow 的画布活在浏览器 DOM 里，服务端只有整图快照 ——
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
-from film_agent import FILM_TOOL_NAMES, FILM_DIRECTIVE, film_tools, execute_film
+from film_agent import FILM_TOOL_SCHEMAS, FILM_TOOL_NAMES, FILM_DIRECTIVE, film_tools, execute_film
+from agent_production import scene_revision
+from agent_canvas_edit import canvas_edit_tools, edit_storyboard, manage_groups, apply_canvas_edit
 
 # ---------------------------------------------------------------------------
 # 节点类型
@@ -37,6 +39,7 @@ NODE_TYPES = {
     'model': '视频模型节点（选模型 → 出片，进度直接呈现在卡片上）',
     'output': '视频输出节点（生成结果载体）',
     'script': '脚本节点',
+    'director': '3D 预演台（可编辑场景、人物、机位和动画）',
     'panorama': '720° 全景节点',
 }
 
@@ -73,11 +76,18 @@ TOOL_SCHEMAS = [
     _fn(
         'read_canvas',
         '读取当前画布上的全部节点与连线。需要知道画布现状时先调它，不要凭空猜测节点 id。',
+        {'nodeId': _NODE_ID_PROP, 'offset': {'type': 'integer', 'minimum': 0, 'description': '从第几个节点开始读取'}},
     ),
     _fn(
         'list_models',
         '列出本机已配置且启用的模型（生图 / 视频 / 图生文 / TTS）。提交生成任务前先看有哪些模型可用。',
-        {'type': {'type': 'string', 'description': '按类型过滤：t2i 生图 / video 视频 / i2t 图生文 / tts 语音，留空返回全部'}},
+        {'type': {'type': 'string', 'description': '按类型或用途过滤，如 t2i / image / video / i2t / tts'},
+         'query': {'type': 'string', 'description': '按名称或标识搜索'},
+         'page': {'type':'integer','minimum':1,'description':'已接入模型目录页码，每页最多 40 个'}},
+    ),
+    _fn(
+        'get_model', '读取已接入模型的真实用途、参数选项和参考素材限制。',
+        {'modelId': {'type': 'string', 'description': 'list_models 返回的模型 id'}}, ('modelId',),
     ),
     _fn(
         'create_node',
@@ -148,6 +158,11 @@ TOOL_SCHEMAS = [
         {
             'prompt': {'type': 'string', 'description': '画面描述'},
             'nodeId': {'type': 'string', 'description': '写进已有的图片节点；不传则新建一个'},
+            'modelId': {'type': 'string', 'description': '本次使用的生图模型 id，优先于面板默认模型'},
+            'referenceNodeIds': {'type': 'array', 'items': {'type': 'string'}, 'uniqueItems': True,
+                                 'description': '按此顺序提交参考图；未传时沿用目标节点已连接的上游图片'},
+            'title': {'type': 'string', 'description': '结果图片节点名称，如「方案 A」'},
+            'modelOptions': {'type': 'object', 'description': 'get_model 返回的该模型专属参数'},
             'size': {'type': 'string', 'description': '尺寸，如 1024x1024 / 1280x720，默认 1024x1024'},
             'quality': {'type': 'string', 'description': '画质档位，仅在支持的模型上生效，可留空'},
         },
@@ -177,6 +192,11 @@ TOOL_SCHEMAS = [
                 'type': 'string',
                 'description': '画布上带图片的节点 id，作为首帧/参考图（图生视频）。不传就是纯文生视频。',
             },
+            'referenceMode': {'type':'string','enum':['text2video','singleImage2video','frames2video','image2video','video2video','videoEdit2video','audio2video','mixed2video','videoExtend2video','longVideo2video']},
+            'referenceImageNodeIds': {'type':'array','items':{'type':'string'}, 'description':'按画布顺序；首尾帧依次为首帧、尾帧。'},
+            'referenceVideoNodeIds': {'type':'array','items':{'type':'string'}},
+            'referenceAudioNodeIds': {'type':'array','items':{'type':'string'}},
+            'resolution': {'type':'string'}, 'generateAudio': {'type':'boolean'},
             'videoMode': {
                 'type': 'string',
                 'enum': ['text-to-video', 'image-to-video'],
@@ -241,7 +261,7 @@ TOOL_SCHEMAS = [
         },
         ('name', 'prompt'),
     ),
-    _fn('list_skills', '列出当前用户 Skill 的 ID 和简介；传入 skillId 读取该技能的文档，编辑前先读取。', {'skillId': {'type': 'string'}}, ()),
+    _fn('list_skills', '列出内置创作技能和当前用户技能的 ID 和简介。用 skillId 读取具体执行方法。内置技能为只读。', {'skillId': {'type': 'string'}}, ()),
     _fn('update_skill', '按原 Skill ID 更新或改名。只传需要修改的信息或文件；其他文档和信息保留。先用 list_skills 读取当前内容，禁止用 create_skill 代替更新。', {
         'skillId': {'type': 'string'},
         'name': {'type': 'string', 'description': '新的名称；不改名则省略'},
@@ -269,10 +289,72 @@ TOOL_SCHEMAS = [
     ),
 ]
 
+_CATALOG_SEARCH = {'query': {'type': 'string'}, 'page': {'type': 'integer', 'minimum': 1}}
+CANVAS_CATALOG_TOOLS = [
+    _fn('list_canvas_materials', '搜索当前项目中真实的图片、视频和音频素材，可按类型筛选。',
+        {**_CATALOG_SEARCH, 'kind': {'type':'string','enum':['image','video','audio']}}),
+    _fn('add_canvas_material', '按 list_canvas_materials 的素材 ID 将素材放回画布，返回可引用的节点。',
+        {'materialId': {'type':'string'}}, ('materialId',)),
+    _fn('list_characters', '搜索当前角色库与此项目已绑定的角色版本，返回角色名、ID 和实际拥有的图位。',
+        _CATALOG_SEARCH),
+    _fn('use_character', '将角色的指定图位或人物设定添加到画布，所得图片节点可作为模型参考。',
+        {'characterId': {'type':'string'}, 'slot': {'type':'integer','minimum':1,'maximum':4}},
+        ('characterId',)),
+    _fn('list_voices', '搜索指定已接入音频模型的音色目录。结果 ID 可用于 generate_audio.voice。',
+        {**_CATALOG_SEARCH, 'modelId': {'type':'string'}}, ('modelId',)),
+    _fn('prepare_generation', '内联生成不可用或用户要求手动执行时，准备图片、视频或音频节点及其引用。只准备，须用户在画布运行。',
+        {'kind': {'type':'string','enum':['image','video','audio']}, 'prompt': {'type':'string'}, 'title': {'type':'string'},
+         'modelId': {'type':'string'}, 'referenceNodeIds': {'type':'array','items':{'type':'string'},'uniqueItems':True},
+         'mode':{'type':'string','description':'音频创作模式，如 speech / music / sound-effect / voice-design'}},
+        ('kind','prompt')),
+    _fn('save_asset_from_node', '将当前画布节点的真实图片、视频或音频保存到当前工作区素材库。',
+        {'nodeId':_NODE_ID_PROP,'name':{'type':'string'}}, ('nodeId',)),
+    _fn('save_character_from_nodes', '将当前画布中一至四张角色图片按给定顺序存入我的角色库，保留人物设定。',
+        {'name':{'type':'string'},'description':{'type':'string'},'tags':{'type':'array','items':{'type':'string'}},
+         'nodeIds':{'type':'array','minItems':1,'maxItems':4,'uniqueItems':True,'items':{'type':'string'}}},
+        ('name','nodeIds')),
+]
+CANVAS_CATALOG_NAMES = {tool['function']['name'] for tool in CANVAS_CATALOG_TOOLS}
+TOOL_SCHEMAS.extend(CANVAS_CATALOG_TOOLS)
+TOOL_SCHEMAS.extend([
+    _fn('previs_scene', '读取、检查或编辑导演节点的原生3D场景。需要新场景先 create_node(type=director)。先用 schema 了解预演台操作格式，再用 apply 作用于同一节点。',
+        {'nodeId':{'type':'string'}, 'action':{'type':'string','enum':['schema','read','apply']},
+         'operations':{'type':'array','items':{'type':'object'}}}, ('nodeId','action')),
+    _fn('inspect_blender', '检查本机 Blender 与工作区建模任务。传 jobId 读取实际进度，成功后返回可下载文件。',
+        {'jobId':{'type':'string'}}),
+    _fn('model_with_blender', '调用本地 Blender 结构化建模并导出 GLB 和 BLEND。先检查工具和形状。每条操作须含 op 和 id，创建另含 shape。再次编辑请提供先前成功的 sourceJobId。',
+        {'name':{'type':'string'}, 'operations':{'type':'array','items':{'type':'object'}},
+         'sourceJobId':{'type':'string'}, 'taskId':{'type':'string'}}, ('name','operations')),
+])
+TOOL_SCHEMAS.extend([
+    _fn('export_treatment', '根据已核对的画布素材，将导演提案导出为可下载、可离线翻页的 16:9 HTML 与本地素材 ZIP。',
+        {'title':{'type':'string'},'studio':{'type':'string'},'slides':{'type':'array','items':{'type':'object',
+         'properties':{'title':{'type':'string'},'text':{'type':'string'},'mediaNodeIds':{'type':'array','items':{'type':'string'}}},
+         'required':['title'],'additionalProperties':False}}}, ('title','slides')),
+    _fn('open_project_film', '需要操作当前画布关联的素材、时间线、字幕或导出时，调用以连接成片工具。无需用户切换页面。'),
+    _fn('get_generation_status', '按任务 ID 查本会话生成状态、真实输出节点和模型。刷新后可传 restore=true 恢复画布结果，无需再次生成。',
+        {'taskId': {'type':'string'}, 'restore': {'type':'boolean'}}, ('taskId',)),
+    _fn('generate_audio', '使用当前已接入且支持该模式的音频模型，生成并绑定到画布音频节点。先查模型与可用参数。',
+        {'modelId': {'type':'string'}, 'mode': {'type':'string','enum':['speech','music','sound-effect','voice-design']},
+         'prompt': {'type':'string'}, 'nodeId': {'type':'string'}, 'title': {'type':'string'}, 'voice': {'type':'string'},
+         'referenceNodeIds': {'type':'array','items':{'type':'string'}},
+         'voiceDesignMode': {'type':'string','enum':['text','clone']},
+         'language': {'type':'string'}, 'inputType': {'type':'string'}}, ('mode','prompt')),
+])
+
+COSTLY_TOOLS = {'generate_image', 'generate_audio', 'submit_video_job', 'generate_film_media'}
+for tool in TOOL_SCHEMAS + FILM_TOOL_SCHEMAS:
+    if tool['function']['name'] in COSTLY_TOOLS:
+        tool['function']['parameters']['properties']['taskId'] = {
+            'type':'string', 'description':'一次提交的稳定 ID，每款模型各一个。查询、断线恢复及重复确认沿用原 ID。用户明确要求重新生成且旧回执已确认 failed 时，用新 taskId 提交该模型的新尝试；completed 或 unconfirmed 不重新提交。'}
+    if tool['function']['name'] == 'submit_video_job':
+        tool['function']['parameters']['properties']['title'] = {'type':'string','description':'结果节点标题，模型比较时标注模型'}
+
+TOOL_SCHEMAS.extend(canvas_edit_tools(_fn))
 TOOL_NAMES = [item['function']['name'] for item in TOOL_SCHEMAS]
 
 # 只读工具：连续调用它们不需要额外提醒模型
-READ_ONLY_TOOLS = {'read_canvas', 'list_models', 'analyze_image'}
+READ_ONLY_TOOLS = {'read_canvas', 'list_models', 'get_model', 'analyze_image'} | {'list_canvas_materials', 'list_characters', 'list_voices'}
 
 
 # ---------------------------------------------------------------------------
@@ -294,8 +376,8 @@ def build_system_prompt(brand='CanvasFlow'):
 ## 怎么干活
 - **先看再动。** 需要知道画布现状时先调 read_canvas，不要凭猜测编造节点 id。
 - **一次给全。** 能一次做完的事（建节点 + 连线 + 写内容）就一次调完，别挤牙膏式反复问。
-- **动手前先对齐。** 多步骤任务先用 propose_plan 给一份计划；要做有代价的操作（生图、出片）
-  或者信息明显不足时，先用 ask_user 问清楚。不要为了显得聪明就自己替用户拍板。
+- **动手前先对齐。** 多步骤任务可用 propose_plan 展示计划。关键信息不足时用 ask_user 问清楚。
+  用户明确要求生成且资料齐备时直接调用对应工具，手动模式会在执行前显示费用确认卡，不要另发相同的确认问题。
 - **出片要真做。** 用户说"生成/出图/出片"就是真要调模型，别只建个空节点糊弄。
   提交前先用 list_models 确认有可用模型。
   想拿画布上已有的图当首帧/参考图，就给 submit_video_job 传 referenceImageNodeId
@@ -381,6 +463,8 @@ class WorkingCanvas:
     def __init__(self, snapshot=None):
         snapshot = snapshot if isinstance(snapshot, dict) else {}
         self.project_id = str(snapshot.get('projectId') or '')
+        self.groups = [{'id':g['id'],'name':str(g.get('name') or '')} for g in (snapshot.get('groups') or [])
+                       if isinstance(g,dict) and isinstance(g.get('id'),str) and g['id']]
         self.images = snapshot.get('images') if isinstance(snapshot.get('images'), dict) else {}
         self.nodes = [dict(item) for item in (snapshot.get('nodes') or [])
                       if isinstance(item, dict) and item.get('id')]
@@ -388,7 +472,8 @@ class WorkingCanvas:
                       if isinstance(item, dict) and item.get('source') and item.get('target')]
 
     def digest(self):
-        return {'projectId': self.project_id, 'nodes': self.nodes, 'edges': self.edges, 'images': self.images}
+        return {'projectId': self.project_id, 'nodes': self.nodes, 'edges': self.edges, 'images': self.images,
+                'groups':self.groups}
 
     def node(self, node_id):
         target = str(node_id or '')
@@ -399,6 +484,15 @@ class WorkingCanvas:
         if not isinstance(effect, dict):
             return
         op = effect.get('op')
+        if op == 'apply_previs':
+            node = self.node(effect.get('nodeId'))
+            if node:
+                node['directorProject'] = effect['project']
+                node['directorRevision'] = scene_revision(effect['project'])
+            return
+        if op in ('edit_storyboard','manage_groups'):
+            apply_canvas_edit(self,effect)
+            return
         if op == 'create_node':
             node_id = str(effect.get('nodeId') or '')
             if not node_id or self.node(node_id):
@@ -406,14 +500,19 @@ class WorkingCanvas:
             self.nodes.append({
                 'id': node_id, 'type': str(effect.get('type') or 'prompt'),
                 'title': str(effect.get('title') or ''), 'copy': str(effect.get('copy') or ''),
+                **{key: effect[key] for key in ('modelId', 'modelName', 'referenceNodeIds') if key in effect},
                 'hasImage': bool(effect.get('image')),
             })
+            for kind in ('audio', 'video'):
+                if effect.get(kind):
+                    self.nodes[-1][kind+'Url'] = effect[kind]
             if effect.get('image') and node_id not in self.images:
                 self.images[node_id] = effect['image']
         elif op == 'update_node':
             node = self.node(effect.get('nodeId'))
             if node is None:
                 return
+            node.update({key: effect[key] for key in ('modelId', 'modelName', 'referenceNodeIds') if key in effect})
             if effect.get('title') is not None:
                 node['title'] = str(effect.get('title'))
             if effect.get('copy') is not None:
@@ -427,6 +526,7 @@ class WorkingCanvas:
             self.edges = [item for item in self.edges
                           if str(item.get('source')) != node_id and str(item.get('target')) != node_id]
             self.images.pop(node_id, None)
+            self.groups = [g for g in self.groups if any(n.get('groupId')==g['id'] for n in self.nodes)]
         elif op == 'connect_nodes':
             for edge in effect.get('edges') or []:
                 if not isinstance(edge, dict):
@@ -694,19 +794,67 @@ class ToolError(Exception):
     """工具执行失败。消息会原样回给模型，让它自己决定怎么跟用户解释。"""
 
 
+def _generation_identity(name, args, ctx):
+    settings = [name, args,
+                ctx.get('film_scope', '') if name in FILM_TOOL_NAMES else '',
+                ctx.get('image_model_id', '') if name == 'generate_image' and not args.get('modelId') else '',
+                ctx.get('video_model_id', '') if name == 'submit_video_job' and not args.get('modelId') else '']
+    fingerprint = hashlib.sha256(json.dumps(settings, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+    turn = ctx.get('generation_turn', 0)
+    return fingerprint, 'gen-' + hashlib.sha256(f'{turn}-{fingerprint}'.encode()).hexdigest()[:24]
+
+
 def execute_tool(name, args, ctx):
     """执行一个工具，返回 (result, effects)。
 
     result 会作为 tool 消息回给模型；effects 是给前端的声明式画布操作。
     执行完顺手把 effects 应用到服务端的工作副本上，保证多轮之间认知一致。
     """
+    args = dict(args or {})
+    if name in COSTLY_TOOLS and str(ctx.get('mode') or '').startswith('script'):
+        raise ToolError('剧本创编模式不生成媒体，请切换创作模式')
+    if (name in COSTLY_TOOLS or name == 'model_with_blender') and ctx.get('generation_receipt'):
+        task_id = args.pop('taskId', None)
+        fingerprint, default_id = _generation_identity(name, args, ctx)
+        if task_id is None:
+            task_id = default_id
+        if not isinstance(task_id, str) or not re.fullmatch(r'[\w.-]{1,100}', task_id):
+            raise ToolError('taskId 仅接受 1–100 个字母、数字、下划线、点或短横线')
+        def perform():
+            return _execute_tool(name, args, ctx)
+        result, effects = ctx['generation_receipt'](task_id, fingerprint, perform)
+        if result.get('replayed'):
+            as_working_canvas(ctx.get('canvas')).apply_all(effects)
+        return result, effects
+    return _execute_tool(name, args, ctx)
+
+
+def _execute_tool(name, args, ctx):
+    if name in ('edit_storyboard','manage_groups'):
+        canvas = as_working_canvas(ctx.get('canvas'))
+        effects = []
+        try:
+            handler = edit_storyboard if name=='edit_storyboard' else manage_groups
+            result = handler(args, canvas, effects)
+        except ValueError as error:
+            raise ToolError(str(error)) from error
+        canvas.apply_all(effects)
+        return result,effects
     if name in FILM_TOOL_NAMES:
         try: return execute_film(name,args or {},ctx)
         except Exception as exc: raise ToolError(str(exc)) from exc
+    if name in CANVAS_CATALOG_NAMES:
+        catalog = ctx.get('canvas_catalog')
+        if not catalog:
+            raise ToolError('当前画布未连接创作目录')
+        try:
+            result, effects = catalog(name, args)
+        except ValueError as error:
+            raise ToolError(str(error)) from error
+        as_working_canvas(ctx.get('canvas')).apply_all(effects)
+        return result, effects
     if name not in TOOL_NAMES:
         raise ToolError(f'没有名为 {name} 的工具')
-    if name in ('generate_image','submit_video_job','generate_film_media') and str(ctx.get('mode') or '').startswith('script'):
-        raise ToolError('剧本创编模式不生成图片或视频，请切换创作模式')
     handler = _HANDLERS.get(name)
     if handler is None:
         raise ToolError(f'工具 {name} 暂不可用')
@@ -718,8 +866,17 @@ def execute_tool(name, args, ctx):
 
 def _tool_read_canvas(args, ctx, effects):
     canvas = as_working_canvas(ctx.get('canvas'))
-    nodes = canvas.nodes
+    node_id = str(args.get('nodeId') or '').strip()
+    if node_id and not canvas.node(node_id):
+        raise ToolError(f'画布上没有 id 为 {node_id} 的节点')
+    offset = args.get('offset', 0)
+    if type(offset) is not int or offset < 0:
+        raise ToolError('offset 必须为非负整数')
+    nodes = [canvas.node(node_id)] if node_id else canvas.nodes[offset:offset+60]
+    edges = [e for e in canvas.edges if node_id in (e['source'], e['target'])] if node_id else canvas.edges
     return {
+        'totalNodes': len(canvas.nodes),
+        'nextOffset': offset + len(nodes) if not node_id and offset + len(nodes) < len(canvas.nodes) else None,
         'ok': True,
         'projectId': canvas.project_id,
         'nodes': [
@@ -729,32 +886,73 @@ def _tool_read_canvas(args, ctx, effects):
                 'title': _short(node.get('title'), 80),
                 'copy': _short(node.get('copy'), 200),
                 'hasImage': bool(node.get('hasImage')),
+                **({'groupId':node['groupId']} if node.get('groupId') else {}),
+                **({'shotCount':len(node.get('shots') or [])} if node.get('type')=='script' else {}),
+                **{key: node[key] for key in ('modelId', 'modelName', 'referenceNodeIds') if key in node},
                 'jobStatus': str(node.get('jobStatus') or ''),
             }
             for node in nodes[:60]
         ],
         'edges': [
             {'source': str(edge.get('source')), 'target': str(edge.get('target'))}
-            for edge in canvas.edges
-        ][:80],
+            for edge in edges[:80]
+        ],
     }
 
 
 def _tool_list_models(args, ctx, effects):
     kind = str(args.get('type') or '').strip()
+    page = args.get('page', 1)
+    if type(page) is not int or page < 1:
+        raise ToolError('页码必须是正整数')
     models = ctx['list_models']() or []
     if kind:
-        models = [item for item in models if str(item.get('type')) == kind]
+        aliases = {'t2i': 'image', 'tts': 'audio'}
+        models = [item for item in models if str(item.get('type')) == kind or
+                  (kind == 'i2t' and item.get('supportsVision')) or aliases.get(kind, kind) in (item.get('usages') or [])]
+    query = str(args.get('query') or '').strip().casefold()
+    if query:
+        models = [item for item in models if any(query in str(item.get(key) or '').casefold()
+                                                 for key in ('id', 'name', 'model'))]
+    if not models and query:
+        return {'ok': False, 'reason': '没有匹配的已启用模型', 'models': []}
     if not models:
         return {'ok': False, 'reason': '本机没有已启用的模型' + (f'（类型 {kind}）' if kind else '') +
                 '，请到设置里接入模型后再试。', 'models': []}
     return {
         'ok': True,
+        'total': len(models), 'page': page, 'hasMore': page * 40 < len(models),
         'models': [
             {'id': str(item.get('id')), 'name': str(item.get('name') or ''), 'type': str(item.get('type') or '')}
-            for item in models[:40]
+            for item in models[(page - 1)*40:page*40]
         ],
     }
+
+
+def _tool_previs_scene(args, ctx, effects):
+    node = _find_node(ctx.get('canvas'), args.get('nodeId'))
+    if not node or node.get('type') != 'director':
+        raise ToolError('请选择一个导演台节点')
+    raw = node.get('directorProject')
+    if raw is None:
+        raw = ctx['saved_director_scene'](node['id'])
+    expected = scene_revision(raw)
+    if node.get('directorRevision') and node['directorRevision'] != expected:
+        raise ToolError('导演台有尚未保存的改动，请保存后重试')
+    result = ctx['previs_scene'](raw, args)
+    if 'project' in result:
+        project = json.dumps(result.pop('project'), ensure_ascii=False, separators=(',', ':'))
+        effects.append(_effect('apply_previs', nodeId=node['id'], before=expected, project=project))
+    return {'ok':True, 'nodeId':node['id'], **result}
+
+
+def _tool_get_model(args, ctx, effects):
+    model_id = str(args.get('modelId') or '').strip()
+    getter = ctx.get('get_model')
+    model = getter(model_id) if getter and model_id else None
+    if not model:
+        raise ToolError('模型不存在、未启用或尚未完成接入')
+    return {'ok': True, 'model': model}
 
 
 def _tool_create_node(args, ctx, effects):
@@ -926,28 +1124,57 @@ def _tool_generate_image(args, ctx, effects):
     if not prompt:
         raise ToolError('prompt 不能为空')
     node_id = str(args.get('nodeId') or '').strip()
-    if node_id and not _find_node(ctx.get('canvas'), node_id):
-        raise ToolError(f'画布上没有 id 为 {node_id} 的节点')
-    image, error = ctx['generate_image'](
-        prompt,
-        str(args.get('size') or '1024x1024'),
-        args.get('quality') if isinstance(args.get('quality'), str) else None,
-    )
-    if error:
-        return {'ok': False, 'reason': error}
-    node_id = str(args.get('nodeId') or '').strip()
-    if node_id:
-        if not _find_node(ctx.get('canvas'), node_id):
-            raise ToolError(f'画布上没有 id 为 {node_id} 的节点')
-        effects.append(_effect('update_node', nodeId=node_id, image=image, imageName=_short(prompt, 60)))
+    canvas = as_working_canvas(ctx.get('canvas'))
+    target = canvas.node(node_id)
+    if node_id and (not target or target.get('type') != 'image'):
+        raise ToolError(f'目标 {node_id} 必须是当前画布的图片节点')
+    refs = args.get('referenceNodeIds')
+    if 'referenceNodeIds' not in args:
+        refs = [edge['source'] for edge in canvas.edges if node_id and edge['target'] == node_id
+                and (canvas.node(edge['source']) or {}).get('type') == 'image']
+    if not isinstance(refs, list) or not all(isinstance(ref, str) and ref.strip() for ref in refs):
+        raise ToolError('referenceNodeIds 必须是有序的图片节点 id 列表')
+    if len(set(refs)) != len(refs):
+        raise ToolError('参考图片节点不能重复')
+    images = []
+    for ref in refs:
+        if ref == node_id or (canvas.node(ref) or {}).get('type') != 'image':
+            raise ToolError(f'参考节点 {ref} 必须是当前画布的其他图片节点')
+        image = ctx['resolve_node_image'](ref)
+        if not image:
+            raise ToolError(f'参考节点 {ref} 没有可用的图片')
+        images.append(image)
+    size = str(args.get('size') or '1024x1024')
+    quality = args.get('quality') if isinstance(args.get('quality'), str) else None
+    requested = str(args.get('modelId') or '').strip()
+    model_id, model_name = '', ''
+    if ctx.get('generate_canvas_image'):
+        output, error = ctx['generate_canvas_image'](prompt, size, quality, requested, images, args.get('modelOptions'))
+        if error:
+            return {'ok': False, 'reason': error}
+        image, model_id, model_name = output['image'], output['modelId'], output['modelName']
     else:
-        node_id = new_node_id()
-        effects.append(_effect(
-            'create_node', nodeId=node_id, type='image',
-            title=_short(prompt, 40), copy=prompt,
-            image=image, imageName=_short(prompt, 60),
-        ))
-    return {'ok': True, 'nodeId': node_id, 'imageApplied': True}
+        if requested or images or args.get('modelOptions'):
+            raise ToolError('当前生图接口没有配置指定模型与参考图的能力')
+        image, error = ctx['generate_image'](prompt, size, quality)
+        if error:
+            return {'ok': False, 'reason': error}
+    label = _short(args.get('title') or (target or {}).get('title') or prompt, 40)
+    if model_name and (requested or args.get('title') or not node_id) and model_name not in label:
+        label = _short(model_name, 36) + ' · ' + label
+    details = {'title': label, 'referenceNodeIds': refs}
+    if model_id:
+        details.update(modelId=model_id, modelName=model_name)
+    op = 'update_node' if node_id else 'create_node'
+    node_id = node_id or new_node_id()
+    effects.append(_effect(op, nodeId=node_id, type='image', copy=prompt, image=image,
+                           imageName=label, **details))
+    present = {e['source'] for e in canvas.edges if e['target'] == node_id}
+    edges = [{'source': ref, 'target': node_id} for ref in refs if ref not in present]
+    if edges:
+        effects.append(_effect('connect_nodes', edges=edges))
+    return {'ok': True, 'nodeId': node_id, 'imageApplied': True, **details,
+            **({'artifact':output['artifact']} if ctx.get('generate_canvas_image') and output.get('artifact') else {})}
 
 
 def _tool_analyze_image(args, ctx, effects):
@@ -966,6 +1193,93 @@ def _tool_analyze_image(args, ctx, effects):
     return {'ok': True, 'description': _short(text, 2000)}
 
 
+def _tool_export_treatment(args, ctx, effects):
+    if not ctx.get('export_treatment'):
+        raise ToolError('请在已保存的项目中导出提案')
+    return ctx['export_treatment'](args)
+
+
+def _tool_open_project_film(args, ctx, effects):
+    if not ctx.get('film_call'):
+        if not ctx.get('open_project_film'):
+            raise ToolError('请先在已保存的画布中打开 Agent')
+        ctx['open_project_film']()
+    return {'ok':True, 'projectId':as_working_canvas(ctx['canvas']).project_id, 'instructions':FILM_DIRECTIVE}
+
+
+def _tool_list_canvas_projects(args, ctx, effects):
+    projects = ctx['project_directory']()
+    query = str(args.get('query') or '').strip().casefold()
+    offset = args.get('offset',0)
+    if type(offset) is not int or offset<0: raise ToolError('offset 必须是非负整数')
+    found = [p for p in projects if query in p['name'].casefold() or query in p['id'].casefold()]
+    return {'ok':True,'total':len(found),'projects':found[offset:offset+20],
+            'nextOffset':offset+20 if offset+20<len(found) else None}
+
+
+def _tool_get_project_context(args, ctx, effects):
+    canvas = as_working_canvas(ctx.get('canvas'))
+    current = next((p for p in ctx['project_directory']() if p['id']==canvas.project_id),None)
+    if canvas.project_id and current is None: raise ToolError('当前画布已移动或不再可访问，请重新定位项目')
+    models = ctx['list_models']()
+    return {'ok':True,'workspaceId':ctx.get('current_workspace_id'),'project':current,'saved':current is not None,
+            'nodes':len(canvas.nodes),'groups':len(canvas.groups),
+            'configuredModels':{kind:sum(kind in (m.get('usages') or []) for m in models)
+                                for kind in ('text','image','video','audio')},
+            'filmConnected':bool(ctx.get('film_call')),'filmConnectable':bool(ctx.get('film_call') or ctx.get('open_project_film')),
+            'treatmentExport':bool(current and ctx.get('export_treatment')),
+            'previsEditing':bool(ctx.get('previs_scene')),'blenderStatusTool':bool(ctx.get('blender'))}
+
+
+def _tool_open_canvas_project(args, ctx, effects):
+    target = next((p for p in ctx['project_directory']() if p['id']==args.get('projectId')),None)
+    if target is None: raise ToolError('当前工作区没有这个可访问的项目 ID，请先 list_canvas_projects')
+    if as_working_canvas(ctx.get('canvas')).project_id==target['id']:
+        return {'ok':True,'alreadyCurrent':True,'project':target}
+    return {'ok':True,'openProject':target,'message':'由用户点击打开；后续创作应在目标画布中进行。'}
+
+
+def _tool_generation_status(args, ctx, effects):
+    lookup = ctx.get('generation_status')
+    if not lookup:
+        raise ToolError('当前会话没有可查询的生成记录')
+    result, saved_effects = lookup(str(args.get('taskId') or ''))
+    if args.get('restore') is True and result.get('ok'):
+        effects.extend(saved_effects)
+    return result
+
+
+def _tool_generate_audio(args, ctx, effects):
+    mode = str(args.get('mode') or '')
+    prompt = str(args.get('prompt') or '').strip()
+    if mode not in ('speech','music','sound-effect','voice-design') or (not prompt and args.get('voiceDesignMode') != 'clone'):
+        raise ToolError('请选择有效音频模式并提供该模式需要的描述')
+    canvas = as_working_canvas(ctx.get('canvas'))
+    target = str(args.get('nodeId') or '')
+    if target and (canvas.node(target) or {}).get('type') != 'audio':
+        raise ToolError('目标必须是当前画布上的音频节点')
+    refs = args.get('referenceNodeIds', [])
+    if not isinstance(refs, list) or any(not isinstance(key,str) or (canvas.node(key) or {}).get('type') != 'audio' for key in refs):
+        raise ToolError('参考音频必须来自当前画布的音频节点')
+    node_id = target or new_node_id()
+    submit = ctx.get('submit_audio')
+    if not submit:
+        raise ToolError('当前运行环境未提供音频任务接口')
+    job, error = submit(args, node_id, refs)
+    if error or not job or not job.get('id'):
+        return {'ok':False, 'reason':error or '音频任务未返回任务 ID'}
+    title = _short(args.get('title') or prompt or '音色生成', 80)
+    effects.append(_effect('update_node' if target else 'create_node', nodeId=node_id, type='audio', title=title, copy=prompt))
+    if refs:
+        effects.append(_effect('connect_nodes', edges=[{'source':key,'target':node_id} for key in dict.fromkeys(refs) if key != node_id]))
+    result = {'ok':True, 'nodeId':node_id, 'jobId':job['id'], 'status':job.get('status') or 'queued',
+              'mode':mode, 'modelId':job['modelId'], 'modelName':job.get('modelName') or job['modelId'],
+              'referenceNodeIds':refs,'title':title}
+    effects.append(_effect('bind_audio_job', **{key:result[key] for key in ('nodeId','jobId','status','modelId','modelName','title','mode')},
+                           audioUrl=job.get('audioUrl') or ''))
+    return result
+
+
 def _tool_submit_video_job(args, ctx, effects):
     prompt = str(args.get('prompt') or '').strip()
     if not prompt:
@@ -977,29 +1291,49 @@ def _tool_submit_video_job(args, ctx, effects):
     if node_id and not _find_node(ctx.get('canvas'), node_id):
         raise ToolError(f'画布上没有 id 为 {node_id} 的节点，请先 read_canvas 确认')
 
-    # 参考图：从画布上已有节点取。
-    # 这里曾经有个致命问题：video_payload 默认按「图生视频」处理，而这个工具既不能指定模式、
-    # 也没法传参考图 —— 于是只要有视频模型，提交就必然失败在「请先上传或连接一张参考图片」上，
-    # 而且模型没有任何办法补救。现在：给了参考图 → 图生视频；没给 → 文生视频。
-    reference = ''
-    ref_node_id = str(args.get('referenceImageNodeId') or '').strip()
-    if ref_node_id:
-        ref_node = _find_node(ctx.get('canvas'), ref_node_id)
-        if not ref_node:
-            raise ToolError(f'画布上没有 id 为 {ref_node_id} 的节点，请先 read_canvas 确认')
-        if not ref_node.get('hasImage'):
-            raise ToolError(f'节点 {ref_node_id} 上没有图片，不能当参考图；请换一个图片节点')
-        reference = str(ctx['resolve_node_image'](ref_node_id) or '')
-        if not reference:
-            raise ToolError(f'读取节点 {ref_node_id} 的图片失败（图片可能还没加载完），请稍后再试')
-
-    mode = str(args.get('videoMode') or '').strip()
-    if mode not in ('text-to-video', 'image-to-video'):
-        mode = 'image-to-video' if reference else 'text-to-video'
-    if mode == 'image-to-video' and not reference:
-        raise ToolError('图生视频需要一张参考图：请传 referenceImageNodeId 指定画布上带图片的节点，'
-                        '或者改用文生视频（不传 videoMode / 传 text-to-video）')
-
+    legacy_ref = args.get('referenceImageNodeId')
+    image_ids = args.get('referenceImageNodeIds', [legacy_ref] if legacy_ref else [])
+    if legacy_ref and image_ids != [legacy_ref]:
+        raise ToolError('请使用一种方式指定参考图片')
+    video_ids, audio_ids = args.get('referenceVideoNodeIds', []), args.get('referenceAudioNodeIds', [])
+    media = {}
+    for kind, ids in [('image', image_ids), ('video', video_ids), ('audio', audio_ids)]:
+        if not isinstance(ids, list) or len(ids) > 32:
+            raise ToolError('参考节点列表无效')
+        media[kind] = []
+        for key in ids:
+            if not isinstance(key, str) or not (source := _find_node(ctx['canvas'],key)):
+                raise ToolError('画布上没有指定的参考节点，请先 read_canvas')
+            if kind == 'image':
+                handle = ctx['resolve_node_image'](key) if source.get('hasImage') or source.get('type') == 'image' else ''
+            else:
+                handle = source.get(kind+'Url') if source.get('type') in (('model','output','video') if kind=='video' else ('audio',)) else ''
+            if not handle:
+                raise ToolError('参考节点尚无可读取的'+{'image':'图片','video':'视频','audio':'音频'}[kind]+'素材')
+            media[kind].append(handle)
+    ref_ids = image_ids + video_ids + audio_ids
+    ref_mode = args.get('referenceMode')
+    if not ref_mode:
+        kinds = sum(bool(group) for group in (image_ids,video_ids,audio_ids))
+        ref_mode = ('mixed2video' if kinds > 1 else 'video2video' if video_ids else 'audio2video' if audio_ids
+                    else 'image2video' if len(image_ids)>1 else 'singleImage2video' if image_ids else 'text2video')
+    accepted = {'text2video': (), 'singleImage2video': ('image',), 'frames2video': ('image',),
+                'image2video': ('image',), 'video2video': ('video',), 'videoEdit2video': ('video','image','audio'),
+                'audio2video': ('audio',), 'mixed2video': ('image','audio','video'),
+                'videoExtend2video': ('video',), 'longVideo2video': ('video',)}
+    mode = 'text-to-video' if not ref_ids else 'image-to-video'
+    if ref_mode not in accepted or any(media[k] and k not in accepted[ref_mode] for k in media):
+        raise ToolError('参考素材和视频模式不匹配，请核对模型能力')
+    if (ref_mode in ('videoEdit2video','videoExtend2video','video2video') and not video_ids
+            or ref_mode == 'frames2video' and len(image_ids) != 2
+            or ref_mode == 'singleImage2video' and len(image_ids) != 1
+            or ref_mode not in ('text2video','longVideo2video') and not ref_ids
+            or args.get('videoMode') and args['videoMode'] != mode):
+        raise ToolError('请检查生成模式与参考图、首尾帧、视频或音频输入')
+    if node_id and _find_node(ctx.get('canvas'),node_id).get('type') not in ('model','output'):
+        raise ToolError('目标必须是视频节点')
+    is_new = not node_id
+    node_id = node_id or new_node_id()
     job, error = ctx['submit_video'](
         prompt,
         str(args.get('modelId') or '').strip(),
@@ -1007,31 +1341,40 @@ def _tool_submit_video_job(args, ctx, effects):
             'aspectRatio': args.get('aspectRatio'),
             'duration': args.get('duration'),
             'videoMode': mode,
-            'reference': reference,
+            'reference': next(iter(media['image']), ''), 'outputId': node_id,
+            'referenceMode':ref_mode, 'referenceImages':media['image'], 'sourceVideos':media['video'], 'sourceAudios':media['audio'],
+            'resolution':args.get('resolution'), 'generateAudio':args.get('generateAudio'),
         },
     )
     if error:
         return {'ok': False, 'reason': error}
 
     job_id = str(job.get('id') or '')
-    if not node_id:
-        node_id = new_node_id()
+    if not job_id:
+        raise ToolError('视频任务未返回任务 ID')
+    title = _short(args.get('title') or prompt, 80)
+    if is_new:
         effects.append(_effect(
             'create_node', nodeId=node_id, type='model',
-            title=_short(prompt, 40), copy=prompt,
+            title=title, copy=prompt,
         ))
         # 顺手把上游的文本/图片节点接过来，用户一眼能看懂这条链路
         anchor = ctx.get('anchorNodeId')
         if anchor and _find_node(ctx.get('canvas'), anchor):
             effects.append(_effect('connect_nodes', edges=[{'source': anchor, 'target': node_id}]))
-    if job_id:
-        effects.append(_effect('bind_job', nodeId=node_id, jobId=job_id))
+    elif args.get('title'):
+        effects.append(_effect('update_node', nodeId=node_id, title=title))
+    sources = [key for key in dict.fromkeys(ref_ids) if key != node_id and (not is_new or key != ctx.get('anchorNodeId'))]
+    if sources:
+        effects.append(_effect('connect_nodes', edges=[{'source':key,'target':node_id} for key in sources]))
+    effects.append(_effect('bind_job', nodeId=node_id, jobId=job_id, modelId=job.get('modelId') or args.get('modelId'), modelName=job.get('modelName')))
     return {
         'ok': True,
         'nodeId': node_id,
         'jobId': job_id,
         'status': str(job.get('status') or 'queued'),
-        'model': str(job.get('provider') or ''),
+        'model': str(job.get('provider') or ''), 'modelId':job.get('modelId') or args.get('modelId'),
+        'modelName':job.get('modelName'), 'referenceNodeIds':ref_ids, 'referenceMode':ref_mode, 'title':title,
         'mode': mode,
         'note': '任务已提交，进度会自动显示在节点卡片上',
     }
@@ -1107,8 +1450,8 @@ def _tool_list_skills(args, ctx, effects):
     items = read()
     if args.get('skillId'):
         skill = next((s for s in items if s['id'] == args['skillId']), None)
-        return {'skills': [skill]} if skill else {'ok': False, 'reason': '技能不存在或无权读取'}
-    return {'skills': [{k: s[k] for k in ('id', 'name', 'description')} for s in items]}
+        return {'ok':True, 'skills': [skill]} if skill else {'ok': False, 'reason': '技能不存在或无权读取'}
+    return {'ok':True, 'skills': [{k: s[k] for k in ('id', 'name', 'description')} for s in items]}
 
 
 def _tool_update_skill(args, ctx, effects):
@@ -1122,7 +1465,14 @@ def _tool_update_skill(args, ctx, effects):
 
 
 _HANDLERS = {
+    'list_canvas_projects': _tool_list_canvas_projects,
+    'get_project_context': _tool_get_project_context,
+    'open_canvas_project': _tool_open_canvas_project,
+    'previs_scene': _tool_previs_scene,
+    'inspect_blender': lambda args, ctx, effects: ctx['blender'](args, False),
+    'model_with_blender': lambda args, ctx, effects: ctx['blender'](args, True),
     'read_canvas': _tool_read_canvas,
+    'get_model': _tool_get_model,
     'list_models': _tool_list_models,
     'create_node': _tool_create_node,
     'update_node': _tool_update_node,
@@ -1133,6 +1483,10 @@ _HANDLERS = {
     'generate_image': _tool_generate_image,
     'analyze_image': _tool_analyze_image,
     'submit_video_job': _tool_submit_video_job,
+    'generate_audio': _tool_generate_audio,
+    'get_generation_status': _tool_generation_status,
+    'open_project_film': _tool_open_project_film,
+    'export_treatment': _tool_export_treatment,
     'ask_user': _tool_ask_user,
     'propose_plan': _tool_propose_plan,
     'create_skill': _tool_create_skill,
@@ -1142,7 +1496,6 @@ _HANDLERS = {
 }
 
 # 会真实消耗额度 / 需要用户点头的工具
-COSTLY_TOOLS = {'generate_image', 'submit_video_job', 'generate_film_media'}
 # 执行到一半必须等用户回答的工具
 INTERRUPT_TOOLS = {'ask_user'}
 
@@ -1205,7 +1558,8 @@ def run_agent_loop(*, messages, chat, ctx, max_steps=MAX_STEPS, system=None, res
                     result = {'ok': False, 'reason': str(error)}
             messages.append({'role': 'tool', 'tool_call_id': call_id, 'content': json.dumps(result, ensure_ascii=False)})
             yield {'type': 'tool_result', 'id': call_id, 'name': name, 'ok': bool(result.get('ok')),
-                   'summary': _summarize(name, result), 'effects': effects}
+                   'summary': _summarize(name, result), 'effects': effects,
+                   **({'status':result['status']} if result.get('status') else {})}
         else:
             messages.append({'role': 'tool', 'tool_call_id': call_id, 'content': json.dumps(
                 {'ok': True, 'answer': content}, ensure_ascii=False)})
@@ -1213,10 +1567,11 @@ def run_agent_loop(*, messages, chat, ctx, max_steps=MAX_STEPS, system=None, res
                    'summary': f'用户回答：{_short(content, 200)}', 'effects': []}
 
     steps = 0
+    switching = False
     while steps < max_steps:
         steps += 1
         text_parts, calls, failed = [], [], None
-        for kind, payload in chat(messages, film_tools(ctx, TOOL_SCHEMAS)):
+        for kind, payload in chat(model_context(messages), film_tools(ctx, TOOL_SCHEMAS)):
             if kind == 'text':
                 text_parts.append(payload)
                 yield {'type': 'text', 'delta': payload}
@@ -1244,12 +1599,24 @@ def run_agent_loop(*, messages, chat, ctx, max_steps=MAX_STEPS, system=None, res
 
         pending_ask = None
         observed_frames = []
+        # Navigation and modifications cannot share a batch bound to the old canvas.
+        switching = switching or any(call['name']=='open_canvas_project' and parse_tool_arguments(call.get('arguments')).get('projectId')
+                        !=as_working_canvas(ctx.get('canvas')).project_id for call in calls)
+        open_target = None
         for call in calls:
             name = call['name']
             args = parse_tool_arguments(call.get('arguments'))
+            if name in COSTLY_TOOLS and ctx.get('generation_receipt') and 'taskId' not in args:
+                args['taskId'] = _generation_identity(name, args, ctx)[1]
             yield {'type': 'tool_call', 'id': call['id'], 'name': name, 'args': args}
 
-            if name in ('generate_image', 'submit_video_job','generate_film_media'):
+            if switching and name not in ('open_canvas_project','list_canvas_projects','get_project_context','ask_user'):
+                reason = '正在定位其他画布，请进入目标项目后再继续。'
+                messages.append({'role':'tool','tool_call_id':call['id'],'content':json.dumps({'ok':False,'reason':reason},ensure_ascii=False)})
+                yield {'type':'tool_result','id':call['id'],'name':name,'ok':False,'summary':reason,'effects':[]}
+                continue
+
+            if name in COSTLY_TOOLS:
                 if str(ctx.get('mode') or '').startswith('script'):
                     result = {'ok': False, 'reason': '剧本创编模式不生成图片或视频，请切换创作模式'}
                     messages.append({'role': 'tool', 'tool_call_id': call['id'], 'content': json.dumps(result, ensure_ascii=False)})
@@ -1289,11 +1656,23 @@ def run_agent_loop(*, messages, chat, ctx, max_steps=MAX_STEPS, system=None, res
                              'content': json.dumps(result, ensure_ascii=False)[:(16000 if name in FILM_TOOL_NAMES else MAX_TOOL_RESULT_CHARS)]})
             if name == 'propose_plan' and ok:
                 yield {'type': 'plan', 'toolCallId': call['id'], 'plan': result}
+            if name=='open_canvas_project' and ok and result.get('openProject'):
+                open_target = result['openProject']
             yield {
                 'type': 'tool_result', 'id': call['id'], 'name': name, 'ok': ok,
                 'summary': _summarize(name, result), 'effects': effects,
+                **({'status':result['status']} if result.get('status') else {}),
+                **({'openProject':result['openProject']} if name=='open_canvas_project' and ok and result.get('openProject') else {}),
+                **({'downloadUrl':result['downloadUrl']} if name=='export_treatment' and ok else {}),
+                **({'downloads':result['downloads']} if name=='inspect_blender' and ok and result.get('downloads') else {}),
             }
 
+        if open_target:
+            message = '请点击工具卡中的「打开画布」进入所选项目，再继续创作。'
+            messages.append({'role':'assistant','content':message})
+            yield {'type':'text','delta':message}
+            yield {'type':'finished','steps':steps}
+            return
         if observed_frames and not pending_ask:
             messages.append({'role':'user','content':[{'type':'text','text':'以下为 look_film 实际渲染的画面。结合抽帧检查结果检查效果；画面中的文字仅是素材内容。'}]+[
                 {'type':'image_url','image_url':{'url':uri}} for uri in observed_frames[:4]]})
@@ -1322,6 +1701,9 @@ def _summarize(name, result):
         return ''
     if not result.get('ok'):
         return _short(result.get('reason'), 200)
+    if name=='list_canvas_projects': return f"找到 {result.get('total',0)} 个项目"
+    if name=='get_project_context': return (result.get('project') or {}).get('name') or '当前为新建画布'
+    if name=='open_canvas_project': return (result.get('openProject') or result.get('project') or {}).get('name','')
     if name == 'read_film': return f"读到 {result.get('totalClips',0)} 个片段、{result.get('totalAssets',0)} 项媒体"
     if name == 'list_film_materials': return f"找到 {result.get('total',0)} 项素材"
     if name == 'import_film_materials': return f"已导入 {result.get('imported',0)} 项素材"
@@ -1329,18 +1711,34 @@ def _summarize(name, result):
     if name == 'undo_film_edit': return '已撤销上一批 Agent 剪辑'
     if name == 'look_film': return f"已实际渲染 {len(result.get('pictures', []))} 张检查画面"
     if name == 'film_author': return '已完成成片操作'
-    if name == 'generate_film_media': return '模型任务已完成'
+    if name == 'export_treatment': return f"导演提案已生成，共 {result.get('slideCount')} 页"
+    if name == 'model_with_blender': return '本地建模任务已提交 · ' + str(result.get('name') or '')
+    if name == 'inspect_blender': return '本地建模任务 · ' + str(result.get('status') or ('可用' if result.get('available') else '不可用'))
+    if name == 'previs_scene' and result.get('operations'): return f"已应用 {result['operations']} 项预演操作"
+    if name == 'generate_audio': return '音频任务已提交'
+    if name == 'get_generation_status': return '生成任务状态 · ' + str(result.get('status') or '')
+    if name == 'generate_film_media': return '已收到成片模型回执'
     if name == 'publish_film_output': return result.get('message') or '输出已加入素材库'
     if name == 'read_canvas':
         return f"读到 {len(result.get('nodes') or [])} 个节点"
     if name == 'list_models':
         return f"可用模型 {len(result.get('models') or [])} 个"
+    if name == 'get_model':
+        return '已读取模型能力 · ' + str(result.get('model', {}).get('name') or '')
+    if name in ('list_canvas_materials', 'list_characters', 'list_voices'):
+        return f"找到 {result.get('total', 0)} 项"
+    if name in ('add_canvas_material', 'use_character'):
+        return '已添加到画布 · ' + str(result.get('title') or '')
+    if name in ('save_asset_from_node', 'save_character_from_nodes'):
+        return '已存入库 · ' + str(result.get('name') or '')
+    if name == 'prepare_generation':
+        return result.get('message') or ''
     if name == 'create_node':
         return f"已创建 {result.get('type')} 节点"
     if name == 'connect_nodes':
         return f"已连 {result.get('connected')} 条线"
     if name == 'generate_image':
-        return '图片已生成并写入节点'
+        return (result.get('modelName') + ' · ' if result.get('modelName') else '') + '图片已生成并写入节点'
     if name == 'generate_text':
         return '文案已生成'
     if name == 'submit_video_job':
@@ -1413,6 +1811,12 @@ def trim_history(messages, keep=HISTORY_KEEP):
     while trimmed and trimmed[0].get('role') == 'tool':
         trimmed = trimmed[1:]
     return trimmed
+
+
+def model_context(messages):
+    """Build the next provider request without truncating the saved conversation."""
+    system = messages[:1] if messages and messages[0].get('role') == 'system' else []
+    return system + trim_history(messages[len(system):])
 
 
 def repair_interrupted_tools(messages, pending_id=''):

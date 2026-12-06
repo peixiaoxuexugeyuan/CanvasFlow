@@ -111,13 +111,13 @@ test('skill-only workflow persists its new empty canvas before automatically sen
 
 test('missing Skill documents prevent canvas creation and keep the existing draft',async()=>{
   const env=workflowContext();env.agentPrepareSkillTokens=async()=>{throw Error('Skill 文件读取失败');};
-  assert.equal(await env.agentHubStartWorkflow('[[技能:libtv-example]]'),false);
+  assert.equal(await env.agentHubStartWorkflow('[[技能:catalog-example]]'),false);
   assert.deepEqual(env.calls,[]);assert.equal(env.state.projectId,'only');assert.equal(env.agentState.hubStarting,false);
 });
 
 test('navigation during lazy Skill loading cannot create a late workflow',async()=>{
   const env=workflowContext();let finish;env.agentPrepareSkillTokens=()=>new Promise(resolve=>{finish=resolve;});
-  const work=env.agentHubStartWorkflow('[[技能:libtv-example]]');env.navigationEpoch++;finish();
+  const work=env.agentHubStartWorkflow('[[技能:catalog-example]]');env.navigationEpoch++;finish();
   assert.equal(await work,false);assert.deepEqual(env.calls,[]);
 });
 
@@ -171,7 +171,7 @@ test('deletion from the project list also removes a cached last project that is 
 function draftSavingContext(api, nodes=[{id:'first',type:'prompt',copy:'hello'}]) {
   const labels={saveStatus:{textContent:''},projectName:{textContent:'新建画布'}};
   const env=context(['sendProjectSnapshot','saveProject','updateProjectUrl'],{
-    api,state:{projectId:'draft-uuid',projectName:'未命名创作项目',projectRevision:0,projectIsDraft:true,projectLoadPending:false,references:[]},
+    api,navigator:{onLine:false},state:{projectId:'draft-uuid',projectName:'未命名创作项目',projectRevision:0,projectIsDraft:true,projectLoadPending:false,references:[]},
     currentUser:()=>({id:'local',name:'Local'}),graphSnapshot:()=>({nodes,edges:[],groups:[]}),
     $:selector=>labels[selector.slice(1)]||null,writeLocalProject:payload=>env.calls.push(['cache',payload.nodes.length]),
     refreshProjectBadge:()=>env.calls.push(['badge'])});

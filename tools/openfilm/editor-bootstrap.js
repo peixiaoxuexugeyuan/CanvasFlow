@@ -22,7 +22,11 @@
     };
     window.addEventListener?.('message',event=>{
       if(event.source!==window.parent || event.data?.type!=='canvasflow-film-command' || event.data.projectId!==projectId())return;
-      if(event.data.action==='canvas')document.querySelector('[data-work-mode="edit"]')?.click();
+      if(event.data.action==='canvas'){
+        const nativeToggle=document.querySelector('[data-work-mode="edit"]');
+        if(nativeToggle)nativeToggle.click();
+        else window.openfilmHost.openCanvas();
+      }
     });
     function report() {
       const current=projectId();

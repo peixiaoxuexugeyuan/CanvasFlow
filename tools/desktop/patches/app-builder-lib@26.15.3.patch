@@ -9,3 +9,15 @@ diff --git a/templates/nsis/installSection.nsh b/templates/nsis/installSection.n
  !else
    ${ifNot} ${UAC_IsInnerInstance}
      !insertmacro CHECK_APP_RUNNING
+diff --git a/templates/nsis/include/extractAppPackage.nsh b/templates/nsis/include/extractAppPackage.nsh
+--- a/templates/nsis/include/extractAppPackage.nsh
++++ b/templates/nsis/include/extractAppPackage.nsh
+@@ -95,3 +95,7 @@
+-    !insertmacro extractUsing7za "$PLUGINSDIR\app-$packageArch.7z"
++    !ifmacrodef customExtract7z
++      !insertmacro customExtract7z "$PLUGINSDIR\app-$packageArch.7z"
++    !else
++      !insertmacro extractUsing7za "$PLUGINSDIR\app-$packageArch.7z"
++    !endif
+   !endif
+ !macroend

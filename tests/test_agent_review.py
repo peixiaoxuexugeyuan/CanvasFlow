@@ -3,6 +3,7 @@ import io
 import json
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -68,6 +69,35 @@ class AgentRuntimeReviewTests(unittest.TestCase):
         messages=[{'role':'user','content':'hi'},{'role':'assistant','tool_calls':[{'id':'ask'}]}]
         self.assertIsInstance(agent.trim_history(messages,keep=1),list)
 
+    def test_long_chat_keeps_saved_history_and_limits_each_model_request(self):
+        # Force the model window to start in the middle of an older tool-call batch.
+        history = []
+        for turn in range(20):
+            call_id = str(turn)
+            history.extend([
+                {'role': 'user', 'content': 'request ' + call_id},
+                {'role': 'assistant', 'tool_calls': [{'id': call_id}]},
+                {'role': 'tool', 'tool_call_id': call_id, 'content': 'ok'},
+                {'role': 'assistant', 'content': 'reply ' + call_id},
+            ])
+        history[-3]['tool_calls'].append({'id': 'extra'})
+        history.insert(-1, {'role': 'tool', 'tool_call_id': 'extra', 'content': 'ok'})
+        saved = list(history)
+        history.append({'role': 'user', 'content': 'continue'})
+
+        def reply(messages, _tools):
+            self.assertEqual(messages[0], {'role': 'system', 'content': 'rules'})
+            self.assertLessEqual(len(messages), 1 + agent.HISTORY_KEEP)
+            self.assertEqual(messages[-1]['content'], 'continue')
+            calls = {c['id'] for m in messages for c in m.get('tool_calls', [])}
+            results = {m['tool_call_id'] for m in messages if m['role'] == 'tool'}
+            self.assertEqual(calls, results)
+            yield 'text', 'done'
+
+        list(agent.run_agent_loop(messages=history, system='rules', chat=reply, ctx={}))
+        self.assertEqual(history[1:-2], saved)
+        self.assertEqual(history[-1]['content'], 'done')
+
 
 class AgentHTTPReviewTests(unittest.TestCase):
     project=fixture.SecurityAuditTests.project
@@ -99,6 +129,29 @@ class AgentHTTPReviewTests(unittest.TestCase):
         try:self.assertEqual(self.request('POST','/api/agent/chat',{'sessionId':'s','message':'hello'})[0],409)
         finally:self.app.AGENT_ACTIVE_SESSIONS.clear()
 
+    def test_new_conversations_can_start_concurrently(self):
+        self.app.write_ai_models([{'id': 'mock', 'type': 'i2t', 'model': 'mock', 'enabled': True,
+                                   'baseUrl': 'http://127.0.0.1', 'apiKey': 'test-only'}])
+        both_started = threading.Barrier(2, timeout=5)
+
+        def reply(**kwargs):
+            both_started.wait()
+            kwargs['messages'].append({'role': 'assistant', 'content': 'Received'})
+            yield {'type': 'text', 'text': 'Received'}
+
+        def start_chat(message):
+            status, raw, _ = self.request('POST', '/api/agent/chat', {'modelId': 'mock', 'message': message})
+            self.assertEqual(status, 200)
+            events = [json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith('data: ')]
+            self.assertFalse(any(event['type'] == 'error' for event in events))
+            return next(event['sessionId'] for event in events if event['type'] == 'session')
+
+        with patch.object(self.app.agent, 'run_agent_loop', side_effect=reply), ThreadPoolExecutor(2) as pool:
+            session_ids = list(pool.map(start_chat, ['First conversation', 'Second conversation']))
+        self.assertNotEqual(*session_ids)
+        self.assertEqual(set(session_ids), {row['id'] for row in self.app.read_agent_sessions()})
+        self.assertFalse(self.app.AGENT_ACTIVE_SESSIONS)
+
     def test_no_global_history_eviction(self):
         self.app.write_file(self.app.AGENT_SESSIONS_FILE,[{'id':str(i),'userId':'bob','messages':[]} for i in range(205)])
         self.app.save_agent_session({'id':'new','userId':'alice','messages':[]})
@@ -122,9 +175,11 @@ class AgentHTTPReviewTests(unittest.TestCase):
 
     def test_mock_upstream_stream_usage_and_tool_round_trip(self):
         hits=[]
+        received_headers = []
         class Upstream(BaseHTTPRequestHandler):
             def log_message(self,*_):pass
             def do_POST(self):
+                received_headers.append((self.path, self.headers.get('User-Agent')))
                 body=json.loads(self.rfile.read(int(self.headers['Content-Length']))); hits.append(body)
                 if len(hits)==1:
                     delta={'tool_calls':[{'index':0,'id':'create','type':'function','function':{'name':'create_node','arguments':'{"type":"prompt","title":"Mock forest"}'}}]}
@@ -142,6 +197,7 @@ class AgentHTTPReviewTests(unittest.TestCase):
             events=[json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith('data: ')]
             self.assertTrue(any(e.get('effects') for e in events));self.assertEqual(events[-1]['type'],'done')
             self.assertEqual(len(hits),2)
+            self.assertEqual(received_headers, [('/v1/chat/completions', 'CanvasFlow/1.0')] * 2)
             self.assertTrue(any(m.get('role')=='tool' for m in hits[1]['messages']))
             with self.app.auth_db() as db:
                 self.assertEqual(db.execute('SELECT count(*) FROM generation_settlements').fetchone()[0],0)

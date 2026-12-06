@@ -5,6 +5,7 @@ param(
   [string]$RegistryKey,
   [string]$UninstallRegistryKey,
   [string]$InstallDirectory,
+  [switch]$CleanupAfterRestore,
   # Explicit roots are used by isolated installer regression fixtures.
   [string[]]$PreviousDirectories
 )
@@ -65,6 +66,54 @@ function FileHash([string]$File) {
 function WriteJson([string]$File,$Value) {
   [IO.File]::WriteAllText((IOPath $File),($Value | ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
 }
+# Only the installer that prepared this snapshot can release it. A recovery
+# directory from an earlier installation is never discovered by name or age.
+function RemoveRestoredBackup($Record, [string]$DestinationRoot) {
+  $sourceRoot = FullPath $Record.source
+  $backup = FullPath $Record.backup
+  $pattern = '^' + [regex]::Escape($sourceRoot) + '\.CanvasFlow-upgrade-backup-[0-9a-f]{32}$'
+  if ($backup -notmatch $pattern -or (Inside $backup $DestinationRoot) -or (Inside $DestinationRoot $backup)) {
+    throw 'Unexpected upgrade backup location'
+  }
+  $marker = CheckedFile $backup 'CanvasFlow-recovery.json'
+  if (-not $Record.recoveryManifestHash -or (FileHash $marker) -ne $Record.recoveryManifestHash) {
+    throw 'Recovery manifest could not be verified'
+  }
+  $files = [Collections.Generic.List[string]]::new()
+  $directories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  [void]$expected.Add($marker)
+  [void]$directories.Add($backup)
+  foreach ($entry in $Record.files) {
+    $file = CheckedFile $backup ('files\' + $entry.path)
+    if ((FileHash $file) -ne $entry.sha256) { throw 'Recovery file has changed' }
+    $files.Add($file)
+    [void]$expected.Add($file)
+    $parent = Split-Path -Parent $file
+    while ($directories.Add($parent)) {
+      [void]$expected.Add($parent)
+      $parent = Split-Path -Parent $parent
+    }
+  }
+  # An unexpected entry may belong to the user. Leave the whole copy intact.
+  foreach ($directory in $directories) {
+    foreach ($child in [IO.Directory]::EnumerateFileSystemEntries((IOPath $directory))) {
+      if (-not $expected.Contains((Join-Path $directory ([IO.Path]::GetFileName($child))))) {
+        throw 'Recovery directory contains additional files or folders'
+      }
+    }
+  }
+  foreach ($file in $files) {
+    $verified = CheckedFile $backup $file.Substring($backup.Length + 1)
+    [IO.File]::Delete((IOPath $verified))
+  }
+  foreach ($directory in ($directories | Sort-Object Length -Descending)) {
+    if ($directory -ne $backup) { [IO.Directory]::Delete((IOPath $directory),$false) }
+  }
+  [IO.File]::Delete((IOPath $marker))
+  [IO.Directory]::Delete((IOPath $backup),$false)
+}
+
 function InstalledRoots {
   $roots = @($PreviousDirectories)
   # NSIS is a 32-bit process but electron-builder uses the 64-bit registry view.
@@ -173,7 +222,9 @@ if ($Mode -eq 'Prepare') {
       $saved += @{path=$relative;sha256=$before}
     }
     $record = @{source=$root;backup=$backup;files=$saved}
-    WriteJson (Join-Path $backup 'CanvasFlow-recovery.json') $record
+    $recoveryManifest = Join-Path $backup 'CanvasFlow-recovery.json'
+    WriteJson $recoveryManifest $record
+    $record.recoveryManifestHash = FileHash $recoveryManifest
     $records += $record
   }
   WriteJson $StateFile @{version=1;installations=$records}
@@ -189,7 +240,7 @@ foreach ($record in $state.installations) {
   $backup = FullPath $record.backup
   $sourceRoot = FullPath $record.source
   foreach ($file in $record.files) {
-    $source = CheckedFile (Join-Path $backup 'files') $file.path
+    $source = CheckedFile $backup ('files\' + $file.path)
     $destination = CheckedFile $destinationRoot $file.path
     if ((FileHash $source) -ne $file.sha256) { throw 'Upgrade recovery data failed verification' }
     if ([IO.File]::Exists((IOPath $destination))) {
@@ -215,4 +266,11 @@ foreach ($record in $state.installations) {
     WriteJson $configFile $config
   }
 }
-Write-Output 'Preserved data restored; verified recovery copies retained beside the previous installation.'
+Write-Output 'Preserved data restored.'
+if ($CleanupAfterRestore) {
+  # Wait for every recorded installation, including config path migration.
+  foreach ($record in $state.installations) {
+    try { RemoveRestoredBackup $record $destinationRoot }
+    catch { Write-Warning "Data was restored. Could not clean up $($record.backup): $($_.Exception.Message)" }
+  }
+}

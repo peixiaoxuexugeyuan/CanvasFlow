@@ -12,10 +12,10 @@
 
 ## 角色库及预设素材
 
-角色库本次增加 48 个来自 LibTV 官方角色库的角色。配套四视图类素材位于 `role-library/web`，角色编辑器的预览、造型预设和音色示例位于 `assets/role-studio`。其中包含第三方提供或基于原素材处理的图像与录音，其权利归相应权利人。仓库的非商用源码许可仅覆盖 CanvasFlow 自有作品；第三方素材的独立再分发和商业使用授权尚未逐项核实。
+角色库收录了 [上游站点官方角色库](https://www.liblib.tv/) 中的 48 个角色。配套四视图类素材位于 `role-library/web`，角色编辑器的预览、造型预设和音色示例位于 `assets/role-studio`。其中包含第三方提供或基于原素材处理的图像与录音，其权利归相应权利人。仓库的非商用源码许可仅覆盖 CanvasFlow 自有作品；第三方素材的独立再分发和商业使用授权尚未逐项核实。
 
 ## Skill 及演示素材来源
 
-`assets/agent-skills/libtv` 保存 2026-11-14 获取的公开 Skill 快照（844 个包、2,460 个 Markdown 文件），作者、来源、版本及 SHA-256 见同目录 manifest.json。原始正文按数据读取；它们不是 CanvasFlow 原创代码，不适用本项目非商用源码许可。公开可访问不等同于取得再分发许可，当前未完成逐项许可核实。3D-BOX 展示素材参考来源为 LibTV。社区新增 Skill 的作者信息由社区目录提供。
+本项目保存了 2026-11-14 获取的[上游公开 Skill 目录](https://www.liblib.tv/skill)快照，共 844 个包、2,460 个 Markdown 文件。文件清单和本版 SHA-256 见 [manifest.json](assets/agent-skills/catalog/manifest.json)。Skill 正文来自上游，权利归各自作者。CanvasFlow 的非商用源码许可仅覆盖本项目自有作品。第三方条目的再分发许可尚未逐项核实。3D-BOX 展示素材的参考来源见[上游站点](https://www.liblib.tv/)。社区新增 Skill 的作者信息由社区目录提供。
 
 图片和视频生成台中的两张横幅（assets/generation-studio）使用为 CanvasFlow 生成的香水静物与雪山列车示例图。

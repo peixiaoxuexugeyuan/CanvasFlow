@@ -195,11 +195,72 @@ class DepthTests(unittest.TestCase):
         handler.server.depth_service = self.svc
         handler.authenticated_user.return_value = {'id': self.uid}
         self.server.Handler.depth_api(handler, '/api/media-tools/depth/settings', 'GET')
-        handler.send_json.assert_called_with({'configured': True})
+        public = handler.send_json.call_args.args[0]
+        self.assertTrue(public['configured'])
+        self.assertEqual(public['provider'], 'volcengine')
+        self.assertEqual(set(public['providers']), set(depth.PROVIDERS))
+        self.assertNotIn('test-key', json.dumps(public))
+        self.assertNotIn('apiKey', json.dumps(public))
         handler.read_json.return_value = {'apiKey': ''}
         self.server.Handler.depth_api(handler, '/api/media-tools/depth/settings', 'POST')
-        handler.send_json.assert_called_with({'configured': False})
+        self.assertFalse(handler.send_json.call_args.args[0]['configured'])
+        handler.read_json.return_value = {'provider': 'fal', 'apiKey': 'fal-secret', 'model': 'VDA-Base'}
+        self.server.Handler.depth_api(handler, '/api/media-tools/depth/settings', 'POST')
+        public = handler.send_json.call_args.args[0]
+        self.assertEqual(public['provider'], 'fal')
+        self.assertEqual(public['providers']['fal']['model'], 'VDA-Base')
+        self.assertTrue(public['configured'])
+        self.assertNotIn('fal-secret', json.dumps(public))
+        self.assertNotIn('apiKey', json.dumps(public))
         handler.authenticated_user.return_value = None
         self.server.Handler.depth_api(handler, '/api/media-tools/depth/settings', 'POST')
         self.assertEqual(handler.send_json.call_args.args[-1], 401)
+
+    def test_switch_preserves_inflight_provider_and_refuses_stale_confirmations(self):
+        self.svc.configure(self.uid, {'provider': 'wavespeed', 'apiKey': 'wave-test'})
+        data = {**self.data, 'provider': 'wavespeed'}
+        job = self.svc.submit(data, self.uid, self.workspace)
+        self.svc.configure(self.uid, {'provider': 'fal', 'apiKey': 'fal-test', 'model': 'VDA-Large'})
+        with self.assertRaisesRegex(depth.DepthError, '方案已更改'):
+            self.svc.submit({**data, 'requestId': 'new-request'}, self.uid, self.workspace)
+        with self.assertRaisesRegex(depth.DepthError, 'fal 模型已更改'):
+            self.svc.submit({**data, 'provider': 'fal', 'model': 'VDA-Small',
+                             'requestId': 'new-request'}, self.uid, self.workspace)
+        source = Path(self.temp.name, 'clip.mp4')
+        with patch.object(self.svc, 'source_file', return_value=nullcontext(source)), \
+             patch.object(depth, 'selected_video_file', return_value=nullcontext(source)), \
+             patch.object(depth, 'validate_video'), patch.object(depth, 'executable'), \
+             patch.object(depth.depth_cloud, 'upload', return_value='https://cdn.example.com/clip') as upload, \
+             patch.object(depth.depth_cloud, 'submit', return_value='durable-id') as submit, \
+             patch.object(depth.depth_cloud, 'poll', return_value={
+                 'status': 'completed', 'result': {'video_url': 'https://cdn.example.com/out.mp4'}}) as poll, \
+             patch.object(self.svc.host, 'persist_media_url', side_effect=ValueError('timeout')):
+            self.svc.process(job)
+            self.assertTrue(job['recoverable'])
+            self.svc.process(self.svc.recover(job))
+        upload.assert_called_once_with('wavespeed', 'wave-test', source)
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(poll.call_count, 2)
+        poll.assert_called_with('wavespeed', 'wave-test', 'durable-id')
+        self.assertEqual(self.svc.submit(data, self.uid, self.workspace)['providerJobId'], 'durable-id')
+
+    def test_local_selection_pins_preset_and_never_submits_to_cloud(self):
+        provider = 'video-depth-anything'
+        self.svc.configure(self.uid, {'provider': provider, 'preset': 'low'})
+        source = Path(self.temp.name, 'clip.mp4')
+        def infer(root, backend, selected, output, stop, preset):
+            self.assertEqual((backend, selected, preset), (provider, source, 'low'))
+            output.write_bytes(b'local-output')
+        with patch.object(depth.depth_local, 'local_status', return_value={'configured': True}), \
+             patch.object(self.svc, 'source_file', return_value=nullcontext(source)), \
+             patch.object(depth, 'selected_video_file', return_value=nullcontext(source)), \
+             patch.object(depth, 'validate_video'), patch.object(depth.depth_local, 'run_local', side_effect=infer), \
+             patch.object(depth.depth_cloud, 'upload', side_effect=AssertionError), \
+             patch.object(depth, 'upload_media', side_effect=AssertionError):
+            job = self.svc.submit({**self.data, 'provider': provider}, self.uid, self.workspace)
+            self.svc.configure(self.uid, {'provider': 'volcengine'})
+            self.svc.process(job)
+        self.assertEqual(job['status'], 'completed', job.get('error'))
+        saved = self.server.resolve_media_file(job['videoUrl'].split('/')[-1])
+        self.assertEqual(saved.read_bytes(), b'local-output')
 

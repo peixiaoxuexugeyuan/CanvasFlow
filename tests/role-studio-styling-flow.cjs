@@ -61,8 +61,8 @@ module.exports = async function checkStyling({page, generated, historical, modal
     const brief=modal.locator('[data-field="outfit.ai.outfitNotes"]');
     await brief.fill('  ');assert.ok(await generate.isDisabled());
     await brief.fill('白色汉服');
-    for(const [name,id] of [['妆造复刻','libtv-7efd8f0969b04bf391dc3589f8aebdc9'],
-      ['人设定制造型','libtv-2247c88d1ecc496abdd7d8246eead1bb'],['不使用技能',null]]) {
+    for(const [name,id] of [['妆造复刻','catalog-7efd8f0969b04bf391dc3589f8aebdc9'],
+      ['人设定制造型','catalog-2247c88d1ecc496abdd7d8246eead1bb'],['不使用技能',null]]) {
       await skill.selectOption(name);
       const next=page.waitForRequest(req=>req.url().endsWith('/api/ai/image-generate'));
       await generate.click();

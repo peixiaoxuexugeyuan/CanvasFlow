@@ -24,7 +24,7 @@ async function configureReverseDefaults(page) {
   await page.evaluate(() => localStorage.setItem('canvasflow-reverse-prompt-preferences-v1',
     JSON.stringify({frameCount:16, frameModelId:'', videoModelId:''})));
   await open();
-  assert.ok(await settings.locator('[data-settings-tab=modelRegistry] + [data-settings-tab=reversePrompt] + [data-settings-tab=mediaKit]').isVisible());
+  assert.ok(await settings.locator('[data-settings-tab=modelRegistry] + [data-settings-tab=reversePrompt] + [data-settings-tab=shotBreakdown] + [data-settings-tab=mediaKit]').isVisible());
   assert.equal(await count.inputValue(),'16');
   assert.equal(await frames.inputValue(),'');
   assert.equal(await video.inputValue(),'');
@@ -46,6 +46,44 @@ async function configureReverseDefaults(page) {
   assert.equal(await frames.inputValue(),'frames-preferred');
   assert.equal(await video.inputValue(),'full-preferred');
   await settings.locator('#settingsClose').click();
+}
+
+async function configureDepthProviders(form, api) {
+  const select = form.getByLabel('默认提取方式');
+  const save = form.getByRole('button', {name:'保存配置'});
+  const read = () => api('GET', '/api/media-tools/depth/settings');
+  await form.getByLabel('MediaKit API Key').waitFor();
+  assert.deepEqual(await select.locator('option').evaluateAll(items => items.map(item => item.value)),
+    ['volcengine', 'wavespeed', 'fal', 'video-depth-anything', 'depth-anything-v2', 'depthcrafter']);
+  for (const provider of ['video-depth-anything', 'depth-anything-v2', 'depthcrafter']) {
+    await select.selectOption(provider);
+    assert.equal(await form.locator('input[type=password]').count(), 0);
+    await form.getByLabel('推理设置').selectOption('low');
+    await form.getByRole('button', {name:'重新检测'}).click();
+    await form.getByText('检测已完成').waitFor();
+    assert.equal(await form.getByLabel('推理设置').inputValue(), 'low');
+    await save.click();
+    await form.getByRole('status').filter({hasText:'配置已保存'}).waitFor();
+    const state = await read();
+    assert.equal(state.provider, provider);
+    assert.equal(state.providers[provider].preset, 'low');
+  }
+  for (const [provider, label] of [['fal','fal API Key'], ['wavespeed','WaveSpeedAI API Key'], ['volcengine','MediaKit API Key']]) {
+    const key = form.getByLabel(label, {exact:true});
+    await select.selectOption(provider);
+    if (provider === 'fal') await form.getByLabel('模型规格').selectOption('VDA-Base');
+    await key.fill('offline-depth-test-' + provider);
+    await key.press('Enter');
+    await form.getByText('配置已保存', {exact:true}).waitFor();
+    assert.equal(await key.inputValue(), '');
+    const state = await read();
+    assert.equal(state.provider, provider);
+    assert.ok(state.providers[provider].configured);
+    assert.ok(!JSON.stringify(state).includes('offline-depth-test-'));
+    if (provider === 'fal') assert.equal(state.providers.fal.model, 'VDA-Base');
+  }
+  const state = await read();
+  assert.ok(state.providers.fal.configured && state.providers.wavespeed.configured);
 }
 
 async function exerciseImage(page, origin, api, models, calls) {
@@ -268,15 +306,9 @@ async function exercise(page, origin, access) {
   assert.equal(await dialog.locator('input[type=password]').count(),0);
   await configure.click();
   const settings = page.locator('#settingsBackdrop');
-  assert.ok(await settings.locator('[data-settings-tab=reversePrompt] + [data-settings-tab=mediaKit].is-active').isVisible());
-  const mediaKit = settings.getByRole('form',{name:'MediaKit 凭据'});
-  await mediaKit.getByText('尚未配置 MediaKit 凭据').waitFor();
-  const key = mediaKit.getByLabel('MediaKit API Key');
-  await key.fill('offline-mediakit-test');
-  await key.press('Enter');
-  await mediaKit.getByText('已配置 MediaKit 凭据').waitFor();
-  assert.equal(await key.inputValue(),'');
-  assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('offline-mediakit-test')),false);
+  assert.ok(await settings.locator('[data-settings-tab=reversePrompt] + [data-settings-tab=shotBreakdown] + [data-settings-tab=mediaKit].is-active').isVisible());
+  await configureDepthProviders(settings.getByRole('form',{name:'深度动作捕捉配置'}), api);
+  assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('offline-depth-test-')),false);
   await settings.locator('#settingsClose').click();
   await dialog.waitFor();
   assert.equal(calls.length,2,'saving credentials does not submit a task');

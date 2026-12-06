@@ -3,17 +3,24 @@ const acorn=require('../tools/release/node_modules/acorn');
 const source=fs.readFileSync('app.js','utf8'),functions={};
 function walk(n){if(!n||typeof n!=='object')return;if(n.type==='FunctionDeclaration')functions[n.id.name]=source.slice(n.start,n.end);for(const v of Object.values(n)){if(Array.isArray(v))v.forEach(walk);else if(v&&typeof v==='object')walk(v);}}
 walk(acorn.parse(source,{ecmaVersion:'latest'}));
-function studioImage(rows, model = {}, contract = null) {
+function studioImage(rows, model = {}, contract = null, filmGuidance = {}) {
   const c = {state:{modelSpecs:{image:{fixture:rows}},modelContracts:{fixture:contract}},
-    CAMERA_COLUMNS:[{key:'lens',title:'镜头'}],
+    dockPrompts:{filmGuidance}, CAMERA_COLUMNS:[{key:'lens',title:'镜头'}],
     CAMERA_LIBRARY:{lens:[{key:'prime',name:'定焦',prompt:'定焦镜头'}]},
     specRowsFor:()=>rows, IMAGE_RES_LONG_SIDE:{'1K':1024,'2K':2048}};
   vm.createContext(c);
   vm.runInContext(['currentModelContract','contractControlOptions','specRowValues','isAutoAspect',
     'aspectToResolution','resolutionMatchesAspect','cameraLibraryItems','cameraItemOf','defaultCameraControl','normalizeCameraControl',
-    'cameraControlPromptText','createStudioImageAdapter'].map(name=>functions[name]).join('\n'),c);
+    'dockPromptText','cameraControlPromptText','createStudioImageAdapter'].map(name=>functions[name]).join('\n'),c);
   return c.createStudioImageAdapter({id:'fixture',model:'fixture',...model});
 }
+test('camera options use current film-guidance overrides only while enabled', () => {
+  const adapter = studioImage([], {}, null, {'camera:lens:prime': {prompt:'镜头自定义'}});
+  const settings = {useCamera:'on',camera_lens:'prime'};
+  assert.match(adapter.payload(settings,{},'草地').prompt, /镜头自定义/);
+  assert.doesNotMatch(adapter.payload(settings,{},'草地').prompt, /定焦镜头/);
+  assert.doesNotMatch(adapter.payload({...settings,useCamera:'off'},{},'草地').prompt ?? '', /镜头自定义/);
+});
 const studioRow = (key, field, values) => ({key,field,default:values[0],options:values.map(value=>({value,label:value}))});
 test('studio preserves concrete pixels and auto, sends ordered references, local batch count and optional camera prompt',()=>{
   const adapter=studioImage([studioRow('resolution','size',['auto','1024x1536']),
@@ -77,11 +84,12 @@ function node(id,type='image'){return {dataset:{nodeId:id,node:type},style:{},ma
 function fixture(){
  const target=node('target'),up=node('up'),down=node('down'),other=node('other');
  const edges=[{source:'up',target:'target'},{source:'target',target:'down'}],calls=[],toasts=[];
- const scope={state:{projectId:'project-a',groups:[],activeNodeId:'other',references:[],linkedRefs:[{data:'data:image/png;base64,STALE'}],imageGenerationSettings:{mode:'text-to-image',count:2,resolution:'2731x4096',quality:'max',modelOptions:{style:'natural'}},t2iModels:[{id:'model',name:'GPT'}]},
+ const scope={canvasReferencePicker:null,state:{projectId:'project-a',groups:[],activeNodeId:'other',references:[],linkedRefs:[{data:'data:image/png;base64,STALE'}],imageGenerationSettings:{mode:'text-to-image',count:2,resolution:'2731x4096',quality:'max',modelOptions:{style:'natural'}},t2iModels:[{id:'model',name:'GPT'}]},
  window:{CanvasFlowConnections:{getEdges:()=>edges}},$$:()=>[target,up,down,other],$:()=>null,
  nodeImageHandles:n=>({previewMedia:n.dataset.previewMedia}),nodeHasUsableImage:()=>true,resolveNodeImageData:async n=>'data:image/png;base64,'+n.dataset.nodeId,
  fetchMediaUrlAsDataUrl:async url=>'data:image/png;base64,'+url,
  IMAGE_PROMPT_PLACEHOLDER:'描述想生成的图片',promptInput:{value:''},collectImagePrompt:()=> '完整提示词'.repeat(500),
+ nodeFilmCamera:()=>({enabled:false}),filmGenerationParams:()=>({}),
  enforceImageModelSettings(){},showToast:(...args)=>toasts.push(args),loadI2tModels:async()=>{},normalizeImageGenerationSettings:x=>x,
  IMAGE_MODE_OPTIONS:[{id:'text-to-image',name:'文生图'},{id:'image-to-image',name:'图生图'}],t2iModelId:()=> 'model',
  runImageGenerationJob:async p=>{calls.push(p);return {image:'data:image/png;base64,RESULT'};},
@@ -183,10 +191,28 @@ test('switching project during an in-flight batch never appends/submits into the
  await f.scope.generateImage(f.target);assert.equal(requests,1);assert.equal(appends,0);assert.equal(applied.length,0);
 });
 
-test('batch tasks have separate output bindings and saved completion markers',async()=>{
- const f=fixture(),outputs=[],saved=[];f.scope.saveProject=()=>saved.push(true);
- f.scope.runImageGenerationJob=async(p,o)=>{outputs.push(o.node.dataset.nodeId);return {image:'image',jobId:'job-'+outputs.length};};
- await f.scope.generateImage(f.target);assert.deepEqual(outputs,['target','extra']);assert.equal(f.target.dataset.appliedGenerationJobId,'job-1');assert.ok(saved.length>=3);
+test('batch tasks share the image node and persist each completion before submitting the next',async()=>{
+ const f=fixture(),outputs=[],saved=[];
+ f.scope.saveProject=()=>saved.push(f.target.dataset.appliedGenerationJobId);
+ f.scope.runImageGenerationJob=async(p,o)=>{
+   outputs.push([o.node.dataset.nodeId,o.node.dataset.imageBatchAction]);
+   if(outputs.length===2) assert.deepEqual(saved,['job-1']);
+   return {image:'image',jobId:'job-'+outputs.length};
+ };
+ await f.scope.generateImage(f.target);
+ assert.deepEqual(outputs,[['target','start'],['target','append']]);
+ assert.deepEqual(saved,['job-1','job-2']);
+ assert.equal(f.target.dataset.imageBatchAction,undefined);
+});
+
+test('a later batch failure keeps the first successful image and stops further submissions',async()=>{
+ const f=fixture(),applied=[];let submitted=0;
+ f.scope.state.imageGenerationSettings.count=4;
+ f.scope.runImageGenerationJob=async()=>{if(++submitted===2)throw Error('provider failed');return {image:'one',jobId:'job-1'};};
+ f.scope.applyGeneratedImage=(output,image)=>applied.push([output,image]);
+ await f.scope.generateImage(f.target);
+ assert.deepEqual(applied,[[f.target,'one']]);assert.equal(submitted,2);
+ assert.equal(f.target.dataset.appliedGenerationJobId,'job-1');assert.match(f.toasts.at(-1)[0],/已保留 1\/4 张图片/);
 });
 
 test('switching workspace while loading references prevents a paid submission',async()=>{

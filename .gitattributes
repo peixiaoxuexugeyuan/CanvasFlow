@@ -26,3 +26,6 @@
 *.woff2 binary
 *.ttf binary
 *.eot binary
+# Preserve exact skill document and bundle bytes used by the SHA-256 catalog.
+assets/agent-skills/**/files/** -text
+assets/agent-skills/**/bundle.bin -text

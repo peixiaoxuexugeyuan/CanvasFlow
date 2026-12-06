@@ -97,7 +97,7 @@
         <label><input type="radio" name="mode" value="frames">截取帧</label>
         <label><input type="radio" name="mode" value="video">整段视频</label></div></fieldset>` : ''}
       ${reverse ? `<label class="cv-model">分析模型<select name="model" required></select></label>` :
-      `<p class="cv-help">火山 AI MediaKit 支持最长 10 分钟、最高 2K 的视频。确认后会将所选视频或片段发给火山，服务商可能按用量收费。提取的深度视频会添加到画布，可连接到支持视频参考的生成节点。</p>
+      `<p class="cv-help"></p>
         <button type="button" class="cv-open-settings" hidden>前往偏好设置</button>`}
       ${reverse ? '<p class="cv-help" aria-live="polite"></p>' : ''}
       <p class="cv-status" role="status" aria-live="polite"></p></div>
@@ -112,6 +112,7 @@
     submit.textContent = reverse ? '确认反推' : '确认提取';
     const select = find('select');
     let catalog = {}, ready = false, configured = false, busy = false, finishedText = '';
+    let depthProvider, depthOption;
     const report = message => { status.textContent = message; };
     const mode = () => image ? 'image' : find('[name="mode"]:checked')?.value || '';
     function update() {
@@ -248,7 +249,7 @@
           options.notify(saved === false ? '提示词已写入画布，项目保存未完成，请查看保存状态。' : '反推结果已写入相连的文本节点。');
         } else {
           report('正在提交深度提取任务…');
-          await options.submitDepth();
+          await options.submitDepth(depthProvider, depthOption);
           options.notify('已提交深度提取，可在结果节点查看进度。');
         }
         dialog.close();
@@ -280,11 +281,18 @@
       ready = true;
       if (reverse) catalog = data?.models || {};
       else {
-        if (typeof data?.configured !== 'boolean') throw new Error('无法读取 MediaKit 凭据状态');
+        if (typeof data?.configured !== 'boolean') throw new Error('无法读取深度提取配置');
+        depthProvider = data.provider || 'volcengine';
+        depthOption = data.providers?.[depthProvider] || {label:'火山引擎 AI MediaKit'};
         configured = data.configured;
-        find('.cv-open-settings').hidden = configured;
+        const name = depthOption.label + (depthOption.model ? '（' + depthOption.model + '）' : '');
+        const notice = depthOption.local ? '视频将在本机处理，无需上传或支付 API 费用。'
+          : '确认后会将所选视频或片段上传给该服务商，可能按用量收费。';
+        const limit = {volcengine:'支持最长 10 分钟、最高 2K 的视频。', wavespeed:'每段最长 10 分钟。', fal:'每段最多 2400 帧。'};
+        find('.cv-help').textContent = name + '。' + notice + (limit[depthProvider] || '') + '完成后，灰度深度视频将添加到画布。';
+        find('.cv-open-settings').hidden = false;
       }
-      report(!reverse && !configured ? '请先在偏好设置的「深度动作捕捉」中配置 MediaKit 凭据。' : '');
+      report(!reverse && !configured ? depthOption.message || '请先在偏好设置的「深度动作捕捉」中配置所选服务的凭据。' : '');
       update();
     } catch (error) {
       if (!dialog.open) return;

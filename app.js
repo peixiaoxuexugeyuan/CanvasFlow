@@ -1,23 +1,43 @@
-async function canvasflowVideoAudioInputs(output) {
+function canvasAudioReference(node) {
+  if (node?.dataset.node !== 'audio') return '';
+  return String(node.dataset.audioUrl || node.dataset.audioData || node.querySelector('audio')?.getAttribute('src') || '').trim();
+}
+
+async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
   const nodes = new Map(Array.from(document.querySelectorAll('.flow-node')).map(node => [node.dataset.nodeId, node]));
   const inputs = [];
-  const values = (window.CanvasFlowConnections?.getEdges?.() || []).filter(edge => edge.target === output?.dataset.nodeId).map(edge => {
-    const node = nodes.get(edge.source);
-    const audio = node?.querySelector('audio');
-    return String(node?.dataset.audioUrl || node?.dataset.audioData || audio?.src || '').trim();
-  });
-  for (const value of values) {
+  const values = (window.CanvasFlowConnections?.getEdges?.() || [])
+    .filter(edge => edge.target === output?.dataset.nodeId)
+    .map(edge => nodes.get(edge.source)).filter(node => node?.dataset.node === 'audio');
+  const resolved = new Map();
+  for (const node of values) {
+    const value = canvasAudioReference(node);
+    if (resolved.has(value)) {
+      slots?.set(node.dataset.nodeId, {kind:'audio', index:resolved.get(value)});
+      continue;
+    }
+    const prior = inputs.length;
     const local = value.startsWith(location.origin + '/media/') ? value.slice(location.origin.length) : value;
-    if (/^\/media\/[\w.-]+$/.test(local)) inputs.push(local);
+    if (/^\/media\/[\w.-]+(?:\?[^#]*)?$/.test(local)) inputs.push(local);
     else if (value.startsWith('data:audio/')) inputs.push(value);
     else if (/^https?:\/\//.test(value) && !value.startsWith(location.origin + '/media/')) inputs.push(value);
     else if (value.startsWith('blob:')) {
       const response = await fetch(value, { credentials: 'same-origin' });
-      if (!response.ok) continue;
+      if (!response.ok) {
+        if (requireAll) throw Error('无法读取已连接的音频素材');
+        continue;
+      }
       const blob = await response.blob();
-      if (!blob.type.startsWith('audio/') || blob.size > 10 * 1024 * 1024) continue;
+      if (!blob.type.startsWith('audio/') || blob.size > 10 * 1024 * 1024) {
+        if (requireAll) throw Error('连接的素材需要是 10 MB 以内的音频文件');
+        continue;
+      }
       const inline = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(blob); });
       inputs.push(inline);
+    } else if (requireAll) throw Error('已连接的音频节点还没有可读取的音频');
+    if (inputs.length > prior) {
+      resolved.set(value, inputs.length);
+      slots?.set(node.dataset.nodeId, {kind:'audio',index:inputs.length});
     }
   }
   return inputs;
@@ -32,6 +52,7 @@ async function canvasflowVideoAudioInputs(output) {
       'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif',
       'video/mp4': '.mp4', 'video/webm': '.webm', 'video/quicktime': '.mov',
       'audio/mpeg': '.mp3', 'audio/wav': '.wav', 'audio/mp4': '.m4a',
+      'audio/ogg': '.ogg', 'audio/flac': '.flac', 'audio/aac': '.aac', 'audio/webm': '.weba',
     };
 
 
@@ -94,7 +115,7 @@ async function canvasflowVideoAudioInputs(output) {
     function normalizeCameraControl(raw) {
       const src = raw && typeof raw === 'object' ? raw : {};
       const base = defaultCameraControl();
-      const pick = (group, value) => (cameraItemOf(group, value) ? value : base[group]);
+      const pick = (group, value) => (value === 'auto' || cameraItemOf(group, value) ? value : base[group]);
       return {
         enabled: src.enabled === true,
         camera: pick('camera', src.camera),
@@ -108,18 +129,15 @@ async function canvasflowVideoAudioInputs(output) {
       const normalized = normalizeCameraControl(camera);
       if (!normalized.enabled) return '';
       return CAMERA_COLUMNS
-        .map(col => cameraItemOf(col.key, normalized[col.key]))
+        .filter(col => normalized[col.key] !== 'auto')
+        .map(col => {
+          const option = cameraItemOf(col.key, normalized[col.key]);
+          return option && (dockPromptText('filmGuidance', 'camera:' + col.key + ':' + option.key) || option.prompt || '').trim();
+        })
         .filter(Boolean)
-        .map(item => String(item.prompt || '').trim())
-        .filter(Boolean)
-        .join('');
+        .reduce((text, part) => text && !/^[,，、.;；。]/.test(part) ? text + '，' + part : text + part, '');
     }
 
-    function cameraControlSummary(camera) {
-      const normalized = normalizeCameraControl(camera);
-      const parts = CAMERA_COLUMNS.map(col => cameraItemOf(col.key, normalized[col.key])?.name).filter(Boolean);
-      return parts.join(', ') || '自动';
-    }
     // 图片生成设置归一化：缺省时补默认模式与分辨率，跨项目切换不丢字段。
     function normalizeImageGenerationSettings(raw) {
       const src = raw && typeof raw === 'object' ? raw : {};
@@ -170,12 +188,12 @@ async function canvasflowVideoAudioInputs(output) {
       { value: '3:4', description: '竖幅 · 海报 / 产品', logo: '▯' },
       { value: '21:9', description: '宽银幕 · 电影感', logo: '▬' },
     ];
-    const DURATION_OPTIONS = [
-      { value: '5 秒', description: '快速片段 · 适合测试', logo: '5' },
-      { value: '8 秒', description: '标准镜头 · 节奏紧凑', logo: '8' },
-      { value: '10 秒', description: '完整镜头 · 叙事更充分', logo: '10' },
-      { value: '15 秒', description: '长镜头 · 适合广告与展示', logo: '15' },
-    ];
+    const VIDEO_DURATION_MIN = 4;
+    const VIDEO_DURATION_MAX = 30;
+    const DURATION_OPTIONS = Array.from({length: VIDEO_DURATION_MAX - VIDEO_DURATION_MIN + 1}, (_, index) => {
+      const seconds = VIDEO_DURATION_MIN + index;
+      return {value: `${seconds} 秒`, description: '视频时长', logo: String(seconds)};
+    });
 
 
 
@@ -291,12 +309,21 @@ async function canvasflowVideoAudioInputs(output) {
     function videoModelDisplayName() {
       return currentVideoModelEntry()?.name || '当前模型';
     }
-    // 模式菜单项：按「已连入的素材」动态收窄；已连素材时 text2video 仍然出现但禁用。
-    function videoGenModeOptions(node) {      const inputs = videoReferenceInputs(node);
+    function videoGenModeOptions(node) {
+      const inputs = videoReferenceInputs(node);
       const hasAny = inputs.images > 0 || inputs.videos > 0 || inputs.audios > 0;
-      const apiModes=currentModelContract(currentVideoModelEntry())?.providerContract?.apiReferenceModes;
+      const model = currentVideoModelEntry();
+      const doc = currentModelContract(model);
+      const video = model?.params?.video || model?.modelParams?.video || {};
+      const apiModes = (doc?.providerContract || model?.providerContract)?.apiReferenceModes;
+      const modes = video.modes || video.modeTypes;
+      const hasModeSpec = apiModes?.length || modes?.length || doc?.params?.length || videoModelNeedsSourceVideo(model);
       return VIDEO_GEN_MODES.filter(mode => {
-        if(apiModes&&!apiModes.includes(mode.key))return false;
+        if (apiModes?.length && !apiModes.includes(mode.key)) return false;
+        if (modes?.length && !modes.includes(mode.key)) return false;
+        if (mode.key === 'longVideo2video' && video.longVideo === false) return false;
+        // With no declared inputs, the user can choose the mode before connecting media.
+        if (!hasModeSpec) return true;
         if (!hasAny) return mode.key === 'text2video';
         if (mode.key === 'text2video') return true;
         if (mode.listKey === 'imageList') return inputs.images > 0;
@@ -320,8 +347,8 @@ async function canvasflowVideoAudioInputs(output) {
         label: mode.label,
         description: mode.desc,
         iconSvg: mode.iconSvg,
-        disabled: mode.key === 'text2video' && hasAny,
-        disabledReason: mode.key === 'text2video' && hasAny ? '已连接媒体输入，无法使用纯文生视频' : '',
+        disabled: Boolean(hasModeSpec && mode.key === 'text2video' && hasAny),
+        disabledReason: hasModeSpec && mode.key === 'text2video' && hasAny ? '已连接媒体输入，无法使用纯文生视频' : '',
       }));
     }
 
@@ -365,14 +392,10 @@ async function canvasflowVideoAudioInputs(output) {
       }),
       // 混参类（mixed2video / videoExtend2video / longVideo2video）：图视音任一项都行；
       // 都没有时还能靠纯提示词跑，所以只提醒不拦。
-      mixed2video: ({ inputs, prompt, seconds }) => {
-        const warnings = [];
-        const total = inputs.images + inputs.videos + inputs.audios;
-        if (!total && !prompt) return { reasons: ['需要连接图片 / 视频 / 音频节点，或填写提示词'], warnings };
-
-        if (inputs.videos && Number(seconds) > 10) warnings.push('全能参考包含视频时视频时长最长 10s');
-        return { reasons: [], warnings };
-      },
+      mixed2video: ({ inputs, prompt }) => ({
+        reasons: (inputs.images + inputs.videos + inputs.audios) > 0 || prompt ? [] : ['需要连接图片 / 视频 / 音频节点，或填写提示词'],
+        warnings: [],
+      }),
       videoExtend2video: ({ inputs }) => ({ reasons: inputs.videos >= 1 ? [] : ['需要连接视频节点（1 个）'], warnings: [] }),
       longVideo2video: ({ inputs, prompt }) => ({
         reasons: (inputs.images + inputs.videos + inputs.audios) > 0 || prompt ? [] : ['需要连接图片 / 视频 / 音频节点，或填写提示词'],
@@ -387,7 +410,6 @@ async function canvasflowVideoAudioInputs(output) {
       const result = check({
         inputs: inputs || { images: 0, videos: 0, audios: 0 },
         prompt: String(options.prompt || '').trim(),
-        seconds: Number(parseDurationSeconds(options.duration)) || 0,
       }) || {};
       const reasons = Array.isArray(result.reasons) ? result.reasons.filter(Boolean) : [];
       return { canGenerate: reasons.length === 0, reasons, warnings: Array.isArray(result.warnings) ? result.warnings.filter(Boolean) : [] };
@@ -422,7 +444,7 @@ async function canvasflowVideoAudioInputs(output) {
         ? {referenceMode: sourceVideoMode(original, inputs.images), duration: original.specs.find(s => /^\d+s$/.test(s))}
         : state.generationSettings || defaultGenerationSettings();
       const verdict = evaluateVideoGenMode(settings.referenceMode, inputs, {
-        prompt: $('#promptInput')?.value || '',
+        prompt: $('#promptInput')?.value?.trim() || collectUpstreamInputs(node, {includeDock:false}).prompt,
         duration: settings.duration,
       });
       const message = verdict.canGenerate ? verdict.warnings[0] : verdict.reasons[0];
@@ -557,7 +579,11 @@ async function canvasflowVideoAudioInputs(output) {
     const stage = $('#canvasStage');
     const grid = $('#canvasGrid');
     const canvasCursorIndicator = $('#canvasCursorIndicator');
+    let quickActionMenu = null;
     const inspector = $('#promptDock');
+    let expandedImageStackNode = null;
+    let canvasReferencePicker = null;
+    let libraryReferenceUndo = null;
     const toast = $('#toast');
     let promptInput = $('#promptInput');
     /** Marks programmatic prompt synchronization; slash shortcuts only use keydown. */
@@ -737,7 +763,7 @@ async function canvasflowVideoAudioInputs(output) {
       } catch { return {}; }
     }
     let dockQuoteTimer = null, dockQuoteVersion = 0, lastDockQuote = null, rechargePromptOpen = false;
-    const BILLABLE_API_PATHS = new Set(['/api/generate','/api/ai/text-generate','/api/ai/video-to-prompt','/api/ai/image-generate','/api/ai/tts','/api/ai/image-to-text','/api/ai/translate']);
+    const BILLABLE_API_PATHS = new Set(['/api/generate','/api/ai/text-generate','/api/ai/video-to-prompt','/api/ai/shot-breakdown','/api/ai/image-generate','/api/ai/tts','/api/ai/image-to-text','/api/ai/translate']);
     function seedOnlyGraph(graph) {
       if (!graph || !Array.isArray(graph.nodes) || graph.nodes.length !== 3 || graph.jobBindings?.length) return false;
       const ids = graph.nodes.map(n=>n.id).sort().join(',');
@@ -765,7 +791,10 @@ return {local:true,amount:0,requiredBalance:0,balance:0,canAfford:true};
       const type=node.dataset.node,prompt=promptInput?.value||'';
       if(type==='prompt')return ['/api/ai/text-generate',{modelId:textModelId(),prompt}];
       if(type==='image')return ['/api/ai/image-generate',{modelId:t2iModelId(),prompt,presetScene:node.dataset.presetScene||'',size:state.imageGenerationSettings?.resolution||'1024x1024',generationSettings:state.imageGenerationSettings||{},modelOptions:state.imageGenerationSettings?.modelOptions||{}}];
-      if(type==='audio')return ['/api/ai/tts',{modelId:audioModelId(),text:prompt,mode:audioModeId(),spec:audioSpecPayload()}];
+      if (type === 'audio') {
+        const model = currentAudioModel();
+        return model ? ['/api/ai/tts',{modelId:model.id,text:prompt,mode:audioModeId(),spec:audioSpecPayload()}] : null;
+      }
       if(type==='model'||type==='output')return ['/api/generate',{modelId:state.generationSettings?.modelId,prompt:collectUpstreamInputs(node).prompt||prompt,generationSettings:state.generationSettings||{},presetScene:node.dataset.presetScene||'',referenceImages:collectUpstreamInputs(node).referenceImages||[],sourceVideos:collectUpstreamInputs(node).sourceVideos||[],sourceAudios:collectUpstreamInputs(node).sourceAudios||[]}];
       return null;
     }
@@ -806,13 +835,19 @@ return {box:null,refresh(){},dispose(){}};
       const doc=currentModelContract(model),provider=doc?.providerContract||{},rows=specRowsFor('video',model)||[],video=model?.params?.video||{};
       const result={modelId:model?.id,referenceMode:'text2video',videoMode:'text-to-video',modelOptions:{}};
       for(const row of rows){const key={count:'generateCount' }[row.key]||row.key;let value=row.default??row.options?.[0]?.value;if(value!=null){if(['duration','resolution','aspectRatio','generateCount','generateAudio'].includes(key))result[key]=value;else result.modelOptions[row.field||row.key]=value;}}
-      result.duration??=video.duration||String(provider.durationOptions?.[0]||provider.minDuration||5);
+      if (videoHasDuration(rows, doc, model)) {
+        result.duration = String(videoDurationSeconds(video.duration || result.duration || provider.defaultDuration || provider.durationOptions?.[0] || 5));
+      } else delete result.duration;
       result.resolution??=provider.defaultResolution||video.resolution;result.aspectRatio??=video.aspectRatio;
       return result;
     }
     function enforceVideoModelSettings(){
       const model=currentVideoModelEntry();if(!model)return;const rows=specRowsFor('video',model),doc=currentModelContract(model),settings=state.generationSettings;
-      if(!rows)return;
+      if (videoHasDuration(rows, doc, model)) settings.duration = `${videoDurationSeconds(settings.duration)} 秒`;
+      else delete settings.duration;
+      if (!rows) return;
+      const audioChoices = videoAudioChoices(model);
+      if (audioChoices?.length === 1) settings.generateAudio = audioChoices[0];
       if(doc?.providerContract?.apiReferenceModes?.length&&!doc.providerContract.apiReferenceModes.includes(settings.referenceMode))settings.referenceMode='text2video';
       settings.modelOptions={...(settings.modelOptions||{})};
       for(const row of rows){if(['duration','resolution','aspectRatio','count','generateAudio'].includes(row.key))continue;
@@ -828,15 +863,15 @@ return {box:null,refresh(){},dispose(){}};
         if(values.length&&!values.some(v=>String(v).toLowerCase()===String(settings[target]).toLowerCase()))settings[target]=values.includes(row?.default)?row.default:values[0];
         if(!values.length&&key!=='count')delete settings[target];
       }
-      const provider=doc?.providerContract,res=String(settings.resolution||'');
-      let durations=provider?.durationOptions||specRowValues(specRowOf(rows,'duration'));
-      const max=provider?.maxByResolution?.[res];if(max)durations=durations.filter(v=>Number(v)<=Number(max));
-      const nums=durations.map(Number).filter(n=>Number.isFinite(n)&&n>0);VIDEO_SPEC_DURATIONS.splice(0,VIDEO_SPEC_DURATIONS.length,...nums);
-      if(nums.length){const value=Number(String(settings.duration||'').match(/[\d.]+/)?.[0]);if(!nums.includes(value))settings.duration=`${nums[0]} 秒`;}
-      else if(doc?.params&&!doc.params.some(p=>p.name==='duration'))delete settings.duration;
     }
     function enforceImageModelSettings(){
-      const model=currentT2iModelEntry(),rows=specRowsFor('image',model);if(!rows)return;
+      const model=currentT2iModelEntry();
+      if (!model) return;
+      const rows=specRowsFor('image',model);
+      if (!rows) {
+        if (state.modelSpecs) state.imageGenerationSettings.modelOptions = {};
+        return;
+      }
       const settings=state.imageGenerationSettings,aspectRow=specRowOf(rows,'aspectRatio'),resRow=specRowOf(rows,'resolution'),qualityRow=specRowOf(rows,'quality');
       let aspects=specRowValues(aspectRow),resolutions=specRowValues(resRow);const pixels=resolutions.filter(v=>/^\d+x\d+$/.test(v));
       const ratioOf=size=>{const [w,h]=String(size).split('x').map(Number);return w/h;};
@@ -860,12 +895,60 @@ return {box:null,refresh(){},dispose(){}};
       if(qualityRow?.options?.length){IMAGE_QUALITY_OPTIONS.splice(0,IMAGE_QUALITY_OPTIONS.length,...qualityRow.options.map(o=>[o.value,o.label||o.value]));Object.keys(IMAGE_QUALITY_LABELS).forEach(key=>delete IMAGE_QUALITY_LABELS[key]);Object.assign(IMAGE_QUALITY_LABELS,Object.fromEntries(IMAGE_QUALITY_OPTIONS));if(!qualityRow.options.some(o=>o.value===settings.quality))settings.quality=qualityRow.default??qualityRow.options[0].value;}
       else settings.quality='';
       const counts=specRowValues(specRowOf(rows,'count')).map(Number).filter(v=>v>0);IMAGE_COUNTS.splice(0,IMAGE_COUNTS.length,...(counts.length?counts:[1]));if(!IMAGE_COUNTS.includes(Number(settings.count)))settings.count=IMAGE_COUNTS[0];
-      const previous=settings.modelOptions||{};settings.modelOptions={};for(const row of rows){if(['aspectRatio','resolution','quality','count','size'].includes(row.key)||!row.options?.length)continue;const key=row.field||row.key,values=specRowValues(row);settings.modelOptions[key]=values.includes(previous[key])?previous[key]:row.default??values[0];}
+      const previous=settings.modelOptions||{};
+      settings.modelOptions={};
+      for (const row of rows) {
+        if (['aspectRatio','resolution','quality','count','size'].includes(row.key) || !row.options?.length) continue;
+        const key = row.field || row.key;
+        const values = key === 'background' ? imageBackgroundValues(model, row) : specRowValues(row);
+        if (values.length) settings.modelOptions[key] = values.includes(previous[key]) ? previous[key]
+          : values.includes(row.default) ? row.default : values[0];
+      }
+    }
+    function imageBackgroundValues(model, row) {
+      if (!model || model.chatImage || !row) return [];
+      return contractControlOptions(model, 'background', specRowValues(row));
     }
     function addImageUpstreamControls(holder,anchor){
-      const rows=specRowsFor('image',currentT2iModelEntry())||[];
-      if(!specRowOf(rows,'quality'))holder.querySelector('.libtv-pset__group')?.setAttribute('hidden','');
-      const extras=rows.filter(r=>!['aspectRatio','resolution','quality','count','size'].includes(r.key)&&r.options?.length);
+      const model = currentT2iModelEntry();
+      const rows=specRowsFor('image',model)||[];
+      if(!specRowOf(rows,'quality'))holder.querySelector('.model-pset__group')?.setAttribute('hidden','');
+      const backgroundRow = rows.find(row => (row.field || row.key) === 'background');
+      const values = imageBackgroundValues(model, backgroundRow);
+      const current = state.imageGenerationSettings.modelOptions?.background || 'auto';
+      const groupBackground = document.createElement('div');
+      groupBackground.className = 'model-pset__group';
+      groupBackground.innerHTML = '<div class="model-pset__title">背景</div><div class="model-pset__row" role="group" aria-label="背景"></div>';
+      const buttons = groupBackground.lastElementChild;
+      for (const [value, label] of [['auto', '自动'], ['opaque', '保留背景'], ['transparent', '透明背景']]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.dataset.imageBackground = value;
+        button.disabled = !values.includes(value) && !(value === 'auto' && !values.length);
+        button.className = 'model-pset__btn' + (button.disabled ? ' is-disabled' : '');
+        button.classList.toggle('is-active', value === current);
+        button.setAttribute('aria-pressed', String(value === current));
+        button.onclick = () => {
+          if (!values.includes(value)) return;
+          state.imageGenerationSettings.modelOptions.background = value;
+          for (const item of buttons.children) {
+            item.classList.toggle('is-active', item === button);
+            item.setAttribute('aria-pressed', String(item === button));
+          }
+          syncImageDockLabels();
+          scheduleSave();
+        };
+        buttons.append(button);
+      }
+      if (!values.includes('transparent')) {
+        const hint = document.createElement('div');
+        hint.className = 'model-pset__hint';
+        hint.textContent = model ? '当前模型或线路未提供透明背景输出。' : '请选择图片模型以查看支持的背景选项。';
+        groupBackground.append(hint);
+      }
+      holder.append(groupBackground);
+      const extras=rows.filter(r=>(r.field||r.key)!=='background'&&!['aspectRatio','resolution','quality','count','size'].includes(r.key)&&r.options?.length);
       if(!extras.length)return;const group=document.createElement('div');group.className='model-upstream-controls';
       for(const row of extras){const label=document.createElement('label'),text=document.createElement('span'),select=document.createElement('select');text.textContent=row.label;select.setAttribute('aria-label',row.label);select.dataset.imageUpstreamField=row.field||row.key;
         for(const option of row.options){const o=document.createElement('option');o.value=option.value;o.textContent=option.label||option.value;select.append(o);}select.value=String(state.imageGenerationSettings.modelOptions?.[row.field||row.key]??row.default??row.options[0].value);
@@ -880,11 +963,8 @@ return {box:null,refresh(){},dispose(){}};
         for(const row of extras){const label=document.createElement('label'),span=document.createElement('span'),select=document.createElement('select');span.textContent=row.label;select.dataset.upstreamField=row.field||row.key;select.setAttribute('aria-label',row.label);
           for(const option of row.options){const o=document.createElement('option');o.value=String(option.value);o.textContent=option.label||option.value;select.append(o);}select.value=String(settings.modelOptions[row.field||row.key]??row.default??row.options[0].value);
           select.onchange=()=>{settings.modelOptions[row.field||row.key]=select.value;enforceVideoModelSettings();syncGenerationControls();scheduleSave();holder.remove();openVideoSpecDialog(anchor);};label.append(span,select);group.append(label);}holder.append(group);}
-      for(const [name,key] of [['比例','aspectRatio'],['清晰度','resolution'],['生成音频','generateAudio']]){const row=specRowOf(rows,key);if(!row)for(const g of holder.querySelectorAll('.libtv-pset__group'))if(g.querySelector('.libtv-pset__title')?.textContent.startsWith(name))g.hidden=true;}
-      const durationRow=specRowOf(rows,'duration');if(doc?.params&&!durationRow){const group=holder.querySelector('.libtv-pset__slider-row')?.closest('.libtv-pset__group');if(group){group.innerHTML='<div class="libtv-pset__title">视频时长</div><p class="libtv-pset__hint">由参考视频或音频决定，上游未提供自选时长参数。</p>';}}
-      const durationParam=doc?.params?.find(p=>p.name==='duration');
-      if(durationParam?.type==='number'&&!durationParam.options?.length){const input=holder.querySelector('.libtv-pset__num'),slider=holder.querySelector('.libtv-pset__slider');if(slider)slider.hidden=true;if(input){input.step='.01';input.min=String(durationParam.min||'.01');if(durationParam.max)input.max=String(durationParam.max);else input.removeAttribute('max');}const hint=holder.querySelector('.libtv-pset__hint');if(hint)hint.textContent=durationParam.description||'按素材预计成片时长预扣，完成后按实际时长结算。';}
-      const nums=VIDEO_SPEC_DURATIONS;if(nums.length===1){for(const input of holder.querySelectorAll('input[type=range],input[type=number]')){input.disabled=true;input.title=`上游固定 ${nums[0]} 秒`;}const hint=holder.querySelector('.libtv-pset__slider-row')?.parentElement.querySelector('.libtv-pset__hint');if(hint)hint.textContent=`上游固定 ${nums[0]} 秒，不支持修改。`;}
+      for(const [name,key] of [['比例','aspectRatio'],['清晰度','resolution']]){const row=specRowOf(rows,key);if(!row)for(const g of holder.querySelectorAll('.model-pset__group'))if(g.querySelector('.model-pset__title')?.textContent.startsWith(name))g.hidden=true;}
+      if(!videoHasDuration(rows, doc, model)){const group=holder.querySelector('.model-pset__slider-row')?.closest('.model-pset__group');if(group){group.innerHTML='<div class="model-pset__title">视频时长</div><p class="model-pset__hint">由参考视频或音频决定，上游未提供自选时长参数。</p>';}}
       const notes=doc?.params?.flatMap(p=>p.constraints||[])||[];
       if(notes.length){const p=document.createElement('p');p.className='model-upstream-note';p.textContent=[...new Set(notes)].join(' ');holder.append(p);}
     }
@@ -961,24 +1041,35 @@ return {box:null,refresh(){},dispose(){}};
         layer: nodeLayerOf(node),
         title: nodeLabelEl(node)?.textContent || '',
         copy: node.dataset.node === 'script' ? (node.querySelector('.script-source')?.value || '') : textNodeText(node),
+        ...(node.dataset.promptPresetBaseline ? {promptPresetBaseline: {hash:node.dataset.promptPresetBaseline}} : {}),
+        ...(node.dataset.filmSource ? {filmSource:JSON.parse(node.dataset.filmSource)} : {}),
+        ...(node.dataset.styleTone ? {styleTone:JSON.parse(node.dataset.styleTone)} : {}),
+        ...(node.dataset.filmGuideClosed ? {filmGuideClosed:true} : {}),
+        ...(node.dataset.filmCamera ? {filmCamera:JSON.parse(node.dataset.filmCamera)} : {}),
         ...(node.dataset.mediaPromptAbsent ? { mediaPrompt: null } :
           node.dataset.mediaPrompt !== undefined ? { mediaPrompt: node.dataset.mediaPrompt } : {}),
         ...(node.dataset.mediaPromptMentions ? { mediaPromptMentions: JSON.parse(node.dataset.mediaPromptMentions) } : {}),
         ...(node.dataset.generationProfile ? {generationProfile: JSON.parse(node.dataset.generationProfile)} : {}),
+        ...(node.dataset.modelId ? {modelId: node.dataset.modelId} : {}),
+        ...(node.dataset.modelName ? {modelName: node.dataset.modelName} : {}),
+        ...(node.dataset.node === 'shot-breakdown' ? window.CanvasShotBreakdown.read(node) : {}),
+        ...(node.dataset.node === 'element-replace' ? {elementDraft: storedElementDraft(node)} : {}),
         ...nodeRoleReferenceFields(node),
         trackId: node.dataset.trackId || '',
         audioUrl: node.dataset.audioUrl || '',
         audioName: node.dataset.audioName || '',
         roleVoice: node.dataset.roleVoice || '',
+        ...(node.dataset.audioComposer ? {audioComposer: readAudioComposer(node)} : {}),
         generationJobId: node.dataset.generationJobId || '',
         appliedGenerationJobId: node.dataset.appliedGenerationJobId || '',
+        ...(node.dataset.mediaReplaced === 'true' ? {mediaReplaced: true} : {}),
         generated: node.dataset.generated === 'true',
         jobStatus: node.dataset.jobStatus || '',
         jobError: node.dataset.jobError || '',
         videoUrl: node.dataset.videoUrl || node.querySelector('.output-preview')?.dataset.videoUrl || '',
         sourceDirectorId: node.dataset.sourceDirectorId || '',
         ...(node.dataset.trimEnd !== undefined ? {trimStart:Number(node.dataset.trimStart || 0),trimEnd:Number(node.dataset.trimEnd)} : {}),
-        ...(node.dataset.videoTool === 'depth' ? {videoTool:'depth'} : {}),
+        ...(node.dataset.videoTool === 'depth' ? {videoTool:'depth', depthProviderName:node.dataset.depthProviderName} : {}),
         jobId: node.dataset.jobId || '',
         previewData: node.querySelector('.media-preview')?.dataset.previewData || '',
         titleCustom: node.dataset.titleCustom === '1',
@@ -987,6 +1078,8 @@ return {box:null,refresh(){},dispose(){}};
         // 落盘后的直链（r684）。带上它，分享快照才能直接引用图片 ——
         // 分享页没有登录态，够不到需要鉴权的 /api/assets/<id>。
         previewMedia: node.dataset.previewMedia || '',
+        ...(node.dataset.imageResults ? {imageResults: readImageResults(node)} : {}),
+        ...(node.dataset.imageBatchAction ? {imageBatchAction: node.dataset.imageBatchAction} : {}),
         rating: Number(node.dataset.rating) || 0,
 
         imageProjection: node.dataset.imageProjection || '',
@@ -999,6 +1092,10 @@ return {box:null,refresh(){},dispose(){}};
         //   而 left/top 还是按 0.6 倍尺寸排的 → 四张参考卡互相压在一起（用户报的就是这个）。
         nodeScale: node.dataset.nodeScale || '',
         mediaRatio: node.dataset.mediaRatio || '',
+        ...(node.dataset.expandedGeneratorWidth && node.dataset.expandedGeneratorHeight ? {
+          expandedGeneratorWidth: Number(node.dataset.expandedGeneratorWidth),
+          expandedGeneratorHeight: Number(node.dataset.expandedGeneratorHeight),
+        } : {}),
         ...(node.dataset.node === 'sourcefile' ? {
           fileName: node.dataset.fileName || '',
           fileKind: node.dataset.fileKind || '',
@@ -1040,7 +1137,9 @@ return {box:null,refresh(){},dispose(){}};
     }
 
     function historySnapshot() {
-      return { ...graphSnapshot(), modelPrompt:state.modelPrompt || '', zoom: state.zoom, panX: state.panX, panY: state.panY, projectName: state.projectName };
+      const editor = singleSelectedNode();
+      return { ...graphSnapshot(), modelPrompt:state.modelPrompt || '', zoom: state.zoom, panX: state.panX, panY: state.panY, projectName: state.projectName,
+        ...(editor?.dataset.node === 'element-replace' ? {elementEditorId:editor.dataset.nodeId} : {}) };
     }
 
     function resetHistoryBaseline() {
@@ -1172,7 +1271,8 @@ return {box:null,refresh(){},dispose(){}};
       if (multiAngleSession || relightSession) { dock.classList.remove('is-open'); return; }
       const node = singleSelectedNode();
 
-      if (!node || !node.offsetParent || node.dataset.node === 'director' || (node.dataset.mediaPromptAbsent && !node.dataset.generationProfile)) {
+      if (!node || !node.offsetParent || ['director','shot-breakdown','element-replace'].includes(node.dataset.node) || (node.dataset.mediaPromptAbsent && !node.dataset.generationProfile)) {
+        disposeAudioRecording();
         dock.classList.remove('is-open');
         return;
       }
@@ -1181,6 +1281,11 @@ return {box:null,refresh(){},dispose(){}};
       const wrapRect = wrap.getBoundingClientRect();
       const rect = node.getBoundingClientRect();
       dock.classList.add('is-open');
+      // When the sidebar leaves less room than the audio controls need, anchor the composer
+      // to the viewport. Its compact layout then keeps all four modes and the send row in reach.
+      const useAudioViewport = node.dataset.node === 'audio' && wrapRect.width < 360;
+      dock.toggleAttribute('data-audio-viewport', useAudioViewport);
+      if (useAudioViewport) return;
       // 贴卡下方、水平居中于卡片；间距屏幕恒定 14px。dock 的 offsetParent 就是 #canvasWrap
       // （position:relative），所以直接用 wrap 内坐标写 left/top。
       //
@@ -1276,6 +1381,9 @@ return {box:null,refresh(){},dispose(){}};
     const pendingProjectSnapshots = new Map();
     const recoveryCopies = new Map();
     const recoveryIds = new Map();
+    const unconfirmedSaveCopies = new Map();
+    let saveRetryTimer = 0;
+    let saveRetryDelay = 5000;
     let savedCanvasSignature = '';
     function canvasSignature(snapshot) {
       return JSON.stringify({ ...snapshot, shared:Boolean(state.projectShared) }, (key, value) =>
@@ -1310,6 +1418,23 @@ return {box:null,refresh(){},dispose(){}};
       } catch { /* In private browsing the current session still holds its draft. */ }
       for (const [key, copy] of recoveryCopies) if (key.startsWith(prefix)) copies.set(key, copy);
       return [...copies.entries()].filter(([key, copy]) => copy?.id && key === prefix + copy.id);
+    }
+    function retryCurrentProjectSave() {
+      const id = state.projectId;
+      if (!id || state.projectLoadPending || projectSaveQueue.blocked(id) || !navigator.onLine) return;
+      if (unconfirmedSaveCopies.has(recoveryPrefix() + id)) saveProject();
+    }
+    function forgetUnconfirmedCopy(snapshot) {
+      const sourceKey = snapshot.scope + snapshot.data.projectId;
+      const copyId = unconfirmedSaveCopies.get(sourceKey);
+      if (!copyId) return;
+      unconfirmedSaveCopies.delete(sourceKey);
+      saveRetryDelay = 5000;
+      if (recoveryIds.get(sourceKey) !== copyId) return;
+      recoveryIds.delete(sourceKey);
+      const key = snapshot.scope + copyId;
+      try { localStorage.removeItem(key); } catch { /* Session-only copy. */ }
+      recoveryCopies.delete(key);
     }
     async function restoreConflictCopy(key, copy, button) {
       if (button.disabled || key !== recoveryPrefix() + copy.id) return;
@@ -1356,6 +1481,18 @@ return {box:null,refresh(){},dispose(){}};
     }
     const projectSaveQueue=window.CanvasFlowProjectSaveQueue.create({
       send:sendProjectSnapshot,
+      onUnavailable:id=>{
+        const snapshot = pendingProjectSnapshots.get(id);
+        if (!snapshot) return;
+        const key = snapshot.scope + id;
+        preserveConflict(snapshot);
+        unconfirmedSaveCopies.set(key, recoveryIds.get(key));
+        if (state.projectId === id && !state.projectLoadPending && navigator.onLine) {
+          clearTimeout(saveRetryTimer);
+          saveRetryTimer = setTimeout(retryCurrentProjectSave, saveRetryDelay);
+          saveRetryDelay = Math.min(60000, saveRetryDelay * 2);
+        }
+      },
       onSaved:(id,result,payload)=>{
         if(state.projectId!==id)return;
         if (state.projectIsDraft) {
@@ -1443,6 +1580,7 @@ return {box:null,refresh(){},dispose(){}};
       return projectSaveQueue.enqueue(saveProjectId,serverPayload).then(result=>{
         if (pendingProjectSnapshots.get(saveProjectId) === snapshot) {
           pendingProjectSnapshots.delete(saveProjectId);
+          if (result) forgetUnconfirmedCopy(snapshot);
           if (state.projectId === saveProjectId && state.canvasEpoch === canvasEpoch) {
             if (result) savedCanvasSignature = signature;
             else if (!projectSaveQueue.blocked(saveProjectId)) {
@@ -1461,6 +1599,7 @@ return {box:null,refresh(){},dispose(){}};
       clearTimeout(state.saveTimer);
       state.saveTimer = setTimeout(saveProject, 200);
     }
+    window.addEventListener('online', retryCurrentProjectSave);
 
     // The desktop host waits for the final save before stopping its local service.
     window.CanvasFlowDesktop?.onBeforeClose(async () => {
@@ -1798,7 +1937,12 @@ return {box:null,refresh(){},dispose(){}};
         updateTransform();
         scheduleSave();
       });
-      const resize = new ResizeObserver(renderMiniMap);
+      const resize = new ResizeObserver(() => {
+        renderMiniMap();
+        positionMultiAngleEditor();
+        positionRelightEditor();
+        if ($('#promptDock')?.classList.contains('audio-composer')) positionDockToNode();
+      });
       resize.observe(miniMapBoard);
       resize.observe(wrap);
     }
@@ -1953,17 +2097,227 @@ return {box:null,refresh(){},dispose(){}};
       setTimeout(() => document.addEventListener('pointerdown', onPaletteOutside, true), 0);
       document.addEventListener('keydown', onPaletteKey, true);
     }
-    // 「从生成历史选择」：列出素材库里的图片资产，点一张落成图片节点。
-    async function openGenerationHistoryPicker(origin) {
+    const mediaReplacementRequests = new WeakMap();
+    const replacementLabels = {image:'图片', video:'视频', audio:'音频'};
+
+    async function readReplacementMetadata(kind, src) {
+      if (kind === 'image') {
+        const image = new Image();
+        image.src = src;
+        await image.decode();
+        return {width:image.naturalWidth, height:image.naturalHeight};
+      }
+      const media = document.createElement(kind);
+      try {
+        return await new Promise((resolve, reject) => {
+          const fail = () => reject(new Error('无法读取这个' + replacementLabels[kind] + '文件'));
+          const timer = setTimeout(fail, 20000);
+          media.onloadedmetadata = () => {
+            clearTimeout(timer);
+            if (kind === 'video' && !media.videoWidth) return fail();
+            resolve({width:media.videoWidth, height:media.videoHeight, duration:media.duration});
+          };
+          media.onerror = () => { clearTimeout(timer); fail(); };
+          media.preload = 'metadata';
+          media.src = src;
+        });
+      } finally {
+        media.onerror = media.onloadedmetadata = null;
+        media.removeAttribute('src');
+        media.load();
+      }
+    }
+
+    function openMediaReplacement(node, anchor) {
+      const type = node?.dataset.node;
+      const kind = ['output','model'].includes(type) ? 'video' : type;
+      if (!replacementLabels[kind] || !anchor) return;
+      const identity = () => {
+        if (kind === 'image') {
+          if (readImageResults(node).length > 1) return '';
+          const handles = nodeImageHandles(node);
+          return handles.previewMedia || handles.previewData || handles.previewAsset;
+        }
+        if (kind === 'video') return node.dataset.videoUrl || node.querySelector('[data-video-url]')?.dataset.videoUrl;
+        return node.dataset.audioUrl || node.dataset.trackId;
+      };
+      const busy = () => node.dataset.imageSubmitting || node.dataset.videoSubmitting || node.dataset.resumingJob ||
+        submittingAudioNodes.has(node) || node.querySelector('.generating') ||
+        (state.jobBindings || []).some(binding => binding.outputId === node.dataset.nodeId && !binding.done);
+      const original = identity();
+      if (!original || busy()) return;
+      if (quickActionMenu && quickActionMenu.anchor !== anchor) closeQuickActionMenu();
+      const context = generationContext(node);
+      const previousJob = node.dataset.generationJobId;
+      const active = () => generationContextActive(context) && mediaReplacementRequests.get(node) === context &&
+        !busy() && node.dataset.generationJobId === previousJob && identity() === original;
+      async function apply(source, name, generated, stillOpen = () => true) {
+        if (!active() || !stillOpen() || !source) return false;
+        const file = source instanceof File ? source : null;
+        const objectUrl = file && URL.createObjectURL(file);
+        const label = replacementLabels[kind];
+        try {
+          if (file?.type && !file.type.startsWith(kind + '/')) throw new Error('请选择' + label + '文件');
+          const metadata = await readReplacementMetadata(kind, objectUrl || source);
+          if (!active() || !stillOpen()) return false;
+          let url = source;
+          if (file) {
+            const media = await uploadMediaFile(file, {throwOnError:true});
+            if (!media?.mediaId) throw new Error(label + '保存失败');
+            url = media.url || '/media/' + media.mediaId;
+          }
+          if (!active() || !stillOpen()) return false;
+          const duration = Math.round(metadata.duration) || 0;
+          const track = kind === 'audio' && saveAudioToLibrary(name, url, {duration:Number.isFinite(duration) && duration > 0 ? Math.floor(duration / 60) + ':' + String(duration % 60).padStart(2,'0') : ''});
+          if (kind === 'audio' && !track) throw new Error('音频保存失败');
+          remember();
+          const tag = generated ? 'AI生成' : '已上传';
+          if (kind === 'image') {
+            if (node.dataset.mediaPrompt === undefined && !node.dataset.mediaPromptAbsent) node.dataset.mediaPrompt = mediaNodePrompt(node);
+            delete node.dataset.imageResults;
+            node.querySelector('.media-preview')?.classList.toggle('generated', generated);
+            const badge = node.querySelector('.media-preview .media-badge');
+            if (badge) badge.textContent = tag;
+            setMediaNodeImageUrl(node, url, name, '', tag, true);
+          } else if (kind === 'audio') {
+            if (node.dataset.mediaPrompt === undefined && !node.dataset.mediaPromptAbsent) node.dataset.mediaPrompt = audioNodePrompt(node);
+            if (node.dataset.trackId && state.activeAudioId === node.dataset.trackId) {
+              state.activeAudio?.pause();
+              state.activeAudio = null;
+              state.activeAudioId = '';
+              state.activeAudioPlaying = false;
+            }
+            applyAudioTrack(node, track);
+          } else {
+            node.querySelector('video')?.pause();
+            for (const key of ['previewMedia','previewAsset','trimStart','trimEnd']) delete node.dataset[key];
+            node.dataset.previewName = name;
+            applyVideoCrop(node, 1, {silent:true});
+            if (type === 'model') {
+              setModelJobState(node, null);
+              setModelNodeVideo(node, url);
+            } else {
+              setOutputVideoPreview(node, url, '');
+              node.querySelector('.output-preview')?.classList.add('generated');
+              const outputState = node.querySelector('.output-state');
+              if (outputState) outputState.textContent = '右键菜单可放大播放';
+              const pill = node.querySelector('.status-pill');
+              if (pill) { pill.textContent = tag; pill.className = 'status-pill ready'; }
+              const time = node.querySelector('.node-time');
+              if (time) time.textContent = '';
+            }
+          }
+          if (metadata.width && metadata.height) {
+            const dimension = node.querySelector('.media-dimension');
+            if (dimension) dimension.textContent = metadata.width + ' × ' + metadata.height;
+          }
+          if (kind === 'video' || generated) node.dataset.generated = 'true';
+          else delete node.dataset.generated;
+          node.dataset.mediaReplaced = 'true';
+          for (const key of ['jobId','generationJobId','appliedGenerationJobId','jobStatus','jobError']) delete node.dataset[key];
+          state.jobBindings = (state.jobBindings || []).filter(binding => binding.outputId !== node.dataset.nodeId);
+          node.dataset.mediaId = url.startsWith('/media/') ? url.slice('/media/'.length) : '';
+          refreshQuickToolbarState();
+          syncLinkedReferences();
+          scheduleSave();
+          showToast(label + '已替换', '✓');
+          return true;
+        } catch (error) {
+          if (active() && stillOpen()) showToast(error.name === 'EncodingError' ? '无法读取这张图片' : error.message || label + '替换失败', '×');
+          return false;
+        } finally { if (objectUrl) URL.revokeObjectURL(objectUrl); }
+      }
+      toggleQuickActionMenu(node, anchor, '替换素材', [
+        {icon:'upload',label:'本地上传'}, {icon:'history',label:'选择生成历史'},
+      ], (_node, option) => {
+        mediaReplacementRequests.set(node, context);
+        if (option.icon === 'history') return void openGenerationHistoryPicker(null, {anchor,kind,context,active,apply});
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = kind + '/*';
+        input.onchange = () => {
+          const file = input.files?.[0];
+          if (file) void apply(file, file.name, false);
+        };
+        input.click();
+      }, 'image-replace-menu');
+    }
+
+    // The canvas palette creates an image node. Replacement lists completed jobs of the target kind.
+    async function openGenerationHistoryPicker(origin, replacement = null) {
       const backdrop = document.createElement('div');
       backdrop.className = 'modal-backdrop app-dialog open ftv-history-picker';
-      backdrop.innerHTML = `<div class="modal dialog-box ftv-history-picker__box"><button class="modal-close" type="button" data-history-picker-close>×</button><div class="modal-icon">⏱</div><h3>从生成历史选择</h3><p>选一条历史画面，作为图片节点放到画布上。</p><div class="ftv-history-picker__grid"><div class="editor-loading">正在读取历史资产…</div></div></div>`;
+      const title = replacement ? '选择生成历史' : '从生成历史选择';
+      const label = replacement && replacementLabels[replacement.kind];
+      backdrop.innerHTML = `<div class="modal dialog-box ftv-history-picker__box" role="dialog" aria-modal="true" aria-label="${title}"><button class="modal-close" type="button" aria-label="关闭" data-history-picker-close>×</button><div class="modal-icon">⏱</div><h3>${title}</h3><p>${replacement ? '选择生成的' + label + '替换当前' + label + '。' : '选一条历史画面，作为图片节点放到画布上。'}</p><div class="ftv-history-picker__grid"><div class="editor-loading">正在读取生成历史…</div></div></div>`;
       document.body.appendChild(backdrop);
-      const close = () => backdrop.remove();
+      const close = () => { backdrop.remove(); replacement?.anchor.focus({preventScroll:true}); };
+      backdrop.querySelector('[data-history-picker-close]').focus();
+      backdrop.addEventListener('keydown', event => {
+        if (event.key === 'Escape') { event.stopPropagation(); close(); }
+      });
       backdrop.addEventListener('click', event => {
         if (event.target === backdrop || event.target.closest('[data-history-picker-close]')) close();
       });
       const grid = backdrop.querySelector('.ftv-history-picker__grid');
+      if (replacement) {
+        try {
+          const {kind,context} = replacement;
+          const jobs = await readCompletedMediaJobs(kind, context.projectId, context.headers);
+          if (!backdrop.isConnected || !replacement.active()) return close();
+          grid.replaceChildren();
+          for (const job of jobs) {
+            if ((job.kind || 'video') !== kind || job.status !== 'completed') continue;
+            const sources = [job[kind + 'Url'], job[kind + 'Data']].filter(source => typeof source === 'string');
+            const url = sources.find(source => /^\/media\/[\w.-]+$/.test(source));
+            const data = sources.find(source => source.startsWith('data:' + kind + '/'));
+            const remote = sources.find(source => /^https?:\/\//i.test(source));
+            if (!url && !data && !remote) continue;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'ftv-history-picker__item';
+            button.dataset.historyPickerPick = job.id;
+            const sample = document.createElement(kind === 'image' ? 'img' : kind === 'video' ? 'video' : 'span');
+            sample.setAttribute('aria-hidden', 'true');
+            if (kind === 'audio') {
+              sample.className = 'media-history-audio-icon';
+              sample.textContent = '♫';
+            } else {
+              if (kind === 'image') { sample.loading = 'lazy'; sample.alt = ''; }
+              else { sample.muted = true; sample.preload = 'metadata'; }
+              sample.src = url || data || remote;
+            }
+            const name = job.name || job.prompt || '生成' + label;
+            const caption = document.createElement('small');
+            caption.textContent = name;
+            button.append(sample, caption);
+            button.addEventListener('click', async () => {
+              if (grid.inert) return;
+              grid.inert = true;
+              try {
+                let source = url || (data && dataUrlToFile(data, name));
+                if (!source && remote) {
+                  const download = kind === 'video' ? '/api/jobs/' + encodeURIComponent(job.id) + '/download' : remote;
+                  const options = kind === 'video' ? {headers:context.headers} : {credentials:'omit', referrerPolicy:'no-referrer'};
+                  const response = await fetch(download, options).catch(() => null);
+                  if (!response?.ok) throw new Error('无法读取历史' + label + '，请重新选择或下载文件后使用本地上传');
+                  const blob = await response.blob();
+                  const type = blob.type.startsWith(kind + '/') ? blob.type : '';
+                  const extension = MEDIA_EXT_BY_MIME[type] || new URL(remote).pathname.match(/\.[\w]{2,5}$/)?.[0] || '';
+                  source = new File([blob], name + extension, {type});
+                }
+                if (!source) throw new Error('无法读取此生成结果');
+                if (await replacement.apply(source, name, true, () => backdrop.isConnected)) close();
+              } catch (error) {
+                if (backdrop.isConnected && replacement.active()) showToast(error.message || '替换失败', '×');
+              } finally { grid.inert = false; }
+            });
+            grid.append(button);
+          }
+          if (!grid.childElementCount) grid.textContent = '暂无已完成的' + label + '生成记录';
+        } catch (error) { grid.textContent = error.message || '生成记录读取失败'; }
+        return;
+      }
       const result = await api('/api/assets').catch(() => null);
       // 带 mediaId 的素材内容不在列表里（列表只返回引用），得逐条单取；先按「有没有内容」筛，
       // 但**不能只看 asset.data** —— 落盘后的素材 data 是空的，那样会把新图全漏掉（r684）。
@@ -2049,6 +2403,7 @@ return {box:null,refresh(){},dispose(){}};
       const label = $('#textModelLabel');
       if (!label) return;
       label.textContent = currentTextModelName();
+      syncScriptSubmit();
     }
     async function loadTextModels() {
       const result = await api('/api/ai/text-models').catch(() => null);
@@ -2155,10 +2510,209 @@ return {box:null,refresh(){},dispose(){}};
     function renderScriptSteps(node) {
       const host = node?.querySelector('[data-script-steps]');
       if (!host) return;
+      const hasTable = scriptShots(node).length > 0 || scriptAssets(node).length > 0;
+      const hasEdge = (window.CanvasFlowConnections?.getEdges?.() || []).some(edge =>
+        edge.target === node.dataset.nodeId || edge.source === node.dataset.nodeId);
+      const view = hasTable ? 'table' : hasEdge ? 'pending' : 'starter';
+      if (node.dataset.scriptView !== view) {
+        node.dataset.scriptView = view;
+        if (node.classList.contains('selected')) requestAnimationFrame(syncNodeOverlays);
+      }
+      if (!hasTable) return;
       const state = scriptStepState(node);
       host.innerHTML = SCRIPT_STEPS.map((step, index) => `${index ? '<span class="script-step-line"></span>' : ''}<span class="script-step${state[step.id].ready ? ' is-done' : ''}"><b>${index + 1}</b><i>${step.label}</i></span>`).join('');
     }
 
+    function appendScriptInputs(node, inputs) {
+      const anchorX = parseFloat(node.style.left) || 0;
+      const top = parseFloat(node.style.top) || 0;
+      const sources = inputs.map(input => {
+        const source = appendNode(input.type, {left:anchorX, top, title:input.title, copy:input.copy || ''});
+        if (input.url) {
+          source.dataset.mediaRatio = String(input.ratio);
+          source.dataset.nodeScale = String(350 / (374 * Math.max(1, 1 / input.ratio)));
+          applyNodeAspectSizing(source);
+          setMediaNodeImageUrl(source, input.url, input.name, input.assetId, '参考图', true);
+        }
+        const width = source.offsetWidth;
+        const left = anchorX - width - 100;
+        source.style.left = (left >= 0 ? left : anchorX + node.offsetWidth + 100) + 'px';
+        source.style.top = Math.max(0, top + (input.offset || 0)) + 'px';
+        nudgeOffOccupiedSpot(source);
+        return source;
+      });
+      const edges = window.CanvasFlowConnections.getEdges();
+      setGraphEdges([...edges, ...sources.map(source => ({source:source.dataset.nodeId, target:node.dataset.nodeId}))]);
+      state.nodeCount = $$('.flow-node').length;
+      updateNodeCount();
+      renderScriptSteps(node);
+      if (singleSelectedNode() === node) {
+        syncInspectorToNode(node);
+        syncLinkedReferences();
+      }
+      syncNodeOverlays();
+      scheduleSave();
+    }
+
+    async function startScriptExample(node, action) {
+      if (node.dataset.scriptView !== 'starter' || node.dataset.loadingExample || node.getAttribute('aria-busy') === 'true') return;
+      selectNode(node);
+      if (action === 'script-manual') {
+        remember();
+        openScriptPanel(node);
+        scriptAddShot();
+        syncNodeOverlays();
+        return;
+      }
+      const context = generationContext(node);
+      const previousTheme = node.dataset.scriptTheme || '';
+      node.dataset.loadingExample = 'true';
+      const buttons = node.querySelectorAll('.script-starter button');
+      buttons.forEach(button => { button.disabled = true; });
+      try {
+        const {default:examples} = await import('./assets/script-starters/examples.mjs');
+        let inputs = [{type:'prompt', title:'文本节点', copy:examples.story}];
+        if (action === 'script-characters') {
+          inputs = await Promise.all([1, 2].map(async index => {
+            const response = await fetch(`/assets/script-starters/character-${index}.png`);
+            if (!response.ok) throw new Error('角色参考图读取失败');
+            const blob = await response.blob();
+            if (!generationContextActive(context)) return null;
+            const file = new File([blob], `角色参考图 ${index}.png`, {type:'image/png'});
+            const media = await uploadMediaFile(file, {throwOnError:true});
+            if (!media?.url) throw new Error('角色参考图未能保存');
+            return {type:'image', title:`角色 ${index}`, name:`角色参考图 ${index}`, url:media.url, ratio:714/1280, offset:index === 1 ? -108 : 195};
+          }));
+        }
+        if (!generationContextActive(context) || node.dataset.scriptView !== 'starter' || inputs.some(input => !input)) return;
+        remember();
+        if (action === 'script-characters' && (node.dataset.scriptTheme || '') === previousTheme) {
+          node.dataset.scriptTheme = examples.characterPrompt;
+        }
+        appendScriptInputs(node, inputs);
+      } catch (error) {
+        if (generationContextActive(context)) showToast(error.message || '示例素材读取失败，请重试', '×');
+      } finally {
+        delete node.dataset.loadingExample;
+        buttons.forEach(button => { button.disabled = false; });
+      }
+    }
+
+    async function prepareScriptReference(context, value, name, assetId) {
+      const file = value instanceof File ? value : null;
+      const url = file ? URL.createObjectURL(file) : value;
+      try {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        if (!generationContextActive(context)) return null;
+        const pending = file || (url.startsWith('data:') ? dataUrlToFile(url, name) : null);
+        const media = pending ? (await uploadMediaFile(pending, {throwOnError:true}))?.url : url;
+        if (!media) throw new Error('参考图未能保存');
+        return {type:'image', title:name, name, url:media, assetId, ratio:image.naturalHeight / image.naturalWidth};
+      } finally { if (file) URL.revokeObjectURL(url); }
+    }
+
+    function pickScriptReferenceFiles(node) {
+      const context = generationContext(node);
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'image/png,image/jpeg,image/webp,image/gif';
+      input.multiple = true;
+      input.addEventListener('change', async () => {
+        try {
+          const inputs = [];
+          for (const file of input.files) {
+            if (!generationContextActive(context)) return;
+            if (!input.accept.split(',').includes(file.type)) throw new Error('请选择 PNG、JPEG、WebP 或 GIF 图片');
+            if (file.size > 30 * 1024 * 1024) throw new Error('单张参考图不能超过 30 MB');
+            inputs.push(await prepareScriptReference(context, file, file.name));
+          }
+          if (!inputs.length || !generationContextActive(context)) return;
+          remember();
+          appendScriptInputs(node, inputs);
+        } catch (error) {
+          if (generationContextActive(context)) showToast(error.message || '参考图上传失败', '×');
+        }
+      }, {once:true});
+      input.click();
+    }
+
+    function syncScriptSubmit(node = singleSelectedNode()) {
+      if (node?.dataset.node !== 'script' || singleSelectedNode() !== node) return;
+      const button = $('#generateScriptBtn');
+      if (!button) return;
+      const hasInput = Boolean(node.dataset.scriptTheme?.trim() || upstreamLinkedRefs(node).some(ref => ref.text || (!ref.audio && !ref.video)));
+      const plan = sourceTextModelPlan(node);
+      const model = plan?.model || (textModelsCache || []).find(model => model.id === textModelId());
+      let reason = plan?.error || '';
+      if (!reason && !model) reason = textModelsCache === null ? '正在加载文本模型' : '请先在供应商设置中启用文本模型';
+      if (!reason && !hasInput) reason = '请输入剧情或添加参考图';
+      if (node.getAttribute('aria-busy') === 'true') reason = '正在生成分镜脚本';
+      button.disabled = Boolean(reason);
+      button.title = reason || '生成分镜脚本';
+    }
+
+    async function openScriptReferenceLibrary(node) {
+      const context = generationContext(node);
+      const dialog = document.createElement('dialog');
+      dialog.className = 'script-reference-library';
+      dialog.setAttribute('aria-label', '个人资产库');
+      dialog.innerHTML = `<header class="script-picker__head"><strong>个人资产库</strong><button type="button" class="script-picker__close" data-dismiss aria-label="关闭">×</button></header>
+        <div class="script-picker__body"><div class="script-picker__empty">正在读取图片…</div></div>
+        <footer class="script-picker__foot"><span class="script-popover__spacer"></span><button type="button" class="script-picker__action" data-dismiss>取消</button>
+        <button type="button" class="script-picker__action is-primary" data-confirm disabled>确定</button></footer>`;
+      const confirm = dialog.querySelector('[data-confirm]');
+      dialog.addEventListener('close', () => dialog.remove(), {once:true});
+      dialog.querySelectorAll('[data-dismiss]').forEach(button => button.onclick = () => dialog.close());
+      document.body.append(dialog);
+      dialog.showModal();
+      const selected = new Set();
+      const body = dialog.querySelector('.script-picker__body');
+      try {
+        const {assets = []} = await api('/api/assets', {throwOnError:true});
+        if (!dialog.open) return;
+        if (!generationContextActive(context)) return dialog.close();
+        const images = assets.filter(asset => asset.kind === 'image');
+        body.innerHTML = images.length ? '<div class="script-picker__grid"></div>' : '<div class="script-picker__empty">资产库暂无图片</div>';
+        for (const asset of images) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'script-picker__cell';
+          button.setAttribute('aria-pressed', 'false');
+          button.innerHTML = `<span class="script-picker__cell-img"><img alt="" loading="lazy"></span><small>${escapeHtml(asset.name || '未命名图片')}</small>`;
+          const thumb = asset.thumbnail || asset.cover || asset.mediaUrl || libraryThumbCache.get(asset.id);
+          if (thumb) button.querySelector('img').src = thumb;
+          else if (asset.hasPreview) fetchAssetData(asset.id).then(url => { if (url && dialog.open) button.querySelector('img').src = url; });
+          button.onclick = () => {
+            if (selected.has(asset)) selected.delete(asset); else selected.add(asset);
+            button.setAttribute('aria-pressed', String(selected.has(asset)));
+            confirm.textContent = selected.size ? `确定 (${selected.size})` : '确定';
+            confirm.disabled = selected.size === 0;
+          };
+          body.firstElementChild.append(button);
+        }
+        confirm.onclick = async () => {
+          dialog.inert = true;
+          try {
+            const inputs = [];
+            for (const asset of selected) {
+              const url = asset.mediaUrl || await fetchAssetData(asset.id);
+              if (!url) throw new Error('图片素材读取失败');
+              inputs.push(await prepareScriptReference(context, url, asset.name || '图片', asset.id));
+            }
+            if (!dialog.open || !generationContextActive(context)) return;
+            remember();
+            appendScriptInputs(node, inputs);
+            dialog.close();
+          } catch (error) {
+            if (generationContextActive(context)) showToast(error.message || '图片素材读取失败', '×');
+          } finally { dialog.inert = false; }
+        };
+      } catch (error) {
+        body.textContent = error.message || '资产库读取失败';
+      }
+    }
 
 
     let scriptPanelCtx = null;          // { node, stage }
@@ -2904,17 +3458,17 @@ return {box:null,refresh(){},dispose(){}};
         const row = IMAGE_QUALITY_OPTIONS.map(([id, label]) => {
           const can = ok(id);
           // ★ 不支持的档位**不标选中**：`is-active` 与 `is-disabled` 同挂会互相打架。
-          const cls = `libtv-pset__btn${can && id === genSpec.quality ? ' is-active' : ''}${can ? '' : ' is-disabled'}`;
+          const cls = `model-pset__btn${can && id === genSpec.quality ? ' is-active' : ''}${can ? '' : ' is-disabled'}`;
           const attrs = can ? ' tabindex="0"' : ' tabindex="-1" aria-disabled="true" title="当前生图模型不支持该画质档"';
           return `<div class="${cls}" data-gen-quality="${id}" role="button"${attrs}>${label}</div>`;
         }).join('');
         const labels = IMAGE_QUALITY_OPTIONS.filter(([id]) => ok(id)).map(([, label]) => label);
         const hint = !Array.isArray(supported) ? ''
           : supported.length
-            ? (labels.length < IMAGE_QUALITY_OPTIONS.length ? `<div class="libtv-pset__hint">当前模型仅支持：${labels.join(' / ')}</div>` : '')
-            : '<div class="libtv-pset__hint">当前模型不支持画质设置，该档位不会发往上游</div>';
-        return `<div class="libtv-pset__group" data-gen-quality-group><div class="libtv-pset__title">画质</div>
-              <div class="libtv-pset__row">${row}</div>${hint}</div>`;
+            ? (labels.length < IMAGE_QUALITY_OPTIONS.length ? `<div class="model-pset__hint">当前模型仅支持：${labels.join(' / ')}</div>` : '')
+            : '<div class="model-pset__hint">当前模型不支持画质设置，该档位不会发往上游</div>';
+        return `<div class="model-pset__group" data-gen-quality-group><div class="model-pset__title">画质</div>
+              <div class="model-pset__row">${row}</div>${hint}</div>`;
       };
       const renderGenerate = () => {
         const role = scriptAssetRoleWord(item.kind);
@@ -2922,13 +3476,13 @@ return {box:null,refresh(){},dispose(){}};
             <label class="script-picker__field"><span>画面描述</span>
               <textarea class="script-picker__area" data-picker-prompt rows="3" placeholder="${escapeHtml(`描述${role}的核心特征或希望保留的细节`)}">${escapeHtml(String(item.desc || ''))}</textarea></label>
             <p class="script-picker__hint">风格：${escapeHtml(String(node?.dataset.scriptStyle || '未设置'))}</p>
-            <div class="libtv-pset__group"><div class="libtv-pset__title">模型</div>
+            <div class="model-pset__group"><div class="model-pset__title">模型</div>
               <button type="button" class="script-picker__model-btn" data-picker-model aria-haspopup="listbox"><span data-picker-model-label>${escapeHtml(genModelName())}</span><i>▾</i></button></div>
             ${genQualityGroupHtml()}
-            <div class="libtv-pset__group"><div class="libtv-pset__title">清晰度</div>
-              <div class="libtv-pset__row">${IMAGE_RES_TIERS.map(value => `<div class="libtv-pset__btn${value === genSpec.tier ? ' is-active' : ''}" data-gen-tier="${value}" role="button" tabindex="0">${value}</div>`).join('')}</div></div>
-            <div class="libtv-pset__group"><div class="libtv-pset__title">比例</div>
-              <div class="libtv-pset__aspect-grid">${IMAGE_ASPECT_RATIOS.map(value => `<div class="libtv-pset__aspect-card${value === genSpec.aspect ? ' is-active' : ''}" data-gen-aspect="${value}" role="button" tabindex="0" title="${aspectCardLabel(value)}"><div class="libtv-pset__aspect-preview">${isAutoAspect(value) ? '<span class="libtv-pset__aspect-auto">自适应</span>' : `<div style="${aspectBoxStyle(value)}"></div>`}</div><span>${aspectCardLabel(value)}</span></div>`).join('')}</div></div>
+            <div class="model-pset__group"><div class="model-pset__title">清晰度</div>
+              <div class="model-pset__row">${IMAGE_RES_TIERS.map(value => `<div class="model-pset__btn${value === genSpec.tier ? ' is-active' : ''}" data-gen-tier="${value}" role="button" tabindex="0">${value}</div>`).join('')}</div></div>
+            <div class="model-pset__group"><div class="model-pset__title">比例</div>
+              <div class="model-pset__aspect-grid">${IMAGE_ASPECT_RATIOS.map(value => `<div class="model-pset__aspect-card${value === genSpec.aspect ? ' is-active' : ''}" data-gen-aspect="${value}" role="button" tabindex="0" title="${aspectCardLabel(value)}"><div class="model-pset__aspect-preview">${isAutoAspect(value) ? '<span class="model-pset__aspect-auto">自适应</span>' : `<div style="${aspectBoxStyle(value)}"></div>`}</div><span>${aspectCardLabel(value)}</span></div>`).join('')}</div></div>
           </div>`;
       };
       // ---- 页签 2：从当前画布选择（列出画布上所有有图的节点） ----
@@ -4566,91 +5120,138 @@ return {box:null,refresh(){},dispose(){}};
 
 
 
-    async function scriptRegenerate() {
-      const node = scriptPanelNode() || $('.flow-node.selected');
-      if (!node?.matches?.('.script-node')) return;
-      if (scriptShots(node).length && !window.confirm('重新生成会覆盖当前脚本内容及最终提示词，是否继续？')) return;
-      promptInput = $('#promptInput') || promptInput;
-      const seed = node.dataset.nodeId === state.activeNodeId ? String(promptInput?.value || '').trim() : '';
-      const theme = String(node.dataset.scriptTheme || '').trim();
-      if (!seed && !theme) return showToast('请先描述剧情片段，或填写主题', '⚠');
-      const instruction = [
-        '你是分镜师。把下面的剧情拆成 3-6 个连续镜头，输出**严格 JSON**（不要 Markdown 代码块、不要解释）：',
-        '{"shots":[{"duration":"5s","description":"画面描述","shotSize":"景别","lighting":"光影氛围","dialogue":"对白或旁白","sfx":"音效","cameraMove":"运镜"}]}',
-        '景别可选：特写/近景/中景/全景/远景；运镜可选：固定/推/拉/摇/移/跟/升降/环绕；每条镜头都要有画面描述。',
-        theme ? `主题：${theme}` : '',
-        seed && seed !== theme ? `剧情片段：${seed}` : '',
-      ].filter(Boolean).join('\n');
-      const modelPlan = sourceTextModelPlan(node);
-      if (modelPlan?.error) return showToast(modelPlan.error, '⚠');
-      const inputs = collectUpstreamInputs(node, { includeDock: false });
+    // Model responses and local edits can arrive in either order. Commit the complete
+    // storyboard only if the target project and its editable script are still current.
+    async function scriptRegenerate(node = scriptPanelCtx?.node || $('.flow-node.selected')) {
+      if (!node?.matches?.('.script-node') || node.getAttribute('aria-busy') === 'true') return false;
       const context = generationContext(node);
-      const requestedModel = modelPlan?.model?.id || textModelId();
-      const modelId = requestedModel && requestedModel !== '__none' ? requestedModel : undefined;
-      let result;
+      const revision = () => [node.dataset.shots, node.dataset.scriptAssets, node.dataset.scriptTheme, node.dataset.scriptStyle];
+      const original = revision();
+      const modelPlan = sourceTextModelPlan(node);
+      if (modelPlan?.error) { showToast(modelPlan.error, '⚠'); return false; }
+      const theme = (node.dataset.scriptTheme || '').trim();
+      const story = collectUpstreamInputs(node, { includeDock: false }).prompt;
+      const assets = scriptAssets(node);
+      if (scriptShots(node).some(scriptShotReady) && !window.confirm('重新生成会覆盖当前分镜及提示词，是否继续？')) return false;
+      node.setAttribute('aria-busy', 'true');
+      syncScriptSubmit(node);
       try {
-        const referenceImages = await collectImageReferenceImages(node);
-        if (!generationContextActive(context)) return;
-        showToast('正在生成脚本…', '✦');
-        result = await api('/api/ai/text-generate', { method: 'POST', throwOnError: true, body: JSON.stringify({
-          prompt: [instruction, inputs.prompt].filter(Boolean).join('\n\n'), modelId, referenceImages,
-        }) });
-      } catch (error) { return showToast(error.message || '脚本生成失败，请重试', '×'); }
-      if (!generationContextActive(context)) return;
-      const text = String(result?.text || '').trim();
-      if (!text) return showToast('脚本生成失败，请重试', '×');
-      const parsed = scriptParseShots(text);
-      if (!parsed.length) return showToast('模型没有返回可用的镜头，请调整描述后重试', '×');
-      setScriptShots(node, parsed);
-      renderScriptPanel();
-      showToast(`已生成 ${parsed.length} 个镜头`, '✓');
+        const slots = new Map();
+        const referenceImages = await collectImageReferenceImages(node, undefined, slots);
+        if (!generationContextActive(context)) return false;
+        if (!theme && !story && !referenceImages.length) {
+          showToast('请描述剧情、连接剧本文本或添加参考图', '⚠');
+          return false;
+        }
+        const sources = new Map();
+        const referenceNames = [];
+        for (const source of $$('.flow-node[data-node="image"]')) {
+          const index = slots.get(source.dataset.nodeId)?.index;
+          if (!index) continue;
+          referenceNames.push('参考图 ' + index + '：' + nodeLabel(source));
+          const {previewAsset, previewMedia} = nodeImageHandles(source);
+          if (previewAsset || previewMedia) sources.set(index, {sourceNodeId: source.dataset.nodeId, imageAsset: previewAsset, imageMedia: previewMedia});
+        }
+        referenceImages.forEach((url, i) => {
+          if (!sources.has(i + 1) && url.startsWith('/media/')) sources.set(i + 1, {imageMedia: url});
+        });
+        const prompt = [
+          theme && '创作要求：\n' + theme,
+          story && '上游剧本：\n' + story,
+          node.dataset.scriptStyle && '指定风格：' + node.dataset.scriptStyle,
+          assets.length && '已有资产：' + JSON.stringify(assets.map(({kind, name, desc}) => ({kind, name, desc}))),
+          referenceImages.length && '请参照所附的 ' + referenceImages.length + ' 张图片生成分镜。',
+          ...referenceNames,
+        ].filter(Boolean).join('\n\n');
+        const modelId = modelPlan?.model?.id || textModelId();
+        if (modelId === '__none') { showToast('请在模型接入中启用文本模型后重试', '⚠'); return false; }
+        showToast('正在生成分镜脚本…', '✦');
+        const result = await api('/api/ai/text-generate', {method: 'POST', throwOnError: true, body: JSON.stringify({
+          purpose: 'script_storyboard', modelId: modelId || undefined, prompt, referenceImages,
+        })});
+        if (!generationContextActive(context)) return false;
+        if (revision().some((value, i) => value !== original[i])) {
+          showToast('生成期间脚本已被编辑，已保留当前内容。可按新内容重新生成。', '⚠');
+          return false;
+        }
+        const data = scriptReadModelResult(result?.text);
+        const shots = scriptParseShots(data);
+        if (!shots.length) throw new Error('模型未返回完整分镜，请重试');
+        const merged = scriptMergeGeneratedAssets(assets, data.assets, sources);
+        for (const line of shots.flatMap(shot => shot.dialogueLines || [])) {
+          if (line.type === 'line') line.roleId = merged.find(asset => asset.kind === 'character' && asset.name === line.roleName)?.id || '';
+        }
+        remember();
+        node.dataset.shots = JSON.stringify(shots);
+        node.dataset.scriptAssets = JSON.stringify(merged);
+        if (!node.dataset.scriptStyle && typeof data.style === 'string') node.dataset.scriptStyle = data.style.trim().slice(0, 120);
+        renderScriptSteps(node);
+        updateScriptShotCount(node);
+        if (scriptPanelCtx?.node === node) renderScriptPanel();
+        scheduleSave();
+        showToast('已生成 ' + shots.length + ' 个镜头', '✓');
+        return true;
+      } catch (error) {
+        if (generationContextActive(context)) showToast(error.message || '脚本生成失败，请重试', '×');
+        return false;
+      } finally {
+        node.removeAttribute('aria-busy');
+        syncScriptSubmit(node);
+      }
     }
-    /** 从模型输出里抠出 shots 数组（容错：可能带 ```json 围栏或前后废话）。 */
-    function scriptParseShots(text) {
+
+    function scriptReadModelResult(text) {
+      // Some providers wrap their JSON in a Markdown fence or a short introduction.
       const raw = String(text || '');
-      const start = raw.indexOf('{');
-      const end = raw.lastIndexOf('}');
-      if (start < 0 || end <= start) return [];
-      let data = null;
-      try { data = JSON.parse(raw.slice(start, end + 1)); } catch { return []; }
-      const list = Array.isArray(data?.shots) ? data.shots : [];
-      return list.map((item, index) => {
-
-        const rawLines = Array.isArray(item?.dialogueLines) ? item.dialogueLines : [];
-        const lines = rawLines.map((dl, i) => ({
-          id: `dl-${Date.now().toString(36)}-${index}-${i}`,
-          type: dl?.type === 'narration' ? 'narration' : 'line',
-          roleId: '', roleName: String(dl?.role || dl?.roleName || '').slice(0, 40),
-          text: String(dl?.text || ''),
-        })).filter(dl => dl.text);
-        const flatDialogue = lines.length
-          ? lines.map(dl => `${SCRIPT_DIALOGUE_TYPES[dl.type]}${dl.type === 'line' && dl.roleName ? `（${dl.roleName}）` : ''}：${dl.text}`).join('\n')
-          : String(item?.dialogue || '');
-        return {
-          id: `shot-${Date.now().toString(36)}-${index}`,
-          duration: String(item?.duration || '5s').slice(0, 8),
-          description: String(item?.description || ''),
-          shotSize: String(item?.shotSize || ''),
-          emotion: String(item?.emotion || ''),
-          lighting: String(item?.lighting || ''),
-          dialogue: flatDialogue,
-          dialogueLines: lines,
-          sfx: String(item?.sfx || ''),
-          props: String(item?.props || ''),
-          cameraMove: String(item?.cameraMove || ''),
-          prompt: '', videoPrompt: '', promptStatus: 'idle', tone: '',
-        };
-      }).filter(shot => shot.description);
+      const start = raw.indexOf('{'), end = raw.lastIndexOf('}');
+      if (start !== -1 && end > start) {
+        try { return JSON.parse(raw.slice(start, end + 1)); } catch {}
+      }
+      return null;
     }
 
+    function scriptMergeGeneratedAssets(existing, generated, sources) {
+      if (generated != null && !Array.isArray(generated)) throw new Error('模型返回的资产格式不完整，请重试');
+      const merged = existing.map(asset => ({...asset}));
+      for (const item of generated || []) {
+        const name = typeof item?.name === 'string' ? item.name.trim() : '';
+        if (!name || !['character', 'scene', 'prop'].includes(item.kind)) throw new Error('模型返回了无效资产，请重试');
+        let asset = merged.find(asset => asset.kind === item.kind && asset.name === name);
+        if (!asset) {
+          asset = {id: 'asset-' + crypto.randomUUID(), kind: item.kind, name, desc: '', imageAsset: '', imageMedia: ''};
+          merged.push(asset);
+        }
+        if (!asset.desc && typeof item.desc === 'string') asset.desc = item.desc.trim();
+        const source = sources.get(Number(item.referenceImage));
+        if (source && !asset.imageAsset && !asset.imageMedia) Object.assign(asset, source);
+      }
+      return merged;
+    }
 
-
-
-
-
-
-
-
+    function scriptParseShots(data) {
+      if (!Array.isArray(data?.shots) || !data.shots.every(shot => typeof shot?.description === 'string' && shot.description.trim())) return [];
+      const text = value => typeof value === 'string' ? value.trim() : '';
+      return data.shots.map((item, index) => {
+        const rawLines = Array.isArray(item.dialogueLines) ? item.dialogueLines : [];
+        const lines = rawLines.filter(line => text(line?.text)).map((line, i) => ({
+          id: 'dl-' + index + '-' + i,
+          type: line.type === 'narration' ? 'narration' : 'line',
+          roleId: '', roleName: text(line.roleName || line.role), text: text(line.text),
+        }));
+        const dialogue = lines.length ? lines.map(line => SCRIPT_DIALOGUE_TYPES[line.type]
+          + (line.type === 'line' && line.roleName ? '（' + line.roleName + '）' : '') + '：' + line.text).join('\n') : text(item.dialogue);
+        const duration = Math.round(parseFloat(item.duration)) || SCRIPT_DURATION_MIN;
+        const prompt = text(item.prompt), videoPrompt = text(item.videoPrompt);
+        return {
+          id: 'shot-' + crypto.randomUUID(),
+          duration: Math.min(SCRIPT_DURATION_MAX, Math.max(SCRIPT_DURATION_MIN, duration)) + 's',
+          description: text(item.description), shotSize: text(item.shotSize), emotion: text(item.emotion),
+          lighting: text(item.lighting), cameraMove: text(item.cameraMove), sfx: text(item.sfx), props: text(item.props),
+          dialogue, ...(lines.length ? {dialogueLines: lines} : {}),
+          prompt, videoPrompt, promptStatus: prompt || videoPrompt ? 'done' : 'idle', tone: '',
+        };
+      });
+    }
 
     function scriptBatchBlockers(node) {
       const shots = scriptShots(node);
@@ -5401,7 +6002,7 @@ return {box:null,refresh(){},dispose(){}};
         // ★ 回填时就要过统一清洗：生成完成后 `.node-copy` 是「AI生成图片 · …」**结果命名**，
         //   原样回填会让用户以为"这就是提示词"，而且他一旦在上面续写，
         //   整段仍以 `AI生成图片 ·` 开头 → 会被 `sanitizePromptSource` 当成结果命名**整段丢弃**。
-        promptInput.value = sanitizePromptSource(node.querySelector('.node-copy')?.textContent);
+        promptInput.value = audioNodePrompt(node);
       } else {
         promptInput.value = state.modelPrompt;
       }
@@ -5425,54 +6026,121 @@ return {box:null,refresh(){},dispose(){}};
     function isDockExpanded() {
       return Boolean($('#promptDock')?.classList.contains('is-expanded'));
     }
-    function setDockExpanded(open) {
+    function installDockResize(frame, node) {
+      for (const side of ['n', 'e', 's', 'w', 'ne', 'se', 'sw', 'nw']) {
+        const handle = document.createElement('div');
+        handle.className = 'dock-resize-handle';
+        handle.dataset.edge = side;
+        frame.append(handle);
+        let start = null;
+        handle.addEventListener('pointerdown', event => {
+          if (event.button !== 0) return;
+          event.preventDefault();
+          frame.getAnimations().forEach(animation => animation.finish());
+          start = { x: event.clientX, y: event.clientY, width: frame.offsetWidth, height: frame.offsetHeight };
+          handle.setPointerCapture(event.pointerId);
+        });
+        handle.addEventListener('pointermove', event => {
+          if (!start || !handle.hasPointerCapture(event.pointerId)) return;
+          const width = start.width + 2 * (event.clientX - start.x) * (side.includes('e') ? 1 : -1);
+          const height = start.height + 2 * (event.clientY - start.y) * (side.includes('s') ? 1 : -1);
+          if (/[ew]/.test(side)) frame.style.width = Math.min(innerWidth * .9, Math.max(660, width)) + 'px';
+          if (/[ns]/.test(side)) frame.style.height = Math.min(innerHeight * .9, Math.max(360, height)) + 'px';
+        });
+        handle.addEventListener('lostpointercapture', () => {
+          if (!start) return;
+          start = null;
+          node.dataset.expandedGeneratorWidth = String(frame.offsetWidth);
+          node.dataset.expandedGeneratorHeight = String(frame.offsetHeight);
+          scheduleSave();
+        });
+      }
+    }
+    function setDockExpanded(open, animate = false) {
       const dock = $('#promptDock');
-      if (!dock) return;
-      if (open && !dockExpandHome) dockExpandHome = { parent: dock.parentNode, next: dock.nextSibling };
+      const node = singleSelectedNode();
+      if (!dock || (open && !node) || open === isDockExpanded()) return;
+      const input = $('#promptInput');
+      const rich = dock.querySelector('.pm-rich:not([hidden])');
+      const editor = rich || input;
+      const range = getSelection();
+      const richSelection = rich && rich.contains(range.anchorNode) && rich.contains(range.focusNode)
+        ? [range.anchorNode, range.anchorOffset, range.focusNode, range.focusOffset] : null;
+      const selection = [input.selectionStart, input.selectionEnd, input.selectionDirection];
+      const scroll = editor.scrollTop;
+      const from = dock.getBoundingClientRect();
+      dock.getAnimations().filter(animation => animation.id === 'expand-input').forEach(animation => animation.cancel());
+      // Move the existing editor so composition, references, active tools and drafts share one owner.
       if (open) {
-        let layer = $('.dock-expand-backdrop');
-        if (!layer) {
-          layer = document.createElement('div');
-          layer.className = 'dock-expand-backdrop';
-          layer.setAttribute('role', 'presentation');
-          layer.addEventListener('pointerdown', event => { if (event.target === layer) setDockExpanded(false); });
-        }
-        document.body.appendChild(layer);
-        layer.hidden = false;
-        document.body.appendChild(dock);
+        const layer = document.createElement('div');
+        layer.className = 'dock-expand-backdrop';
+        layer.addEventListener('pointerdown', event => { if (event.target === layer) setDockExpanded(false, true); });
+        const frame = document.createElement('div');
+        frame.className = 'dock-expanded-frame';
+        frame.dataset.node = node.dataset.node;
+        frame.setAttribute('role', 'dialog');
+        frame.setAttribute('aria-modal', 'true');
+        frame.setAttribute('aria-label', '展开输入框');
+        frame.style.width = (Number(node.dataset.expandedGeneratorWidth) || 800) + 'px';
+        frame.style.height = (Number(node.dataset.expandedGeneratorHeight) || 600) + 'px';
+        dockExpandHome = { parent: dock.parentNode, next: dock.nextSibling, frame, layer, node };
+        document.body.append(layer, frame);
+        frame.append(dock);
         dock.classList.add('is-expanded');
-        // 清掉贴卡片定位留下的内联 left/top，交给 CSS 居中。
-        dock.style.left = '';
-        dock.style.top = '';
-        window.setTimeout(() => $('#promptInput')?.focus(), 60);
+        installDockResize(frame, node);
       } else {
-        dock.classList.remove('is-expanded');
         const home = dockExpandHome;
         dockExpandHome = null;
-        if (home?.parent) {
-          try { home.parent.insertBefore(dock, home.next); } catch { home.parent.appendChild(dock); }
-        }
-        $('.dock-expand-backdrop')?.remove();
-        // 放回原位后重新贴回选中卡片下方。
+        home.parent.insertBefore(dock, home.next?.parentNode === home.parent ? home.next : null);
+        dock.classList.remove('is-expanded');
+        home.frame.remove();
+        home.layer.remove();
         positionDockToNode();
+      }
+      document.body.classList.toggle('has-expanded-dock', open);
+      if (animate && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        const surface = open ? dockExpandHome.frame : dock;
+        const dest = surface.getBoundingClientRect();
+        if (from.width && from.height && dest.width && dest.height) {
+          // The attached dock is already translated to its canvas anchor. Keep that
+          // translation outside the scale so closing lands exactly under the node.
+          const resting = getComputedStyle(surface).transform;
+          const anchor = resting === 'none' ? '' : resting + ' ';
+          const x = from.left - dest.left, y = from.top - dest.top;
+          surface.animate([
+            { transformOrigin:'0 0', transform:anchor + `translate(${x}px, ${y}px) scale(${from.width / dest.width}, ${from.height / dest.height})` },
+            { transformOrigin:'0 0', transform:resting }
+          ], { id:'expand-input', duration: 500, easing: 'cubic-bezier(.32,.72,0,1)' });
+        }
       }
       const button = $('#dockExpandEditBtn');
       if (button) {
         button.setAttribute('aria-expanded', open ? 'true' : 'false');
-        button.title = open ? '还原' : '放大编辑';
+        button.title = open ? '收起输入框' : '展开输入框';
         button.setAttribute('aria-label', button.title);
         button.innerHTML = open ? DOCK_COLLAPSE_ICON : DOCK_EXPAND_ICON;
       }
+      input.setSelectionRange(...selection);
+      if (richSelection) {
+        rich.focus({preventScroll:true});
+        range.setBaseAndExtent(...richSelection);
+      } else input.focus({ preventScroll: true });
+      editor.scrollTop = scroll;
       renderPromptHighlight();
     }
+    $('#dockExpandEditBtn')?.addEventListener('pointerdown', event => {
+      if (event.button === 0) event.preventDefault();
+    });
 
-    function setDockPanelOpen(open, { silent = false } = {}) {
+    function setDockPanelOpen(open) {
       const panel = $('#dockPanel');
       if (!panel) return false;
+      if (panel.hidden === !open) return open;
+      const section = $('#videoAdvancedSection');
       panel.hidden = !open;
-      $('#dockExpandBtn')?.setAttribute('aria-expanded', String(open));
-      $('#dockSettingsBtn')?.classList.toggle('active', open);
-      if (!silent) showToast(open ? '已展开更多设置' : '已收起更多设置', '⚙');
+      section.inert = !open;
+      section.classList.toggle('is-open', open);
+      $('#dockSettingsBtn')?.setAttribute('aria-expanded', String(open));
       renderMiniMap();
       return open;
     }
@@ -5502,6 +6170,7 @@ return {box:null,refresh(){},dispose(){}};
     const dockVisibilityGates = new Map();   // css selector -> Map<source, () => boolean>
     // 条件重算的重入守卫（见 updateAudioDockLabels 末尾）。写在前面避免 TDZ。
     let dockGateRecalc = false;
+    let audioRecording = null;
     function dockVisibilityGate(source, selector, shouldHide) {
       if (!source || !selector || typeof shouldHide !== 'function') return () => {};
       if (!dockVisibilityGates.has(selector)) dockVisibilityGates.set(selector, new Map());
@@ -5526,6 +6195,7 @@ return {box:null,refresh(){},dispose(){}};
 
     function syncDockVisibility(node = $('.flow-node.selected')) {
       syncNodeProfileControls(node);
+      window.CanvasFlowFilmGuide?.sync();
       inspector.classList.toggle('source-params-only', !!node?.dataset.mediaPromptAbsent && inspector.classList.contains('has-source-profile'));
       const isVideoNode = ['model', 'output'].includes(node?.dataset.node);
       const isImageNode = node?.dataset.node === 'image';
@@ -5533,6 +6203,7 @@ return {box:null,refresh(){},dispose(){}};
       const isAudioNode = node?.dataset.node === 'audio';
 
       const isScriptNode = node?.dataset.node === 'script';
+      inspector.classList.toggle('script-composer', isScriptNode);
       // 一个控件可能同时属于多组（例如「预设」图片 / 文本 / 音频节点都要用），
       // 所以按「任一匹配组成立即显示」判定，避免后写的组把前面的结果覆盖掉。
       $$('.video-only-control, .image-only-control, .prompt-only-control, .audio-only-control, .script-only-control', inspector).forEach(control => {
@@ -5547,13 +6218,16 @@ return {box:null,refresh(){},dispose(){}};
       inspector.classList.toggle('non-video-context', !isVideoNode && !isImageNode);
       // 音频节点的输入框装的是「要朗读的文本」，其它节点是画面描述。
       promptInput = $('#promptInput') || promptInput;
-      if (promptInput) promptInput.placeholder = isAudioNode ? audioModePlaceholder() : '描述你想要生成的画面内容，@引用素材';
+      if (promptInput) promptInput.placeholder = isScriptNode ? '描述剧情片段、故事，为你生成分镜脚本' : isAudioNode ? audioModePlaceholder() : isPromptNode
+        ? '写下你想讲的故事、场景或角色设定。例如：一个来自未来的机器人，在城市屋顶看星星。'
+        : '描述你想要生成的画面，@ 引用素材';
+      syncAudioComposerShell(isAudioNode ? node : null);
       if (isAudioNode) updateAudioDockLabels();
 
       if (isImageNode) syncImageDockLabels();
       if (!isVideoNode) {
         closeChoiceMenu();
-        setDockPanelOpen(false, { silent: true });
+        setDockPanelOpen(false);
       }
       // ★★ r831：模式标签与模式校验都**依赖当前选中的节点**（它连了几张图 / 什么素材），
       //   所以切换选中节点必须重算。少了这一步，从「连了 1 张图」的节点切到「连了 2 张图」的节点时，
@@ -5564,6 +6238,14 @@ return {box:null,refresh(){},dispose(){}};
 
     function selectNode(node) {
       if (!node) return;
+      if (expandedImageStackNode && expandedImageStackNode !== node) closeImageResultStack();
+      if (isDockExpanded() && dockExpandHome.node !== node) setDockExpanded(false);
+      if (canvasReferencePicker && canvasReferencePicker.target !== node) closeCanvasReferencePicker();
+      if (selectedAudioNode() && selectedAudioNode() !== node) {
+        closeAudioSpecPanel();
+        closeAudioParameterMenu();
+        closeAudioAdvanced();
+      }
       // 选中切到其它节点时，跟随原节点的多角度编辑器 / 打光面板一并关闭（浮层跟随语义）。
       if (multiAngleSession && multiAngleSession.node !== node) closeMultiAngleEditor();
       if (relightSession && relightSession.node !== node) closeRelightEditor();
@@ -5607,6 +6289,8 @@ return {box:null,refresh(){},dispose(){}};
     }
     // ===== 多选：框选 / 组拖拽 / 批量删除 =====
     function setMultiSelection(nodes, primary = null) {
+      closeImageResultStack();
+      closeCanvasReferencePicker();
       releaseGroupSelection();   // 重新框选即退出块组选中态（点块组卡片时随后再置回）
       state.multiSelection = new Set(nodes.map(n => n.dataset.nodeId));
       $$('.flow-node').forEach(n => n.classList.toggle('selected', state.multiSelection.has(n.dataset.nodeId)));
@@ -5629,11 +6313,15 @@ return {box:null,refresh(){},dispose(){}};
       renderGroups();
     }
     function clearNodeSelection() {
+      closeImageResultStack();
+      if (isDockExpanded()) setDockExpanded(false);
+      closeCanvasReferencePicker();
       state.multiSelection = new Set();
       releaseGroupSelection();
       $$('.flow-node').forEach(n => n.classList.remove('selected'));
       state.activeNodeId = null;
       window.CanvasFlowConnections?.clearSelection?.();
+      window.CanvasFlowFilmGuide?.sync();
       updateDeleteSelectedBtn();
       syncNodeOverlays();
     }
@@ -5684,6 +6372,15 @@ return {box:null,refresh(){},dispose(){}};
 
     function applyNodeContent(node, options = {}) {
       if (!node) return node;
+      if (options.filmSource && node.dataset.node === 'prompt') styleFilmSource(node, options.filmSource);
+      if (options.styleTone && filmTargetType(node)) node.dataset.styleTone = JSON.stringify(options.styleTone);
+      if (options.filmGuideClosed === true) node.dataset.filmGuideClosed = '1';
+      if (options.filmCamera) node.dataset.filmCamera = JSON.stringify(options.filmCamera);
+      if (options.promptPresetBaseline?.hash && node.dataset.node === 'prompt') {
+        node.dataset.promptPresetBaseline = options.promptPresetBaseline.hash;
+      }
+      if (options.audioComposer && typeof options.audioComposer === 'object') node.dataset.audioComposer = JSON.stringify(options.audioComposer);
+      if (options.mediaReplaced === true) node.dataset.mediaReplaced = 'true';
       for (const key of ['audioUrl', 'audioName', 'roleVoice', 'generationJobId', 'appliedGenerationJobId']) {
         if (key in options) node.dataset[key] = String(options[key] || '');
       }
@@ -5728,7 +6425,7 @@ return {box:null,refresh(){},dispose(){}};
         sourcefile: { title: '源文件', copy: '', dimension: 'SOURCE' },
         director: { title: '3D导演台', copy: '', dimension: 'DIRECTOR' },
 
-        script: { title: '脚本节点', copy: '', dimension: 'SCRIPT' },
+        script: { title: '脚本生成器', copy: '', dimension: 'SCRIPT' },
       }[type] || {};
       const title = String(options.title ?? defaults.title ?? '');
       const copy = String(options.copy ?? defaults.copy ?? '');
@@ -5787,7 +6484,14 @@ return {box:null,refresh(){},dispose(){}};
       } else if (type === 'script') {
 
 
-        node.innerHTML = `<div class="media-node-head"><div class="media-heading"><span class="media-kind script-kind">▤</span><div class="node-title">${escapeHtml(title || '脚本')}</div><span class="media-dimension">SCRIPT</span></div><div class="media-actions"><button class="node-menu" type="button">•••</button></div></div><div class="script-node-stage"><span class="script-node-art">${SCRIPT_NODE_ART}</span><div class="script-steps" data-script-steps></div><button class="script-node-open" type="button" data-media-action="script-open">打开脚本节点 →</button></div>` + portMarkup;
+        node.innerHTML = `<div class="media-node-head"><div class="media-heading"><span class="media-kind script-kind">▤</span><div class="node-title">${escapeHtml(title || '脚本')}</div><span class="media-dimension">SCRIPT</span></div><div class="media-actions"><button class="node-menu" type="button">•••</button></div></div>
+          <div class="script-node-stage"><span class="script-node-art">${SCRIPT_NODE_ART}</span>
+            <div class="script-starter"><small>尝试：</small>
+              <button type="button" data-media-action="script-story"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14"/></svg>剧本生成分镜脚本</button>
+              <button type="button" data-media-action="script-characters"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="6" r="3.5"/><path d="M3 17a7 7 0 0 1 14 0"/></svg>角色生成分镜脚本</button>
+              <button type="button" data-media-action="script-manual"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="2" width="12" height="16" rx="2"/><path d="M7 7h6M7 10h6M7 13h3"/></svg>自己编写分镜脚本</button>
+            </div><span class="script-generating" role="status">正在生成分镜脚本…</span><div class="script-steps" data-script-steps></div><button class="script-node-open" type="button" data-media-action="script-open">打开脚本节点 →</button>
+          </div>` + portMarkup;
         renderScriptSteps(node);
       } else {
         // 视频生成卡统一采用模型卡样式：头部/模型徽标/模型信息行，预览区仍承载生成管线。
@@ -6447,6 +7151,8 @@ return {box:null,refresh(){},dispose(){}};
 
       { id: 'video-crop', label: '裁剪画幅' },
       { id: 'video-depth', label: '深度动作捕捉' },
+      { id: 'video-shot-breakdown', label: '逐帧拉片' },
+      { id: 'video-element-edit', label: '元素替换' },
       { id: 'video-to-prompt', label: '提示词反推' },
       { id: 'video-trim', label: '截取' },
       { id: 'video-storyboard', label: '分镜切分' },
@@ -6479,6 +7185,28 @@ return {box:null,refresh(){},dispose(){}};
         previewMedia: (media && !/^(blob:|data:|javascript:)/i.test(media)) ? media : '',
       };
     }
+    function readImageResults(node) {
+      try {
+        const entries = JSON.parse(node.dataset.imageResults || '[]');
+        return Array.isArray(entries) ? entries.filter(entry =>
+          typeof entry?.url === 'string' && /^\/media\/[\w.-]+$/.test(entry.url)) : [];
+      } catch {
+        return [];
+      }
+    }
+
+    function selectImageResult(node, index) {
+      const entries = readImageResults(node);
+      const result = entries[index];
+      if (!result || index < 1) return;
+      [entries[0], entries[index]] = [entries[index], entries[0]];
+      node.dataset.imageResults = JSON.stringify(entries);
+      setMediaNodeImageUrl(node, result.url, result.name, '', 'AI生成', true);
+      renderImageResultStack(node);
+      syncLinkedReferences();
+      scheduleSave();
+    }
+
     function nodeHasUsableImage(node) {
       if (!node?.matches?.('.image-node')) return false;
       const handles = nodeImageHandles(node);
@@ -6537,6 +7265,12 @@ return {box:null,refresh(){},dispose(){}};
       // data-quick-always：与成片无关的设置类工具（裁剪/截取/替换/图层/画幅）始终可点。
       $$('button', toolbar).forEach(button => {
         if (button.hidden) return;
+        if (group === 'text' && button.dataset.quickTool === 'save-prompt-preset') {
+          const reason = textPresetSaveReason(node);
+          button.disabled = Boolean(reason);
+          button.title = reason || '保存为预设提示词';
+          return;
+        }
         const canRecover = button.dataset.quickTool === 'video-preview' && node.dataset.jobStatus === 'completed'
           && Boolean(node.dataset.jobId || node.dataset.generationJobId);
         button.disabled = !(usable || canRecover || button.hasAttribute('data-quick-always'));
@@ -6615,6 +7349,7 @@ return {box:null,refresh(){},dispose(){}};
     function positionQuickToolbar() {
       const toolbar = $('#nodeQuickToolbar');
       if (!toolbar) return;
+      if (quickActionMenu && (singleSelectedNode() !== quickActionMenu.node || !quickActionMenu.node.offsetParent)) closeQuickActionMenu();
       // 旋转与镜像编辑期间让位给变换工具栏。
       // ★★★ 但会话节点可能已经不在画布上了（右键删除 / 清空画布 / 切换项目 / 撤销 / 打开别的项目）
       //   —— 这里必须**自愈**，否则 session 永久卡住，工具栏再也出不来。
@@ -6626,7 +7361,8 @@ return {box:null,refresh(){},dispose(){}};
       const selected = singleSelectedNode();
       if (selected?.dataset?.node === 'script' && selected.offsetParent) {
         toolbar.hidden = true;
-        positionScriptFloatBar(selected);
+        if (selected.dataset.scriptView === 'table') positionScriptFloatBar(selected);
+        else hideScriptFloatBar();
         return;
       }
       hideScriptFloatBar();
@@ -6646,18 +7382,29 @@ return {box:null,refresh(){},dispose(){}};
       // 所以间距也要按 1/zoom 折算，屏幕上才稳定是 10px。
       const inverse = inverseCanvasZoom();
       let center = left + width / 2;
-      let bottom = top - 10 * inverse;
       const bounds = $('#canvasWrap').getBoundingClientRect();
       const card = node.getBoundingClientRect();
+      const externalTitle = node.matches('.audio-node') ? node.querySelector('.media-node-head')?.getBoundingClientRect() : null;
+      const contentTop = externalTitle?.top ?? card.top;
+      let screenBottom = contentTop - 10;
       if (card.right > bounds.left && card.left < bounds.right && card.bottom > bounds.top && card.top < bounds.bottom) {
         const half = toolbar.offsetWidth / 2;
         const intendedX = card.left + card.width / 2;
         const safeX = Math.max(bounds.left + half + 4, Math.min(intendedX, bounds.right - half - 4));
         center += (safeX - intendedX) * inverse;
-        bottom += Math.max(0, bounds.top + toolbar.offsetHeight + 4 - (card.top - 10)) * inverse;
+        const minBottom = bounds.top + toolbar.offsetHeight + 4;
+        if (externalTitle && screenBottom < minBottom) {
+          // 标题贴近视口顶边时把工具栏放到卡片侧面，给标题留出重命名的点击区。
+          const right = card.right + 10 + half, leftSide = card.left - 10 - half;
+          if (right + half <= bounds.right) center += (right - safeX) * inverse;
+          else if (leftSide - half >= bounds.left) center += (leftSide - safeX) * inverse;
+          else screenBottom = card.top + toolbar.offsetHeight + 4;
+        }
+        screenBottom = Math.max(screenBottom, minBottom);
       }
       toolbar.style.left = `${center}px`;
-      toolbar.style.top = `${bottom}px`;
+      toolbar.style.top = `${top + (screenBottom - card.top) * inverse}px`;
+      if (quickActionMenu) positionNineGridMenu(quickActionMenu.menu, quickActionMenu.anchor);
       syncQuickToolAvailability(toolbar, group, node);
     }
     // 把 `/media/` 直链或 http(s) 图取回来转成 data URI（各图像工具都按 data URI 消费源图）。
@@ -7122,7 +7869,7 @@ return {box:null,refresh(){},dispose(){}};
           <button type="button" class="ftv-node-angle-editor__reset" data-ma-reset><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M3.6 12a8.4 8.4 0 1 0 2.6-6.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M3 4.6V10h5.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>重置参数</span></button>
           <button type="button" class="ftv-node-angle-editor__submit" data-ma-create><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>创建视角</span></button>
         </footer>`;
-      stage.appendChild(layer);
+      $('#canvasWrap').appendChild(layer);
       bindMultiAngleEditor(layer);
       return layer;
     }
@@ -7250,18 +7997,23 @@ return {box:null,refresh(){},dispose(){}};
     }
 
     function resetMultiAngleEditor() { applyMultiAnglePreset(MULTI_ANGLE_PRESETS[0].id); }
+    function positionImageEditor(layer, node) {
+      const wrap = layer.parentElement.getBoundingClientRect();
+      const anchor = node.getBoundingClientRect();
+      const width = layer.offsetWidth, height = layer.offsetHeight;
+      const left = anchor.left - wrap.left + (anchor.width - width) / 2;
+      const below = anchor.bottom - wrap.top + 8;
+      const above = anchor.top - wrap.top - height - 8;
+      const top = below + height > wrap.height - 8 && above >= 8 ? above : below;
+      layer.style.left = Math.max(8, Math.min(wrap.width - width - 8, left)) + 'px';
+      layer.style.top = Math.max(8, Math.min(wrap.height - height - 8, top)) + 'px';
+    }
     function positionMultiAngleEditor() {
       const layer = $('#multiAngleEditor');
       if (!layer || layer.hidden) return;
       const node = multiAngleSession?.node;
       if (!node || !document.contains(node) || !node.offsetParent || !node.classList.contains('selected')) { closeMultiAngleEditor(); return; }
-      const left = parseFloat(node.style.left) || 0;
-      const top = parseFloat(node.style.top) || 0;
-      const width = node.offsetWidth || 270;
-      const height = node.offsetHeight || 300;
-      // 贴节点下方居中，反向缩放抵消画布缩放（与上方工具栏同一套约定）。
-      layer.style.left = `${left + width / 2}px`;
-      layer.style.top = `${top + height + 10 * inverseCanvasZoom()}px`;
+      positionImageEditor(layer, node);
     }
     function onMultiAngleEditorKey(event) {
       if (event.key !== 'Escape') return;
@@ -7344,45 +8096,16 @@ return {box:null,refresh(){},dispose(){}};
 
     const RL_C35 = Math.cos(35 * Math.PI / 180), RL_S35 = Math.sin(35 * Math.PI / 180);
     const RL_HR = Math.SQRT1_2, RL_HI = RL_C35 * RL_HR;   // 水平环半宽 / 高低环水平半径分量
-    const RELIGHT_POINTS = [
-      // 水平环（y=0）
-      [0, 0, 1], [RL_HR, 0, RL_HR], [1, 0, 0], [RL_HR, 0, -RL_HR], [0, 0, -1], [-RL_HR, 0, -RL_HR], [-1, 0, 0], [-RL_HR, 0, RL_HR],
-      // 高位环（y=+sin35°）
-      [0, RL_S35, RL_C35], [RL_HI, RL_S35, RL_HI], [RL_C35, RL_S35, 0], [RL_HI, RL_S35, -RL_HI], [0, RL_S35, -RL_C35], [-RL_HI, RL_S35, -RL_HI], [-RL_C35, RL_S35, 0], [-RL_HI, RL_S35, RL_HI],
-      // 低位环（y=-sin35°）
-      [0, -RL_S35, RL_C35], [RL_HI, -RL_S35, RL_HI], [RL_C35, -RL_S35, 0], [RL_HI, -RL_S35, -RL_HI], [0, -RL_S35, -RL_C35], [-RL_HI, -RL_S35, -RL_HI], [-RL_C35, -RL_S35, 0], [-RL_HI, -RL_S35, RL_HI],
-      // 顶 / 底
-      [0, 1, 0], [0, -1, 0],
-    ];
-
-
-    const RELIGHT_RIM_DIRECTIONS = [
-      { id: 'back', label: '后方', v: [0, 0, -1] },
-      { id: 'back-left', label: '左后', v: [-RL_HR, 0, -RL_HR] },
-      { id: 'back-right', label: '右后', v: [RL_HR, 0, -RL_HR] },
-      { id: 'high-back', label: '高后', v: [0, RL_S35, -RL_C35] },
-      { id: 'high-back-left', label: '高左后', v: [-RL_HI, RL_S35, -RL_HI] },
-      { id: 'high-back-right', label: '高右后', v: [RL_HI, RL_S35, -RL_HI] },
-      { id: 'low-back', label: '低后', v: [0, -RL_S35, -RL_C35] },
-      { id: 'low-back-left', label: '低左后', v: [-RL_HI, -RL_S35, -RL_HI] },
-      { id: 'low-back-right', label: '低右后', v: [RL_HI, -RL_S35, -RL_HI] },
-    ];
-    // 判方向是否属于后半球（轮廓光互斥用）。入参兼容方向 id（'back' 等）或单位向量。
-    function relightIsBackDir(dirOrVec) {
-      const v = typeof dirOrVec === 'string' ? (RELIGHT_DIR_IDS[dirOrVec] || RELIGHT_FRONT) : dirOrVec;
-      return RELIGHT_RIM_DIRECTIONS.some(d => maDot(d.v, v) > .999);
-    }
-
 
     const RELIGHT_BRIGHTNESS_STOPS = [10, 25, 50, 75, 100];   // 亮度只有 5 档，滑杆滑的是档位索引
     const RELIGHT_DEFAULT_VALUES = { direction: 'front', brightness: 50, lightColor: '#ffffff', rimLight: false };
     const RELIGHT_PRESETS = [
-      { id: '1', name: '伦勃朗光', img: '_relight_presets/rembrandt.webp', values: { direction: 'high-front-left' } },
-      { id: '2', name: '蓝色逆光', img: '_relight_presets/blue-backlight.webp', values: { direction: 'low-back', lightColor: '#2d34fa' } },
-      { id: '3', name: '落日迷幻', img: '_relight_presets/sunset-psychedelic.webp', referenceImage: '_relight_presets/sunset-ref.jpg', values: {} },
-      { id: '4', name: '赛博朋克', img: '_relight_presets/cyberpunk.webp', prompt: '让画面拥有《银翼杀手2045》同款打光，极简背景', values: {} },
-      { id: '5', name: '神秘暗调', img: '_relight_presets/mystery-dark.webp', prompt: '百叶窗打光，神秘优雅', values: { brightness: 10 } },
       { id: '6', name: '过曝胶片', img: '_relight_presets/overexposed-film.webp', prompt: '柯达胶片质感', values: { brightness: 100 } },
+      { id: '2', name: '蓝色逆光', img: '_relight_presets/blue-backlight.webp', values: { direction: 'low-back', lightColor: '#2d34fa' } },
+      { id: '1', name: '伦勃朗光', img: '_relight_presets/rembrandt.webp', values: { direction: 'high-front-left' } },
+      { id: '4', name: '赛博朋克', img: '_relight_presets/cyberpunk.webp', prompt: '让画面拥有《银翼杀手2045》同款打光，极简背景', values: {} },
+      { id: '3', name: '落日迷幻', img: '_relight_presets/sunset-psychedelic.webp', referenceImage: '_relight_presets/sunset-ref.jpg', values: {} },
+      { id: '5', name: '神秘暗调', img: '_relight_presets/mystery-dark.webp', prompt: '百叶窗打光，神秘优雅', values: { brightness: 10 } },
       { id: '7', name: '黄金时刻', img: '_relight_presets/golden-hour.webp', prompt: '让画面光影变成"黄金时刻"', values: {} },
       { id: '8', name: '诺兰冷灰', img: '_relight_presets/nolan-cold-gray.webp', prompt: '让画面质感变成诺兰同款冷灰色调', values: {} },
     ];
@@ -7412,17 +8135,14 @@ return {box:null,refresh(){},dispose(){}};
       else if (k < 4) { r = m; g = x + m; b = c + m; } else if (k < 5) { r = x + m; g = m; b = c + m; } else { r = c + m; g = m; b = x + m; }
       return `#${hex(f(r))}${hex(f(g))}${hex(f(b))}`.toUpperCase();
     }
-    function relightHexRgb(hex) {
+    function relightLinearRgb(hex) {
       const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
       if (!m) return [255, 255, 255];
       const n = parseInt(m[1], 16);
-      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-    }
-    function relightHexTint(hex, alpha = 1) {
-      const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
-      if (!m) return `rgba(255,248,238,${alpha})`;
-      const n = parseInt(m[1], 16);
-      return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(byte => {
+        const channel = byte / 255;
+        return 255 * (channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4);
+      });
     }
     // 颜色 → 提示词描述：低饱和=中性；色相 75°..300° 视为偏冷，其余偏暖
     function relightColorWord(hex) {
@@ -7464,227 +8184,330 @@ return {box:null,refresh(){},dispose(){}};
       'low-left': [-RL_C35, -RL_S35, 0], 'low-front-left': [-RL_HI, -RL_S35, RL_HI],
       top: [0, 1, 0], bottom: [0, -1, 0],
     };
-    function relightDirectionId(v) {
-      let best = 'front', bd = -2;
-      for (const [id, vec] of Object.entries(RELIGHT_DIR_IDS)) { const k = maDot(vec, v); if (k > bd) { bd = k; best = id; } }
-      return best;
-    }
-    function relightSnapPoint(v) {
-      let best = RELIGHT_POINTS[0], bd = -2;
-      for (const p of RELIGHT_POINTS) { const d = maDot(p, v); if (d > bd) { bd = d; best = p; } }
-      return best;
-    }
-
-
-    const RL_SPHERE_R = 1;
-    const RL_SCALE = 62;
-    function makeRelightOrbRenderer(canvas) {
-      let subject = null;
-      function setImage(img) { subject = img && img.naturalWidth ? img : null; }
-      function basisFor(from) {
-        const f = maNorm([-from[0], -from[1], -from[2]]);
-        const r = maNorm(maCross(f, [0, 1, 0]));
-        const u = maCross(r, f);
-        return { f, r, u };
+    const RELIGHT_POINTS = Object.values(RELIGHT_DIR_IDS);
+    function relightDirectionId(vector, rim = false) {
+      let closest = 'front', score = -Infinity;
+      for (const [id, direction] of Object.entries(RELIGHT_DIR_IDS)) {
+        if (rim && direction[2] > .001) continue;
+        const alignment = maDot(vector, direction);
+        if (alignment > score) { closest = id; score = alignment; }
       }
-      function render(state) {
-        const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-        const w = canvas.clientWidth || 0, h = canvas.clientHeight || 0;
-        if (!w || !h) return;
-        const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
-        if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
-        const ctx = canvas.getContext('2d');
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.clearRect(0, 0, w, h);
-        ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-        const from = state.viewMode === 'front' ? [0, .8, 7] : [4.2, 2.8, 5.6];
-        const basis = basisFor(from);
-        const cx = w / 2, cy = h / 2 + 6;
-        const P = p => {
-          const vx = maDot(p, basis.r), vy = maDot(p, basis.u), vz = maDot(p, basis.f);
-          return { x: cx + vx * RL_SCALE, y: cy - vy * RL_SCALE, d: vz };
-        };
-        const items = [];
-        const addLine = (pts, { color, alpha, width, dash, closed }) => {
-          const count = closed ? pts.length : pts.length - 1;
-          for (let i = 0; i < count; i++) {
-            const a = P(pts[i]), b = P(pts[(i + 1) % pts.length]);
-            items.push({
-              depth: (a.d + b.d) / 2,
-              draw: () => {
-                ctx.strokeStyle = color; ctx.globalAlpha = alpha; ctx.lineWidth = width;
-                ctx.setLineDash(dash || []);
-                ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
-              },
-            });
-          }
-        };
-        const lightDir = RELIGHT_DIR_IDS[state.values?.direction] || RELIGHT_FRONT;
-        const lightPos = lightDir.map(v => v * RL_SPHERE_R);
-        const lp = P(lightPos);
-        const center = P([0, 0, 0]);
-        const Rpx = RL_SPHERE_R * RL_SCALE;
-        const bright = .35 + .65 * ((state.values?.brightness ?? 50) / 100);
-        const tint = relightHexTint(state.values?.lightColor || '#ffffff');
+      return closest;
+    }
+    function relightIsBackDir(id) {
+      return RELIGHT_DIR_IDS[id][2] < -.001;
+    }
 
-        const arcH = (lat, fromA = -180, toA = 180) => {
-          const r = lat * Math.PI / 180, i = Math.cos(r) * RL_SPHERE_R, a = Math.sin(r) * RL_SPHERE_R;
-          const n = 48, pts = [];
-          for (let k = 0; k <= n; k++) {
-            const s = (fromA + (toA - fromA) * k / n) * Math.PI / 180;
-            pts.push([Math.sin(s) * i, a, Math.cos(s) * i]);
-          }
-          return pts;
-        };
-        const arcV = (lon, fromA = -90, toA = 90) => {
-          const r = lon * Math.PI / 180, n = 36, pts = [];
-          for (let k = 0; k <= n; k++) {
-            const o = (fromA + (toA - fromA) * k / n) * Math.PI / 180, s = Math.cos(o) * RL_SPHERE_R;
-            pts.push([Math.sin(r) * s, Math.sin(o) * RL_SPHERE_R, Math.cos(r) * s]);
-          }
-          return pts;
-        };
-        [-35, 0, 35].forEach(lat => addLine(arcH(lat), { color: '#ffffff', alpha: lat === 0 ? .16 : .1, width: .7 }));
-        [0, 45, 90, 135].forEach(lon => addLine(arcV(lon), { color: '#ffffff', alpha: .1, width: .7 }));
+    const RELIGHT_CAMERA = { perspective: [11 / 6, 8 / 6, 10 / 6], front: [0, 1 / 6, 15 / 6] };
+    // The renderer and pointer picking share the same perspective projection, in globe radii.
+    function relightProjection(canvas, eye) {
+      const rect = canvas.getBoundingClientRect();
+      const center = { x: rect.width / 2, y: rect.height / 2 };
+      const focal = center.y / Math.tan(25 * Math.PI / 180);
+      const dist = Math.hypot(...eye);
+      const f = maNorm(eye.map(value => -value));
+      const r = maNorm(maCross(f, [0, 1, 0]));
+      const u = maCross(r, f);
+      function project(v) {
+        const d = dist + maDot(v, f);
+        return { x: center.x + focal * maDot(v, r) / d, y: center.y - focal * maDot(v, u) / d, d };
+      }
+      function pointerRay(event) {
+        const x = (event.clientX - rect.left - center.x) / focal;
+        const y = (center.y - (event.clientY - rect.top)) / focal;
+        return maNorm(f.map((value, i) => value + x * r[i] + y * u[i]));
+      }
+      return { project, pointerRay, radius: focal / Math.sqrt(dist * dist - 1), center, basis: { f, r, u }, dist, focal };
+    }
 
-        {
-          const ldx = maDot(lightDir, basis.r), ldy = -maDot(lightDir, basis.u);
-          const lx = center.x + ldx * Rpx * .45, ly = center.y + ldy * Rpx * .45;
-          items.push({
-            depth: RL_SPHERE_R * .999,
-            draw: () => {
-              ctx.globalAlpha = 1; ctx.setLineDash([]);
-              const grad = ctx.createRadialGradient(lx, ly, Rpx * .1, center.x, center.y, Rpx);
-              grad.addColorStop(0, `rgba(255,255,255,${.1 + bright * .08})`);
-              grad.addColorStop(.72, 'rgba(255,255,255,.03)');
-              grad.addColorStop(1, 'rgba(255,255,255,.06)');
-              ctx.fillStyle = grad;
-              ctx.beginPath(); ctx.arc(center.x, center.y, Rpx, 0, Math.PI * 2); ctx.fill();
-              ctx.strokeStyle = 'rgba(255,255,255,.16)'; ctx.lineWidth = 1.2;
-              ctx.beginPath(); ctx.arc(center.x, center.y, Rpx, 0, Math.PI * 2); ctx.stroke();
-            },
-          });
+    function relightSphereHit(eye, ray, center, radius) {
+      const offset = eye.map((value, i) => value - center[i]);
+      const along = -maDot(offset, ray);
+      const discriminant = radius * radius - (maDot(offset, offset) - along * along);
+      return discriminant >= 0 && along >= 0 ? along - Math.sqrt(discriminant) : null;
+    }
+
+    function relightAngles(v, poleAzimuth = 0) {
+      return {
+        az: Math.hypot(v[0], v[2]) > 1e-7 ? Math.atan2(v[2], v[0]) : poleAzimuth,
+        el: Math.asin(Math.max(-1, Math.min(1, v[1]))),
+      };
+    }
+    function relightVector(az, el) {
+      const horizontal = Math.cos(el);
+      return [Math.cos(az) * horizontal, Math.sin(el), Math.sin(az) * horizontal];
+    }
+    function relightWrap(angle) {
+      return Math.atan2(Math.sin(angle), Math.cos(angle));
+    }
+
+
+    function makeRelightOrbRenderer(canvas) {
+      const ctx = canvas.getContext('2d');
+      const tau = Math.PI * 2;
+      let subject = null;
+
+      // The globe is fixed in world space. Only its projection and illumination move.
+      const grid = [];
+      function addRing(pointAt) {
+        const ring = Array.from({ length: 64 }, (_, i) => pointAt(tau * i / 64));
+        grid.push(ring);
+      }
+      for (const degrees of [-35, 0, 35]) {
+        const latitude = degrees * Math.PI / 180;
+        addRing(angle => relightVector(angle, latitude));
+      }
+      for (const degrees of [0, 45, 90, 135]) {
+        const longitude = degrees * Math.PI / 180;
+        addRing(angle => relightVector(longitude, angle));
+      }
+      function setImage(img) {
+        subject = null;
+        if (!img?.naturalWidth || !img.naturalHeight) return;
+        const scale = Math.min(1, 256 / Math.max(img.naturalWidth, img.naturalHeight));
+        subject = document.createElement('canvas');
+        subject.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        subject.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        const context = subject.getContext('2d');
+        context.imageSmoothingQuality = 'high';
+        context.drawImage(img, 0, 0, subject.width, subject.height);
+      }
+      function circle(x, y, radius, fill) {
+        ctx.fillStyle = fill;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, tau);
+        ctx.fill();
+      }
+      function drawShell({ center, radius }) {
+        const shellRadius = radius * 1.012;
+        const gradient = ctx.createRadialGradient(center.x, center.y, 0, center.x, center.y, shellRadius);
+        for (const k of [0, .4, .65, .8, .9, .95, .98, .995, 1]) {
+          const edge = (1 - Math.sqrt(1 - k * k)) ** 2;
+          const grey = Math.round(162 * (1 - edge * .5));
+          gradient.addColorStop(k, 'rgba(' + [grey, grey, grey, .08 + .85 * edge].join(',') + ')');
         }
-        // 3. 图片平面（竖直立于球心，法线 +z，受光面朝向光源则亮）
+        circle(center.x, center.y, shellRadius, gradient);
+      }
+      function drawSubject(project, main, brightness, rim, rimOpacity, color) {
+        const ratio = subject ? subject.width / subject.height : 1;
+        const half = subject ? 2.42 / 6 : 1.1 / 6;
+        const x = half * Math.min(1, ratio), y = half * Math.min(1, 1 / ratio);
+        const tl = project([-x, y, 0]), tr = project([x, y, 0]), bl = project([-x, -y, 0]), br = project([x, -y, 0]);
+        const face = [tl, tr, br, bl];
+        ctx.save();
+        const plane = new Path2D();
+        face.forEach((p, i) => i ? plane.lineTo(p.x, p.y) : plane.moveTo(p.x, p.y));
+        plane.closePath();
+        ctx.fillStyle = '#88898a';
+        ctx.fill(plane);
+        ctx.clip(plane);
         if (subject) {
-          const iw = subject.naturalWidth, ih = subject.naturalHeight;
-          const pwid = .92, phei = Math.min(.92, .92 * ih / iw);
-          const py = -.05;
-          const lt = P([-pwid / 2, py + phei / 2, 0]), rt = P([pwid / 2, py + phei / 2, 0]), lb = P([-pwid / 2, py - phei / 2, 0]);
-          const lit = Math.max(0, maDot(lightDir, [0, 0, 1]));
-          items.push({
-            depth: P([0, py, 0]).d - .001,
-            draw: () => {
-              ctx.globalAlpha = 1; ctx.setLineDash([]);
-              ctx.setTransform(dpr * (rt.x - lt.x), dpr * (rt.y - lt.y), dpr * (lb.x - lt.x), dpr * (lb.y - lt.y), dpr * lt.x, dpr * lt.y);
-              ctx.drawImage(subject, 0, 0, iw, ih, 0, 0, 1, 1);
-              // 受光提亮 / 背光压暗
-              if (lit > 0) {
-                ctx.globalAlpha = Math.min(.5, lit * .5 * ((state.values?.brightness ?? 50) / 60));
-                ctx.fillStyle = tint;
-                ctx.fillRect(0, 0, 1, 1);
-              }
-              ctx.globalAlpha = Math.max(0, (1 - lit) * .34);
-              ctx.fillStyle = '#101018';
-              ctx.fillRect(0, 0, 1, 1);
-              ctx.globalAlpha = 1;
-              ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-            },
-          });
-          // 5. 光锥（光源 → 图片平面，半透明渐亮三角）
-          if (!state.smart) {
-            const a = P([-pwid / 2, py, 0]), b = P([pwid / 2, py, 0]);
-            items.push({
-              depth: (lp.d + a.d + b.d) / 3,
-              draw: () => {
-                ctx.setLineDash([]);
-                const grad = ctx.createLinearGradient(lp.x, lp.y, (a.x + b.x) / 2, (a.y + b.y) / 2);
-                grad.addColorStop(0, 'rgba(255,255,255,.34)');
-                grad.addColorStop(1, 'rgba(255,255,255,.03)');
-                ctx.globalAlpha = 1; ctx.fillStyle = grad;
-                ctx.beginPath(); ctx.moveTo(lp.x, lp.y); ctx.lineTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.closePath(); ctx.fill();
-              },
-            });
+          // Texture each half separately so all four corners follow the perspective projection.
+          for (const upper of [true, false]) {
+            const a = upper ? tl : br, b = upper ? tr : bl, c = upper ? bl : tr;
+            ctx.save();
+            if (!upper) {
+              ctx.beginPath();
+              ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.closePath();
+              ctx.clip();
+            }
+            ctx.transform(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y, a.x, a.y);
+            if (!upper) ctx.transform(-1, 0, 0, -1, 1, 1);
+            ctx.drawImage(subject, 0, 0, 1, 1);
+            ctx.restore();
           }
         }
+        const light = Math.max(main[2], 0) * brightness + Math.max(rim[2], 0) * rimOpacity * .5;
+        // Neutral fill lifts the preview shadows. Colored light modulates the material,
+        // keeping dark hair and dark clothing dark under a saturated lamp.
+        const neutral = Math.min(...color) / 255;
+        const ambient = .43 - .07 * neutral;
+        const direct = (.08 + .14 * neutral) * light;
+        const diffuse = color.map(channel => Math.round(255 * ambient + direct * channel));
+        ctx.globalCompositeOperation = 'multiply';
+        ctx.fillStyle = 'rgb(' + diffuse + ')';
+        ctx.fill(plane);
+        ctx.globalCompositeOperation = 'source-atop';
+        ctx.fillStyle = 'rgba(255,255,255,' + (.12 * Math.min(1, light) * neutral) + ')';
+        ctx.fill(plane);
+        ctx.restore();
+      }
 
-        RELIGHT_POINTS.forEach(p => {
-          if (maDot(p, lightDir) > .999) return;
-          const q = P(p.map(v => v * RL_SPHERE_R * .99));
-          const behind = q.d > 0;
-          items.push({
-            // 远半球：排在球体（depth .999）之后紧贴绘制 → 透出淡点；近半球：按真实深度最后画
-            depth: behind ? RL_SPHERE_R * .998 : q.d - .002,
-            draw: () => {
-              ctx.globalAlpha = behind ? .16 : .45; ctx.fillStyle = '#ffffff'; ctx.setLineDash([]);
-              ctx.beginPath(); ctx.arc(q.x, q.y, 2, 0, Math.PI * 2); ctx.fill();
-            },
-          });
-        });
-
-        items.push({
-          depth: lp.d - .01,
-          draw: () => {
-            const behindLight = lp.d > 0;
-            const r = 9;
-            ctx.setLineDash([]);
-            ctx.globalAlpha = behindLight ? .45 : 1;
-            const grad = ctx.createRadialGradient(lp.x - r * .35, lp.y - r * .45, r * .15, lp.x, lp.y, r);
-            grad.addColorStop(0, '#6a6a6e');
-            grad.addColorStop(.55, '#232326');
-            grad.addColorStop(1, '#0b0b0d');
-            ctx.fillStyle = grad;
-            ctx.beginPath(); ctx.arc(lp.x, lp.y, r, 0, Math.PI * 2); ctx.fill();
-            ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = 1.4;
-            ctx.beginPath(); ctx.arc(lp.x, lp.y, r - .8, Math.PI * 1.02, Math.PI * 1.72); ctx.stroke();
-            ctx.globalAlpha = 1;
-          },
-        });
-        // 7.5 轮廓光点（背后光源：始终在远半球，透过球体画淡蓝光点；可拖动换方位）
-        if (state.values?.rimLight) {
-          const rimDir = RELIGHT_RIM_DIRECTIONS.find(d => d.id === state.rimDir) || RELIGHT_RIM_DIRECTIONS[0];
-          const rp = P(rimDir.v.map(v => v * RL_SPHERE_R * .99));
-          state.rimDot = { x: rp.x, y: rp.y };
-          items.push({
-            depth: RL_SPHERE_R * .998,
-            draw: () => {
-              ctx.setLineDash([]);
-              const halo = ctx.createRadialGradient(rp.x, rp.y, 1, rp.x, rp.y, 11);
-              halo.addColorStop(0, 'rgba(206,224,255,.75)');
-              halo.addColorStop(1, 'rgba(206,224,255,0)');
-              ctx.globalAlpha = 1; ctx.fillStyle = halo;
-              ctx.beginPath(); ctx.arc(rp.x, rp.y, 11, 0, Math.PI * 2); ctx.fill();
-              ctx.fillStyle = '#e6eeff';
-              ctx.beginPath(); ctx.arc(rp.x, rp.y, 3.4, 0, Math.PI * 2); ctx.fill();
-            },
-          });
-        } else {
-          state.rimDot = null;
+      const beam = document.createElement('canvas');
+      beam.width = beam.height = 144;
+      const beamContext = beam.getContext('2d');
+      const beamPixels = beamContext.createImageData(beam.width, beam.height);
+      // Shade both sides of the finite cone along a camera ray. This keeps a smooth volume as
+      // the lamp crosses the silhouette or points directly at the camera.
+      function drawBeam(scene, dir, spread, strength, color) {
+        if (strength < .005) return;
+        const right = maNorm(maCross(Math.abs(dir[1]) > .999 ? [0, 0, 1] : [0, 1, 0], dir));
+        const up = maCross(dir, right);
+        const tip = scene.project(dir);
+        let left = tip.x, top = tip.y, endX = tip.x, endY = tip.y;
+        for (let i = 0; i < 32; i++) {
+          const a = tau * i / 32;
+          const p = scene.project(right.map((v, j) => spread * (v * Math.cos(a) + up[j] * Math.sin(a))));
+          left = Math.min(left, p.x); top = Math.min(top, p.y);
+          endX = Math.max(endX, p.x); endY = Math.max(endY, p.y);
         }
-        items.sort((a, b) => b.depth - a.depth);
-        items.forEach(item => item.draw());
+        left = Math.floor(left) - 1; top = Math.floor(top) - 1;
+        const width = Math.ceil(endX) - left + 1, height = Math.ceil(endY) - top + 1;
+        const scale = Math.min(1.5, beam.width / Math.max(width, height));
+        const cols = Math.max(1, Math.floor(width * scale)), rows = Math.max(1, Math.floor(height * scale));
+        const { r, u, f } = scene.basis;
+        const inward = dir.map(v => -v);
+        const axes = [right, up, inward];
+        const horizontal = axes.map(axis => maDot(axis, r));
+        const vertical = axes.map(axis => maDot(axis, u));
+        const forward = axes.map(axis => maDot(axis, f));
+        const [ox, oy, oh] = forward.map((v, i) => -scene.dist * v + Number(i === 2));
+        const spreadSq = spread * spread;
+        const constant = ox * ox + oy * oy - spreadSq * oh * oh;
+        const pixelX = width / (cols * scene.focal), pixelY = height / (rows * scene.focal);
+        const dbx = ox * horizontal[0] + oy * horizontal[1] - spreadSq * oh * horizontal[2];
+        const dby = ox * vertical[0] + oy * vertical[1] - spreadSq * oh * vertical[2];
+        const pixels = beamPixels.data;
+        for (let y = 0; y < rows; y++) {
+          const v = (scene.center.y - top - (y + .5) * height / rows) / scene.focal;
+          const bx = forward[0] + vertical[0] * v, by = forward[1] + vertical[1] * v, bh = forward[2] + vertical[2] * v;
+          for (let x = 0; x < cols; x++) {
+            const k = 4 * (x + y * beam.width);
+            pixels[k + 3] = 0;
+            const u = (left + (x + .5) * width / cols - scene.center.x) / scene.focal;
+            const dx = bx + horizontal[0] * u, dy = by + horizontal[1] * u, dh = bh + horizontal[2] * u;
+            const a = dx * dx + dy * dy - spreadSq * dh * dh;
+            const b = ox * dx + oy * dy - spreadSq * oh * dh;
+            const discriminant = b * b - a * constant;
+            if (Math.abs(a) < 1e-12) continue;
+            const edgeX = b * dbx - constant * (dx * horizontal[0] + dy * horizontal[1] - spreadSq * dh * horizontal[2]);
+            const edgeY = b * dby - constant * (dx * vertical[0] + dy * vertical[1] - spreadSq * dh * vertical[2]);
+            const footprint = 2 * (Math.abs(edgeX) * pixelX + Math.abs(edgeY) * pixelY);
+            const coverage = Math.min(1, .5 + discriminant / Math.max(1e-12, footprint));
+            if (coverage <= 0) continue;
+            const root = Math.sqrt(Math.max(0, discriminant));
+            let opacity = 0, white = 0;
+            for (let side = -1; side <= 1; side += 2) {
+              const distance = (-b + side * root) / a;
+              const h = oh + distance * dh;
+              if (distance <= 0 || h < 0 || h > 1) continue;
+              const core = Math.abs(Math.atan2(ox + distance * dx, oy + distance * dy)) / Math.PI;
+              const falloff = 1 - h;
+              const alpha = 1.8 * (core ** 4 + core ** .8) * falloff ** 2.5 * strength;
+              opacity += alpha;
+              white += alpha * .8 * falloff ** 8;
+            }
+            if (!opacity) continue;
+            const alpha = Math.min(1, opacity);
+            for (let c = 0; c < 3; c++) {
+              const energy = color[c] * opacity + (255 - color[c]) * white;
+              pixels[k + c] = energy / alpha;
+            }
+            pixels[k + 3] = Math.round(255 * alpha * coverage);
+          }
+        }
+        beamContext.putImageData(beamPixels, 0, 0, 0, 0, cols, rows);
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.drawImage(beam, 0, 0, cols, rows, left, top, width, height);
+        ctx.restore();
+      }
+
+      // Shade a small sphere from its inward-facing light. Its crescent turns with the light in 3D.
+      const bulb = document.createElement('canvas');
+      bulb.width = bulb.height = 40;
+      const bulbContext = bulb.getContext('2d');
+      const bulbPixels = bulbContext.createImageData(bulb.width, bulb.height);
+      const normals = [];
+      for (let y = 0; y < bulb.height; y++) {
+        for (let x = 0; x < bulb.width; x++) {
+          const nx = (x + .5 - 20) / 19, ny = (19.5 - y) / 19;
+          const rr = nx * nx + ny * ny;
+          if (rr > 1.055) continue;
+          const nz = Math.sqrt(Math.max(0, 1 - rr));
+          const index = 4 * (x + y * bulb.width);
+          bulbPixels.data[index + 3] = Math.round(255 * Math.min(1, Math.max(0, (1.027 - Math.sqrt(rr)) * 19)));
+          normals.push([index, nx, ny, nz, 1.5 * (1 - nz) ** 3]);
+        }
+      }
+      function drawBulb(scene, dir, size, color, opacity) {
+        const p = scene.project(dir);
+        const eyeDir = maNorm(scene.basis.f.map((v, j) => -v * scene.dist - dir[j]));
+        const right = maNorm(maCross([0, 1, 0], eyeDir)), up = maCross(eyeDir, right);
+        const lx = -maDot(dir, right), ly = -maDot(dir, up), lz = -maDot(dir, eyeDir);
+        const pixels = bulbPixels.data;
+        for (const [index, x, y, z, edge] of normals) {
+          const dot = lx * x + ly * y + lz * z;
+          const lit = Math.max(0, dot);
+          const diffuse = 1.5 * lit ** 1.5 + edge * Math.max(0, dot + .5);
+          const specular = 2.55 + 127.5 * lit ** 6;
+          for (let c = 0; c < 3; c++) pixels[index + c] = color[c] * diffuse + specular;
+        }
+        bulbContext.putImageData(bulbPixels, 0, 0);
+        const radius = size * scene.focal / p.d * 20 / 19;
+        ctx.globalAlpha = opacity;
+        ctx.drawImage(bulb, p.x - radius, p.y - radius, 2 * radius, 2 * radius);
         ctx.globalAlpha = 1;
       }
-      return { setImage, render, basisFor };
+
+      function render(state) {
+        const w = canvas.clientWidth, h = canvas.clientHeight;
+        if (!ctx || !w || !h) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const width = Math.round(w * dpr), height = Math.round(h * dpr);
+        if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+        ctx.setTransform(width / w, 0, 0, height / h, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        const scene = relightProjection(canvas, state.cameraPosition);
+        const { project, focal, dist } = scene;
+        const main = state.displayMain, rim = state.displayRim;
+        const intensity = state.displayBrightness / 100, rimOpacity = state.rimOpacity;
+        const color = state.displayLinearColor;
+        const levels = 16;
+        const linePaths = [[], []];
+        const illumination = (v, exponent) => Math.max(0, maDot(v, main)) ** exponent * intensity +
+          Math.max(0, maDot(v, rim)) ** exponent * rimOpacity;
+        for (const ring of grid) {
+          const points = ring.map(project);
+          for (let i = 0; i < ring.length; i++) {
+            const a = points[i], b = points[(i + 1) % ring.length];
+            const paths = linePaths[Number((a.d + b.d) / 2 < dist)];
+            const level = Math.round(Math.min(1, illumination(ring[i], 6)) * levels);
+            const path = paths[level] || (paths[level] = new Path2D());
+            path.moveTo(a.x, a.y); path.lineTo(b.x, b.y);
+          }
+        }
+        drawShell(scene);
+        const lamps = [
+          { dir: main, spread: 2.5 / 6, size: (.4 / 6) * (1 + .3 * (state.pulse || 0)), intensity, opacity: 1 },
+          { dir: rim, spread: 2 / 6, size: .3 / 6, intensity: rimOpacity, opacity: rimOpacity }
+        ].filter(lamp => lamp.opacity > .005).sort((a, b) => project(b.dir).d - project(a.dir).d);
+        for (const near of [0, 1]) {
+          if (near) drawSubject(project, main, intensity, rim, rimOpacity, color);
+          ctx.lineWidth = .75;
+          linePaths[near].forEach((path, i) => {
+            const light = i / levels;
+            const tint = color.map(c => Math.round(115 + (c - 115) * light * .5));
+            ctx.strokeStyle = 'rgba(' + tint + ',' + (.06 + .9 * light) + ')';
+            ctx.stroke(path);
+          });
+          for (const v of RELIGHT_POINTS) {
+            const q = project(v);
+            if (Number(q.d < dist) !== near) continue;
+            const light = Math.min(1, illumination(v, 4));
+            const tint = color.map(c => Math.round(115 + (c - 115) * light));
+            circle(q.x, q.y, focal / q.d * (.1 / 6), 'rgba(' + tint + ',' + Math.min(1, .12 + light) + ')');
+          }
+          for (const lamp of lamps) {
+            if (Number(project(lamp.dir).d < dist) !== near) continue;
+            drawBeam(scene, lamp.dir, lamp.spread, lamp.intensity, color);
+            drawBulb(scene, lamp.dir, lamp.size, color, lamp.opacity);
+          }
+        }
+      }
+      return { setImage, render };
     }
-    // 把视窗内屏幕点反投影到光源球面（正交投影 + 球面求交），供拖动光源。
-    // side=-1 取近侧交点（主光源在前半球，默认）；side=+1 取远侧交点（轮廓光在后半球）。
-    function relightScreenToLight(sx, sy, basis, side = -1) {
-      const ox = sx / RL_SCALE, oy = -sy / RL_SCALE;
-      const u = [
-        basis.r[0] * ox + basis.u[0] * oy,
-        basis.r[1] * ox + basis.u[1] * oy,
-        basis.r[2] * ox + basis.u[2] * oy,
-      ];
-      const u2 = maDot(u, u), R2 = RL_SPHERE_R * RL_SPHERE_R;
-      if (u2 >= R2) return maNorm(u);
-      const t = side * Math.sqrt(R2 - u2);
-      return maNorm([u[0] + basis.f[0] * t, u[1] + basis.f[1] * t, u[2] + basis.f[2] * t]);
-    }
-    // ===== 弹层：DOM 单例 + 状态 =====
-    var relightSession = null;   // { node, viewMode, values:{direction,brightness,lightColor,rimLight}, rimDir, rimDot,
-                                 //   sceneActive, brightnessActive, colorActive, smart, prompt, refImage, refLoading,
-                                 //   colorPopOpen, cpHue, renderer, basis, drag }
+    var relightSession = null;
     function ensureRelightEditor() {
       let layer = $('#relightEditor');
       if (layer) return layer;
@@ -7761,14 +8584,21 @@ return {box:null,refresh(){},dispose(){}};
         </div>
         <footer class="relight__footer">
           <button type="button" class="relight__reset" data-rl-reset><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M3.6 12a8.4 8.4 0 1 0 2.6-6.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M3 4.6V10h5.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>重置参数</span></button>
-          <button type="button" class="relight__submit" data-rl-apply><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>应用打光</span></button>
+          <label class="relight__model"><span>生图模型</span><select data-rl-model></select></label>
+          <button type="button" class="relight__submit" aria-label="生成打光图片" title="生成打光图片" data-rl-apply><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
         </footer>`;
-      stage.appendChild(layer);
+      $('#canvasWrap').appendChild(layer);
       bindRelightEditor(layer);
       return layer;
     }
     function bindRelightEditor(layer) {
       layer.addEventListener('pointerdown', event => event.stopPropagation());
+      const modelSelect = layer.querySelector('[data-rl-model]');
+      modelSelect.addEventListener('change', () => {
+        if (!relightSession) return;
+        relightSession.modelId = modelSelect.value;
+        syncRelightEditor();
+      });
       // 取色弹层的「点外面关闭」：capture 阶段先于面板的 stopPropagation 处理
       document.addEventListener('pointerdown', event => {
         if (!relightSession?.colorPopOpen) return;
@@ -7785,7 +8615,7 @@ return {box:null,refresh(){},dispose(){}};
             relightSession.values.direction = dir.id;
             relightSession.sceneActive = true;
 
-            if (relightIsBackDir(relightSession.values.direction)) relightSession.values.rimLight = false;
+            if (relightIsBackDir(dir.id)) relightSession.values.rimLight = false;
             syncRelightEditor();
           }
           return;
@@ -7811,7 +8641,7 @@ return {box:null,refresh(){},dispose(){}};
         const presetBtn = event.target.closest('[data-rl-preset]');
         if (presetBtn) { relightApplyPreset(presetBtn.dataset.rlPreset); return; }
         if (event.target.closest('[data-rl-color-trigger]')) { relightToggleColorPop(); return; }
-        if (event.target.closest('[data-rl-ref-remove]')) { relightSession.refImage = null; syncRelightEditor(); return; }
+        if (event.target.closest('[data-rl-ref-remove]')) { relightSession.refRequest = null; relightSession.refLoading = false; relightSession.refImage = null; syncRelightEditor(); return; }
         if (event.target.closest('[data-rl-ref-add]')) { layer.querySelector('[data-rl-ref-file]')?.click(); return; }
       });
 
@@ -7848,8 +8678,18 @@ return {box:null,refresh(){},dispose(){}};
       const refFile = layer.querySelector('[data-rl-ref-file]');
       const readRefFile = file => {
         if (!relightSession || !file || !file.type.startsWith('image/')) return;
+        const session = relightSession;
         const reader = new FileReader();
-        reader.onload = () => { if (relightSession) { relightSession.refImage = String(reader.result); syncRelightEditor(); } };
+        session.refRequest = reader;
+        session.refLoading = true;
+        syncRelightEditor();
+        reader.onloadend = () => {
+          if (session !== relightSession || session.refRequest !== reader) return;
+          session.refLoading = false;
+          if (reader.result) session.refImage = String(reader.result);
+          else showToast('打光参考图读取失败', '×');
+          syncRelightEditor();
+        };
         reader.readAsDataURL(file);
       };
       refFile.addEventListener('change', () => { readRefFile(refFile.files?.[0]); refFile.value = ''; });
@@ -7861,41 +8701,78 @@ return {box:null,refresh(){},dispose(){}};
         refZone.querySelector('[data-rl-ref-add]')?.classList.remove('is-dragover');
         readRefFile(event.dataTransfer?.files?.[0]);
       });
-      // 拖动光源：轮廓光开启时优先命中轮廓光点（拖背后光源）；否则拖主光源。
-      // 命中信息在渲染时记到 session.rimDot（画布内屏幕坐标）。
       const orb = layer.querySelector('.relight__orb');
+      const canvas = orb.querySelector('canvas');
+      function pick(event, session) {
+        const eye = session.cameraPosition;
+        const ray = relightProjection(canvas, eye).pointerRay(event);
+        const distance = relightSphereHit(eye, ray, [0, 0, 0], 1);
+        // When a captured pointer leaves the silhouette, continue along its tangent.
+        const t = distance ?? Math.max(0, -maDot(eye, ray));
+        const surface = relightAngles(maNorm(eye.map((value, i) => value + t * ray[i])));
+        let lamp = null;
+        if (distance !== null) {
+          if (relightSphereHit(eye, ray, session.displayMain, .4 / 6 * (1 + .3 * session.pulse)) !== null) lamp = 'main';
+          else if (session.values.rimLight && relightSphereHit(eye, ray, session.displayRim, .3 / 6) !== null) lamp = 'rim';
+        }
+        return { inside: distance !== null, surface, lamp };
+      }
+      function hover(session, hit) {
+        orb.style.cursor = session.drag ? 'grabbing' : hit?.inside ? 'grab' : '';
+      }
       orb.addEventListener('pointerdown', event => {
         const session = relightSession;
-        if (!session) return;
+        if (!session || session.drag || event.button !== 0 || !event.isPrimary) return;
+        const hit = pick(event, session);
+        if (!hit.inside) return;
         event.stopPropagation();
         event.preventDefault();
-        let target = 'main';
-        if (session.values.rimLight && session.rimDot) {
-          const rect = orb.querySelector('.relight__canvas').getBoundingClientRect();
-          if (Math.hypot(event.clientX - rect.left - session.rimDot.x, event.clientY - rect.top - session.rimDot.y) <= 16) target = 'rim';
-        }
-        session.drag = { pointerId: event.pointerId, target };
-        try { orb.setPointerCapture?.(event.pointerId); } catch { /* 合成事件忽略 */ }
-        orb.style.cursor = 'grabbing';
-        relightDragTo(event);
+        const target = hit.lamp || 'main';
+        const angles = relightAngles(target === 'rim' ? session.displayRim : session.displayMain);
+        session.drag = { pointerId: event.pointerId, target, previous: hit.surface, ...angles };
+        if (hit.lamp === 'main') session.pulse = 1;
+        orb.setPointerCapture(event.pointerId);
+        hover(session, hit);
+        requestRelightFrame(session);
       });
       orb.addEventListener('pointermove', event => {
         const session = relightSession;
-        if (!session?.drag || session.drag.pointerId !== event.pointerId) return;
+        if (!session || !event.isPrimary) return;
+        const drag = session.drag;
+        if (drag && drag.pointerId !== event.pointerId) return;
+        const hit = pick(event, session);
+        if (!drag) { hover(session, hit); return; }
         event.stopPropagation();
-        relightDragTo(event);
+        drag.az = relightWrap(drag.az + relightWrap(hit.surface.az - drag.previous.az));
+        if (drag.target === 'rim' && drag.az > 0) drag.az = drag.az <= Math.PI / 2 ? 0 : Math.PI;
+        drag.el = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, drag.el + hit.surface.el - drag.previous.el));
+        drag.previous = hit.surface;
+        const direction = relightVector(drag.az, drag.el);
+        if (drag.target === 'rim') session.displayRim = direction;
+        else session.displayMain = direction;
+        requestRelightFrame(session);
       });
-      const endDrag = event => {
+      function endDrag(event) {
         const session = relightSession;
         if (!session?.drag || session.drag.pointerId !== event.pointerId) return;
+        const rim = session.drag.target === 'rim';
+        if (event.type === 'pointerup') {
+          if (rim) session.rimDir = relightDirectionId(session.displayRim, true);
+          else {
+            session.values.direction = relightDirectionId(session.displayMain);
+            if (relightIsBackDir(session.values.direction)) session.values.rimLight = false;
+          }
+          session.sceneActive = true;
+        }
         session.drag = null;
-        try { if (orb.hasPointerCapture?.(event.pointerId)) orb.releasePointerCapture(event.pointerId); } catch { /* 同上 */ }
-        orb.style.cursor = '';
-      };
+        if (orb.hasPointerCapture(event.pointerId)) orb.releasePointerCapture(event.pointerId);
+        hover(session, event.type === 'pointerup' && event.pointerType === 'mouse' ? pick(event, session) : null);
+        syncRelightEditor();
+      }
       orb.addEventListener('pointerup', endDrag);
       orb.addEventListener('pointercancel', endDrag);
-      orb.addEventListener('pointerover', () => { if (relightSession && !relightSession.drag) orb.style.cursor = 'grab'; });
-      orb.addEventListener('pointerout', () => { if (!relightSession?.drag) orb.style.cursor = ''; });
+      orb.addEventListener('lostpointercapture', endDrag);
+      orb.addEventListener('pointerleave', () => { if (relightSession && !relightSession.drag) hover(relightSession, null); });
     }
     // 取色弹层（单例，挂在控制列内）：SV 色块 + 色相条 + hex 输入；任何改色都会激活「颜色」组
     function ensureRelightColorPop(layer) {
@@ -7942,6 +8819,8 @@ return {box:null,refresh(){},dispose(){}};
         const raw = hexInput.value.trim().replace(/^#/, '');
         if (/^[0-9a-fA-F]{6}$/.test(raw)) {
           session.values.lightColor = '#' + raw.toUpperCase();
+          const hsv = relightHexToHsv(session.values.lightColor);
+          if (hsv.s > 0) session.cpHue = hsv.h;
           session.colorActive = true;
         }
         syncRelightEditor();
@@ -7984,43 +8863,89 @@ return {box:null,refresh(){},dispose(){}};
       session.sceneActive = !!preset.values.direction;
       session.brightnessActive = preset.values.brightness !== undefined;
       session.colorActive = preset.values.lightColor !== undefined;
+      const request = session.refRequest = Symbol();
+      session.refLoading = !!preset.referenceImage;
       if (preset.referenceImage) {
-        session.refLoading = true;
-        fetch(preset.referenceImage).then(r => r.blob()).then(b => new Promise((res, rej) => {
+        fetch(preset.referenceImage).then(r => {
+          if (!r.ok) throw new Error('无法读取预设参考图');
+          return r.blob();
+        }).then(b => new Promise((res, rej) => {
           const fr = new FileReader();
           fr.onload = () => res(String(fr.result));
           fr.onerror = rej;
           fr.readAsDataURL(b);
         })).then(data => {
-          if (relightSession === session) { session.refImage = data; session.refLoading = false; syncRelightEditor(); }
+          if (relightSession === session && session.refRequest === request) { session.refImage = data; session.refLoading = false; syncRelightEditor(); }
         }).catch(() => {
-          if (relightSession === session) { session.refLoading = false; syncRelightEditor(); }
+          if (relightSession === session && session.refRequest === request) { session.refLoading = false; showToast('打光参考图读取失败', '×'); syncRelightEditor(); }
         });
       }
       syncRelightEditor();
     }
-    function relightDragTo(event) {
-      const session = relightSession;
-      if (!session?.basis) return;
-      const canvas = $('#relightEditor .relight__canvas');
-      const rect = canvas.getBoundingClientRect();
-      const sx = event.clientX - (rect.left + rect.width / 2);
-      const sy = event.clientY - (rect.top + rect.height / 2 + 6);
-      if (session.drag?.target === 'rim') {
-        // 轮廓光：取远侧球面交点，只在 9 个后半球方位里吸附
-        const v = relightScreenToLight(sx, sy, session.basis, 1);
-        let best = RELIGHT_RIM_DIRECTIONS[0], bd = -2;
-        for (const d of RELIGHT_RIM_DIRECTIONS) { const k = maDot(d.v, v); if (k > bd) { bd = k; best = d; } }
-        session.rimDir = best.id;
-        session.sceneActive = true;
-      } else {
-        const snapped = relightSnapPoint(relightScreenToLight(sx, sy, session.basis, -1));
-        session.values.direction = relightDirectionId(snapped);
-        session.sceneActive = true;
-
-        if (relightIsBackDir(session.values.direction)) session.values.rimLight = false;
+    function requestRelightFrame(session) {
+      if (session !== relightSession || session.frame != null) return;
+      session.frame = requestAnimationFrame(now => {
+        session.frame = null;
+        if (session !== relightSession) return;
+        const dt = session.lastFrame == null ? 1 / 60 : (now - session.lastFrame) / 1000;
+        const rate = Math.min(1, 8 * dt);
+        let moving = false;
+        function advance(start, delta, tolerance = .0003, fraction = rate) {
+          if (Math.abs(delta) <= tolerance || fraction >= 1) return start + delta;
+          moving = true;
+          return start + fraction * delta;
+        }
+        function turn(current, goal) {
+          const from = relightAngles(current, relightAngles(goal).az);
+          const to = relightAngles(goal, from.az);
+          const az = advance(from.az, relightWrap(to.az - from.az));
+          const el = advance(from.el, to.el - from.el);
+          return relightVector(az, el);
+        }
+        if (session.drag?.target !== 'main') session.displayMain = turn(session.displayMain, RELIGHT_DIR_IDS[session.values.direction]);
+        if (session.drag?.target !== 'rim') session.displayRim = turn(session.displayRim, RELIGHT_DIR_IDS[session.rimDir]);
+        const camera = RELIGHT_CAMERA[session.viewMode];
+        session.cameraPosition = session.cameraPosition.map((v, i) => advance(v, camera[i] - v));
+        session.rimOpacity = advance(session.rimOpacity, Number(session.values.rimLight) - session.rimOpacity);
+        session.displayBrightness = advance(session.displayBrightness, session.values.brightness - session.displayBrightness, .03);
+        const rgb = relightLinearRgb(session.values.lightColor);
+        session.displayLinearColor = session.displayLinearColor.map((v, i) => advance(v, rgb[i] - v, .1));
+        session.pulse = advance(session.pulse, -session.pulse, .001, 1 - Math.pow(.88, dt * 60));
+        session.renderer.render(session);
+        session.lastFrame = moving ? now : null;
+        if (moving) requestRelightFrame(session);
+      });
+    }
+    function syncRelightModelPicker(layer, session) {
+      const select = layer.querySelector('[data-rl-model]');
+      const models = state.t2iModels;
+      const refCount = session.smart && session.refImage ? 2 : 1;
+      if (session.modelRegistry !== models || session.modelRefCount !== refCount) {
+        session.modelRegistry = models;
+        session.modelRefCount = refCount;
+        const compatible = (models || []).filter(model => {
+          const limits = model.imageReferences || {};
+          return refCount >= (limits.min ?? 0) && refCount <= (limits.max ?? Infinity);
+        });
+        if (!session.modelId && compatible.length) {
+          session.modelId = (compatible.find(model => model.id === session.node.dataset.modelId)
+            || compatible.find(model => model.id === t2iModelId()) || compatible[0]).id;
+        }
+        const options = compatible.map(model => new Option([model.name || model.model, model.provider].filter(Boolean).join(' · '), model.id));
+        if (!compatible.some(model => model.id === session.modelId)) {
+          const hint = !models?.length ? '暂无可用生图模型' : compatible.length ? '请重新选择生图模型' : '暂无支持 ' + refCount + ' 张参考图的模型';
+          const placeholder = new Option(hint, '');
+          placeholder.disabled = true;
+          options.unshift(placeholder);
+        }
+        select.replaceChildren(...options);
+        select.disabled = compatible.length === 0;
       }
-      syncRelightEditor();
+      select.value = session.modelId;
+      if (select.selectedIndex < 0) select.value = '';
+      select.title = select.value ? select.selectedOptions[0].textContent
+        : select.disabled ? '请在偏好设置的供应商设置中启用支持 ' + refCount + ' 张参考图的生图模型' : '原模型已停用或不支持当前参考图数量，请重新选择';
+      return !!select.value;
     }
     function syncRelightEditor() {
       const layer = $('#relightEditor');
@@ -8034,6 +8959,7 @@ return {box:null,refresh(){},dispose(){}};
       smartSwitch?.classList.toggle('is-on', session.smart);
       smartSwitch?.setAttribute('aria-checked', String(session.smart));
       layer.classList.toggle('is-smart', session.smart);
+      positionRelightEditor();
       const smartPanel = layer.querySelector('[data-rl-smart-panel]');
       if (smartPanel) smartPanel.hidden = !session.smart;
       // 轮廓光（主光源在后半球时禁用）
@@ -8058,7 +8984,6 @@ return {box:null,refresh(){},dispose(){}};
       colorTrigger?.classList.toggle('is-active', session.colorActive);
       layer.querySelector('[data-rl-field="color"]')?.classList.toggle('is-active', session.colorActive);
       // 方位按钮激活态：与当前方向 id 一致时
-      const dirId = relightDirectionId(RELIGHT_DIR_IDS[values.direction] || RELIGHT_FRONT);
       layer.querySelectorAll('[data-rl-dir]').forEach(btn => {
         btn.classList.toggle('is-active', btn.dataset.rlDir === values.direction);
       });
@@ -8071,9 +8996,10 @@ return {box:null,refresh(){},dispose(){}};
       layer.querySelector('[data-rl-ref-preview]')?.toggleAttribute('hidden', !session.refImage);
 
       const canApply = session.sceneActive || session.brightnessActive || session.colorActive
-        || values.rimLight || (session.prompt || '').trim() || !!session.refImage;
+        || values.rimLight || (session.smart && ((session.prompt || '').trim() || !!session.refImage));
       const applyBtn = layer.querySelector('[data-rl-apply]');
-      if (applyBtn) applyBtn.disabled = !canApply;
+      const hasModel = syncRelightModelPicker(layer, session);
+      if (applyBtn) applyBtn.disabled = !hasModel || !canApply || session.submitting || (session.smart && session.refLoading);
 
       layer.querySelector('[data-rl-stage]')?.classList.toggle('is-inactive', !session.sceneActive);
       // 取色弹层
@@ -8093,12 +9019,7 @@ return {box:null,refresh(){},dispose(){}};
           if (document.activeElement !== hueInput) hueInput.value = String(hue);
         }
       }
-      // 渲染所需视图基
-      const from = session.viewMode === 'front' ? [0, .8, 7] : [4.2, 2.8, 5.6];
-      const f = maNorm([-from[0], -from[1], -from[2]]);
-      const r = maNorm(maCross(f, [0, 1, 0]));
-      session.basis = { f, r, u: maCross(r, f) };
-      session.renderer?.render(session);
+      requestRelightFrame(session);
     }
     function resetRelightEditor() {
       const session = relightSession;
@@ -8106,12 +9027,13 @@ return {box:null,refresh(){},dispose(){}};
       session.viewMode = 'perspective';
       session.values = { ...RELIGHT_DEFAULT_VALUES };
       session.rimDir = 'back';
-      session.rimDot = null;
       session.sceneActive = false;
       session.brightnessActive = false;
       session.colorActive = false;
       session.prompt = '';
       session.refImage = null;
+      session.refRequest = null;
+      session.refLoading = false;
       relightToggleColorPop(false);
       syncRelightEditor();
     }
@@ -8120,35 +9042,7 @@ return {box:null,refresh(){},dispose(){}};
       if (!layer || layer.hidden) return;
       const node = relightSession?.node;
       if (!node || !document.contains(node) || !node.offsetParent || !node.classList.contains('selected')) { closeRelightEditor(); return; }
-      const left = parseFloat(node.style.left) || 0;
-      const top = parseFloat(node.style.top) || 0;
-      const width = node.offsetWidth || 270;
-      const height = node.offsetHeight || 300;
-      const z = state.zoom || 1;
-      const wrap = $('#canvasWrap');
-      if (!wrap) { layer.style.left = `${left + width / 2}px`; layer.style.top = `${top + height + 10 * inverseCanvasZoom()}px`; return; }
-      const wrapRect = wrap.getBoundingClientRect();
-      const nodeRect = node.getBoundingClientRect();
-      // 面板不吃画布缩放（inverse-zoom 抵消），屏幕尺寸恒定
-      const panelW = layer.offsetWidth || 640;
-      const panelH = layer.offsetHeight || 586;
-      // 期望：贴节点下方、水平居中于节点（屏幕坐标，wrap 内）
-      const desiredCenterX = nodeRect.left - wrapRect.left + nodeRect.width / 2;
-      const desiredTop = nodeRect.bottom - wrapRect.top + 10;
-      // 水平夹取：面板完整落在画布内
-      const halfW = panelW / 2;
-      const centerX = Math.max(8 + halfW, Math.min(wrapRect.width - 8 - halfW, desiredCenterX));
-      // 竖直夹取：先试节点下方，放不下试节点上方，再放不下贴画布底
-      let screenTop = desiredTop;
-      if (desiredTop + panelH > wrapRect.height - 8) {
-        const above = nodeRect.top - wrapRect.top - 10 - panelH;
-        screenTop = above >= 8 ? above : Math.max(8, wrapRect.height - 8 - panelH);
-      }
-      // 屏幕位移 → stage 位移（×zoom，与 positionDockToNode 同一套换算）
-      const stageLeft = left + width / 2 + (centerX - desiredCenterX) * z;
-      const stageTop = top + height + 10 * inverseCanvasZoom() + (screenTop - desiredTop) * z;
-      layer.style.left = `${stageLeft}px`;
-      layer.style.top = `${stageTop}px`;
+      positionImageEditor(layer, node);
     }
     function onRelightEditorKey(event) {
       if (event.key !== 'Escape') return;
@@ -8160,8 +9054,13 @@ return {box:null,refresh(){},dispose(){}};
     }
     function closeRelightEditor() {
       const layer = $('#relightEditor');
-      if (layer) layer.hidden = true;
+      const session = relightSession;
+      if (session?.frame != null) cancelAnimationFrame(session.frame);
       relightSession = null;
+      const orb = layer?.querySelector('.relight__orb');
+      if (session?.drag && orb?.hasPointerCapture(session.drag.pointerId)) orb.releasePointerCapture(session.drag.pointerId);
+      if (orb) orb.style.cursor = '';
+      if (layer) layer.hidden = true;
       document.removeEventListener('keydown', onRelightEditorKey, true);
       // 底栏让位结束：节点若仍处于选中态，这里会把底栏贴回节点下方。
       positionDockToNode();
@@ -8173,14 +9072,16 @@ return {box:null,refresh(){},dispose(){}};
       // 若底栏处于「放大编辑」态（fixed 居中、z-index 901），先还原成贴卡态再让位。
       if (isDockExpanded()) setDockExpanded(false);
       relightSession = {
-        node, viewMode: 'perspective',
+        node, source, modelId: '', submitting: false, viewMode: 'perspective',
         values: { ...RELIGHT_DEFAULT_VALUES },
-        rimDir: 'back', rimDot: null,
+        rimDir: 'back', rimOpacity: 0,
         sceneActive: false, brightnessActive: false, colorActive: false,
         smart: (() => { try { return localStorage.getItem('light-editor-smart-mode') === '1'; } catch { return false; } })(),
         prompt: '', refImage: null, refLoading: false,
         colorPopOpen: false, cpHue: 0,
-        renderer, basis: null, drag: null,
+        renderer, drag: null, pulse: 0, frame: null, lastFrame: null,
+        cameraPosition: RELIGHT_CAMERA.perspective, displayMain: RELIGHT_FRONT, displayRim: RELIGHT_DIR_IDS.back,
+        displayBrightness: RELIGHT_DEFAULT_VALUES.brightness, displayLinearColor: [255, 255, 255],
       };
       layer.hidden = false;
       document.addEventListener('keydown', onRelightEditorKey, true);
@@ -8188,6 +9089,7 @@ return {box:null,refresh(){},dispose(){}};
       // ★ 会话已就位，立刻收起底栏，不等下一次 syncNodeOverlays。
       positionDockToNode();
       syncRelightEditor();
+      void loadI2tModels();
       const image = new Image();
       image.onload = () => {
         if (relightSession?.renderer === renderer) {
@@ -8202,10 +9104,23 @@ return {box:null,refresh(){},dispose(){}};
     async function applyRelight() {
       const session = relightSession;
       const node = session?.node;
-      if (!node || !document.contains(node)) return;
+      if (!node || !document.contains(node) || session.submitting) return;
+      const layer = $('#relightEditor');
+      const applyBtn = layer.querySelector('[data-rl-apply]');
+      if (applyBtn.disabled) return;
+      session.submitting = true;
+      applyBtn.disabled = true;
+      const requestedModelId = session.modelId;
+      try {
+        await loadI2tModels();
+      } finally {
+        session.submitting = false;
+        if (relightSession === session) syncRelightEditor();
+      }
+      if (relightSession !== session || applyBtn.disabled || session.modelId !== requestedModelId) return;
       const values = session.values;
-      const promptText = (session.prompt || '').trim();
-      const refImage = session.refImage;
+      const promptText = session.smart ? (session.prompt || '').trim() : '';
+      const refImage = session.smart ? session.refImage : null;
 
       if (!(session.sceneActive || session.brightnessActive || session.colorActive
         || values.rimLight || promptText || refImage)) return;
@@ -8213,8 +9128,7 @@ return {box:null,refresh(){},dispose(){}};
       if (session.sceneActive) {
         parts.push(`主光源位于${relightDirectionName(RELIGHT_DIR_IDS[values.direction] || RELIGHT_FRONT)}`);
         if (values.rimLight) {
-          const rimDirDef = RELIGHT_RIM_DIRECTIONS.find(d => d.id === session.rimDir) || RELIGHT_RIM_DIRECTIONS[0];
-          parts.push(`开启轮廓光：背后光源位于${relightDirectionName(rimDirDef.v)}，勾勒主体边缘，增强主体与背景分离感`);
+          parts.push(`开启轮廓光：背后光源位于${relightDirectionName(RELIGHT_DIR_IDS[session.rimDir])}，勾勒主体边缘，增强主体与背景分离感`);
         }
       }
       if (session.brightnessActive) {
@@ -8235,7 +9149,7 @@ return {box:null,refresh(){},dispose(){}};
         silent: true,
       });
       if (!newNode) return showToast('画布放不下新节点', '×');
-      if (node.dataset.modelId) newNode.dataset.modelId = node.dataset.modelId;
+      newNode.dataset.modelId = requestedModelId;
       // 打光参考图 → 独立参考节点（第二上游），带图并连线
       let refNode = null;
       if (refImage) {
@@ -8257,13 +9171,23 @@ return {box:null,refresh(){},dispose(){}};
         const sourcePort = node.querySelector('.port-right');
         const targetPort = newNode.querySelector('.port-left');
         connected = !!(sourcePort && targetPort && window.CanvasFlowConnections?.connect?.(sourcePort, targetPort));
+        let referencesReady = connected;
         if (refNode && document.contains(refNode)) {
           const refPort = refNode.querySelector('.port-right');
           const refTarget = newNode.querySelector('.port-left');
-          connected = !!(refPort && refTarget && window.CanvasFlowConnections?.connect?.(refPort, refTarget)) || connected;
+          referencesReady = !!(refPort && refTarget && window.CanvasFlowConnections?.connect?.(refPort, refTarget)) && connected;
         }
         scheduleSave();
-        showToast(connected ? `已创建「${title}」节点并连线` : `已创建「${title}」节点，可手动连线`, '☀');
+        if (!referencesReady || (refImage && !refNode)) return showToast('请连接参考图片后再生成', '☀');
+        selectNode(newNode);
+        const localSource = nodeImageHandles(node).previewMedia;
+        const referenceOverride = [localSource?.startsWith('/media/') ? localSource : session.source];
+        if (refImage) {
+          const localRef = nodeImageHandles(refNode).previewMedia;
+          referenceOverride.push(localRef?.startsWith('/media/') ? localRef : refImage);
+        }
+        void generateImage(newNode, { modelId: requestedModelId, useModelDefaults: true, referenceOverride,
+          promptOverride: prompt, autoMode: 'image-to-image', single: true });
       }));
     }
     // 打光：toggle 打开 / 关闭打光面板（有图才可点，与多角度同一入口语义）。
@@ -8377,7 +9301,7 @@ return {box:null,refresh(){},dispose(){}};
       const h = menu.offsetHeight;
       const MARGIN = 8;   // 视口边距
       const GAP = 4;      
-      let left = r.left + r.width / 2 - w / 2;
+      let left = menu.classList.contains('image-replace-menu') ? r.right - w : r.left + r.width / 2 - w / 2;
       left = Math.max(MARGIN, Math.min(window.innerWidth - w - MARGIN, left));
       let top = r.bottom + GAP;
       if (top + h > window.innerHeight - MARGIN) top = Math.max(MARGIN, r.top - GAP - h);
@@ -9194,6 +10118,87 @@ return {box:null,refresh(){},dispose(){}};
       showToast('已添加到素材库（素材管理中查看）', '＋');
       openView('assets');
     }
+    const TEXT_IMAGE_OPTIONS = [
+      { label: '生成角色图', icon: 'emotion', instruction: '基于我的输入，为主要角色生成角色图。' },
+      { label: '生成场景图', icon: 'cinematic', instruction: '基于我的输入，为每个主要场景生成场景图。' },
+      { label: '生成道具图', icon: 'product', instruction: '基于我的输入，为关键道具生成道具图。' },
+    ];
+
+    function closeQuickActionMenu() {
+      if (!quickActionMenu) return;
+      const { menu, anchor, listeners } = quickActionMenu;
+      listeners.abort();
+      menu.remove();
+      anchor.setAttribute('aria-expanded', 'false');
+      anchor.classList.remove('is-open');
+      quickActionMenu = null;
+    }
+
+    function toggleQuickActionMenu(node, anchor, title, options, onSelect, className = 'nine-grid-menu') {
+      if (quickActionMenu) { closeQuickActionMenu(); return; }
+      const menu = document.createElement('div');
+      menu.className = `${className} nodrag nowheel nopan`;
+      menu.setAttribute('role', 'menu');
+      menu.setAttribute('aria-label', title);
+      for (const option of options) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'nine-grid-menu__item';
+        button.setAttribute('role', 'menuitem');
+        button.innerHTML = `<span class="nine-grid-menu__icon" aria-hidden="true">${TB_ICON[option.icon] || PALETTE_ICONS[option.icon]}</span>`;
+        button.append(option.label);
+        button.addEventListener('click', () => {
+          closeQuickActionMenu();
+          if (singleSelectedNode() === node && node.isConnected) onSelect(node, option);
+        });
+        menu.append(button);
+      }
+      const listeners = new AbortController();
+      quickActionMenu = { menu, node, anchor, listeners };
+      document.body.append(menu);
+      anchor.setAttribute('aria-expanded', 'true');
+      anchor.classList.add('is-open');
+      positionNineGridMenu(menu, anchor);
+      menu.firstElementChild.focus({preventScroll:true});
+      document.addEventListener('pointerdown', event => {
+        if (!menu.contains(event.target) && !anchor.contains(event.target)) closeQuickActionMenu();
+      }, {capture:true, signal:listeners.signal});
+      document.addEventListener('focusin', event => {
+        if (!menu.contains(event.target) && !anchor.contains(event.target)) closeQuickActionMenu();
+      }, {signal:listeners.signal});
+      menu.addEventListener('keydown', event => {
+        if (event.key === 'Escape') { event.stopPropagation(); closeQuickActionMenu(); anchor.focus(); return; }
+        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const buttons = Array.from(menu.children);
+        const offset = event.key === 'ArrowDown' ? 1 : -1;
+        const index = (buttons.indexOf(document.activeElement) + buttons.length + offset) % buttons.length;
+        buttons[event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : index].focus();
+      });
+    }
+
+    const TEXT_NODE_CREATION_PROMPT = '基于我的输入，继续创作关键锚点素材和视频。';
+    const TEXT_NODE_REFERENCE_SEPARATOR = '\n\n来源文本节点：\n';
+
+    function startTextNodeAgent(node, option) {
+      const source = textNodeText(node);
+      if (!source.trim()) return showToast('节点暂无文本内容', 'ⓘ');
+      if (agentState.running || agentState.pendingAsk || agentState.preparingSkill || agentState.hubStarting) {
+        agentToggle(true);
+        return showToast('请先完成当前 Agent 对话中的任务', 'ⓘ');
+      }
+      agentLeaveFilm();
+      agentStartNewConversation();
+      agentSetMode('allround');
+      agentToggle(true);
+      const instruction = option
+        ? `${option.instruction}调用生图工具生成新的图片节点，并将来源文本节点连接到结果。`
+        : TEXT_NODE_CREATION_PROMPT;
+      const reference = { id:node.dataset.nodeId, title:nodeLabel(node), text:source };
+      const message = instruction + TEXT_NODE_REFERENCE_SEPARATOR + JSON.stringify(reference);
+      agentSendMessage(message, option ? `${option.label} · @${reference.title}` : message);
+    }
+
     // 工具栏入口分发。
     async function handleQuickTool(toolId, node, anchor) {
       // 打开其它工具时关掉多角度编辑器 / 打光面板 / 宫格切分面板 / 九宫格下拉（各浮层互斥）。
@@ -9218,6 +10223,9 @@ return {box:null,refresh(){},dispose(){}};
         case 'preview': return void openImageNodePreview(node);
         case 'add-library': return void runAddToLibraryTool(node);
         case 'download': return void downloadImageNode(node);
+        case 'text-image-agent': return toggleQuickActionMenu(node, anchor, '选择生成图片类型', TEXT_IMAGE_OPTIONS, startTextNodeAgent);
+        case 'text-allround-agent': return startTextNodeAgent(node);
+        case 'save-prompt-preset': return saveTextNodePreset(node);
         case 'clear-text': return void clearTextNode(node);
         case 'copy-text': return void copyTextNode(node);
         case 'download-text': return void downloadTextNode(node);
@@ -9227,10 +10235,12 @@ return {box:null,refresh(){},dispose(){}};
         case 'download-audio': return void downloadAudioNode(node);
         // 视频节点工具组
         case 'video-crop': return void openVideoCropDialog(node);
+        case 'video-shot-breakdown': return openShotBreakdownNode(node);
+        case 'video-element-edit': return openElementReplaceNode(node);
         case 'image-to-prompt': case 'video-depth': case 'video-to-prompt': return openCanvasMediaTool(node, toolId);
         case 'video-trim': return void openVideoTrimDialog(node);
         case 'video-storyboard': return void runVideoStoryboard(node);
-        case 'video-replace': return void replaceVideoSource(node);
+        case 'video-replace': return void openMediaReplacement(node, anchor);
         case 'video-layers': return void toggleVideoLayerOverlay(node);
         case 'video-frame': return void captureVideoFrame(node);
         case 'video-preview': return void openVideoOutputPreview(node);
@@ -9247,12 +10257,168 @@ return {box:null,refresh(){},dispose(){}};
       return node?.querySelector?.('.media-preview video, .output-preview video') || null;
     }
 
-    function markDepthOutput(node) {
+    // Resolve specialized generation settings for known video editing routes.
+    function elementVideoPlan(model, mode) {
+      if (!model || !['replace', 'motion'].includes(mode)) return null;
+      const doc = currentModelContract(model) || {};
+      const dedicatedMotion = /^kling-motion-control(?:-v\d+)?$/i.test(model.model);
+      const dedicatedReplace = model.model === 'wan2.2-animate-mix';
+      if ((dedicatedMotion && mode !== 'motion') || (dedicatedReplace && mode !== 'replace')) return null;
+      if (!model.mediaGenerate && model.videoProfile !== 'zhongheng-video') return null;
+      const hasEditMode = (doc.params || []).find(field => field.name === '_quan_neng_mode')?.options
+        ?.some(option => option.value === 'edit' && !option.currently_unavailable);
+      const referenceMode = mode === 'replace' && hasEditMode ? 'videoEdit2video' : 'mixed2video';
+      const adapter = createStudioVideoAdapter(model, {editWithImages: referenceMode === 'videoEdit2video'});
+      const settings = adapter.normalize({referenceMode});
+      if (settings.referenceMode !== referenceMode) return null;
+      const slots = adapter.references(settings);
+      const video = slots.find(slot => slot.kinds.includes('video'));
+      const image = slots.find(slot => slot.kinds.includes('image'));
+      if (!video?.max || !image?.max || slots.some(slot => slot.kinds.includes('audio') && slot.min > 0)) return null;
+      const field = (doc.params || []).find(field => field.type === 'upload' &&
+        [...VIDEO_INPUT_SOURCE_KEYS, 'reference_video', 'source_video', 'clips'].includes(field.name));
+      // These are the limits of one input clip. Output-duration and combined-duration limits
+      // in a model description must not shorten the reference clip.
+      const range = field?.description?.match(/(?:单个(?:参考视频)?|(?:视频)?时长)\s*(\d+(?:\.\d+)?)\s*[～~–—-]\s*(\d+(?:\.\d+)?)\s*秒/);
+      return {adapter, settings, video, image, minVideoSeconds:range ? Number(range[1]) : null,
+        maxVideoSeconds:range ? Number(range[2]) : null};
+    }
+
+    function elementFieldValues(field) {
+      if (field?.options?.length) return field.options.map(option => String(option.value));
+      if (field?.inputType === 'number' && field.max != null) {
+        const first = Math.ceil(field.min || 1), last = Math.floor(field.max);
+        if (last >= first && last - first < 300) return Array.from({length: last - first + 1}, (_, i) => String(first + i));
+      }
+      return [];
+    }
+    async function listElementModels(mode = 'replace') {
+      const models = await loadI2tModels({throwOnError:true});
+      return models.map(model => {
+        const item = {id:model.id, name:model.name || model.model, provider:model.provider};
+        const plan = elementVideoPlan(model, mode);
+        if (!plan) return item;
+        const {adapter, settings, video, image} = plan;
+        const fields = adapter.fieldsFor(settings);
+        const resolutions = elementFieldValues(fields.find(field => field.key === 'resolution'));
+        const durations = elementFieldValues(fields.find(field => field.key === 'duration'));
+        const durationsByResolution = Object.fromEntries(resolutions.map(resolution => {
+          const field = adapter.fieldsFor({...settings, resolution}).find(field => field.key === 'duration');
+          return [resolution, elementFieldValues(field)];
+        }));
+        return {...item, resolutions, durations, durationsByResolution,
+          defaultResolution:settings.resolution || '', defaultDuration:settings.duration || '',
+          maxImages:Math.min(image.max, 30), minImages:Math.max(1, image.min), videoUrlOnly:video.urlOnly,
+          minVideoSeconds:plan.minVideoSeconds, maxVideoSeconds:plan.maxVideoSeconds};
+      });
+    }
+
+    async function submitElementEdit({mode, modelId, resolution, duration, prompt, sourceVideo, images, sourceNode, inputTrim, sourceDuration}) {
+      const context = generationContext(sourceNode);
+      if (!sourceNode?.isConnected || !generationContextActive(context)) throw Error('来源节点已关闭。');
+      if (sourceNode.dataset.elementSubmitting) throw Error('此节点的任务正在提交。');
+      if (typeof sourceVideo !== 'string' || !sourceVideo.trim()) throw Error('请添加来源视频。');
+      if (!Array.isArray(images) || !images.length || images.some(url => typeof url !== 'string' || !url.trim())) throw Error('请添加参考图片。');
+      if (!String(prompt || '').trim()) throw Error('请填写' + (mode === 'motion' ? '动作迁移' : '元素替换') + '描述。');
+      function mediaHandle(value) {
+        const url = new URL(value, location.href);
+        return url.origin === location.origin && /^\/media\/[\w.-]+$/.test(url.pathname) ? url.pathname : value;
+      }
+      let videoUrl = mediaHandle(sourceVideo);
+      const referenceImages = images.map(mediaHandle);
+      sourceNode.dataset.elementSubmitting = '1';
+      let output;
+      let submitted = false;
+      try {
+        const videoModels = await loadI2tModels({throwOnError:true});
+        if (!generationContextActive(context)) throw Error('画布已切换。');
+        const model = videoModels.find(entry => entry.id === modelId);
+        if (!model) throw Error('所选视频模型已停用，请重新选择。');
+        const plan = elementVideoPlan(model, mode);
+        const maxImages = Math.min(plan?.image.max ?? 30, 30);
+        if (referenceImages.length > maxImages) throw Error('所选模型最多支持 ' + maxImages + ' 张参考图。');
+        if (plan?.video.urlOnly && (inputTrim || videoUrl.startsWith('/media/'))) throw Error('此模型需要可访问的视频直链。请配置视频中转存储，或选择支持本地视频的模型。');
+        const clipStart = inputTrim?.start, clipEnd = inputTrim?.end;
+        if (inputTrim && (!Number.isFinite(clipStart) || !Number.isFinite(clipEnd) || clipStart < 0 || clipEnd <= clipStart)) throw Error('来源视频的截取范围无效。');
+        const checkInputLength = seconds => {
+          if (plan?.minVideoSeconds != null && seconds < plan.minVideoSeconds - .001) throw Error('来源视频至少需要 ' + plan.minVideoSeconds + ' 秒。');
+          if (plan?.maxVideoSeconds != null && seconds > plan.maxVideoSeconds + .001) throw Error('来源视频最多支持 ' + plan.maxVideoSeconds + ' 秒，请先裁切。');
+        };
+        if (inputTrim) checkInputLength(clipEnd - clipStart);
+        else if (Number.isFinite(sourceDuration) && sourceDuration > 0) checkInputLength(sourceDuration);
+        if (inputTrim || ((plan?.minVideoSeconds || plan?.maxVideoSeconds) && !(Number.isFinite(sourceDuration) && sourceDuration > 0))) {
+          const prepared = await api('/api/media-tools/element-video-source', {method:'POST', throwOnError:true, headers:context.headers,
+            body:JSON.stringify({videoUrl, projectId:context.projectId, trimStart:clipStart, trimEnd:clipEnd})});
+          if (!prepared?.url || !Number.isFinite(prepared.duration)) throw Error('无法读取所选视频片段。');
+          checkInputLength(prepared.duration);
+          videoUrl = prepared.url;
+          if (!generationContextActive(context)) throw Error('来源画布已关闭。');
+        }
+        const instruction = mode === 'motion'
+          ? '将@视频1中主体的动作迁移到参考图片中的主体，保持目标主体的外观及动作时序。'
+          : '按描述编辑@视频1，以参考图片中指定的主体或物体替换目标，保持其余场景和镜头运动一致。';
+        const description = [instruction, String(prompt || '').trim()].filter(Boolean).join('\n');
+        const requested = plan ? {...plan.settings} : {modelId, referenceMode:'mixed2video'};
+        if (resolution) requested.resolution = String(resolution);
+        if (duration) requested.duration = String(duration);
+        let payload = {modelId, generationSettings:requested, referenceImages, sourceVideos:[videoUrl]};
+        if (plan) {
+          const settings = plan.adapter.normalize(requested);
+          if ((resolution && settings.resolution !== String(resolution)) || (duration && settings.duration !== String(duration))) {
+            throw Error('所选模型的分辨率或时长已变更，请重新选择生成设置。');
+          }
+          const refs = {
+            [plan.video.key]: [{kind:'video', url:videoUrl}],
+            [plan.image.key]: referenceImages.map(url => ({kind:'image', url})),
+          };
+          const issue = plan.adapter.validate(settings, refs, description);
+          if (issue) throw Error(issue);
+          payload = plan.adapter.payload(settings, refs, description);
+        }
+        payload.generationSettings.elementEditMode = mode;
+        const title = mode === 'motion' ? '动作迁移结果' : '元素替换结果';
+        output = addNode('output', {title, copy:description, silent:true,
+          near:{left:sourceNode.offsetLeft + sourceNode.offsetWidth + 60, top:sourceNode.offsetTop}});
+        if (!output) throw Error('无法创建结果节点。');
+        output.dataset.titleCustom = '1';
+        if (!window.CanvasFlowConnections?.connect?.(sourceNode.querySelector('.port-right'), output.querySelector('.port-left'))) {
+          throw Error('无法将输出节点连接到编辑节点。');
+        }
+        const outputContext = {...context, node:output};
+        if (!await prepareGenerationSubmission(outputContext) || !generationContextActive(context)) throw Error('来源画布或结果节点已关闭。');
+        renderJobProgress(output, {status:'queued', progress:0});
+        submitted = true;
+        const result = await api('/api/generate', {method:'POST', throwOnError:true, headers:context.headers,
+          body:JSON.stringify({projectId:context.projectId, outputId:output.dataset.nodeId, prompt:description, ...payload})});
+        if (!result?.job?.id) throw Error('未收到视频任务编号，请先查看生成记录。');
+        if (generationContextActive(outputContext)) {
+          trackBatchVideoJob(output, result.job);
+          await saveProject();
+        }
+        return {jobId:result.job.id, outputId:output.dataset.nodeId};
+      } catch (error) {
+        if (output && generationContextActive({...context, node:output})) {
+          if (!submitted || [400,401,403,404,413,415,422].includes(error.status)) {
+            deleteNode(output, {silent:true});
+          } else {
+            renderJobProgress(output, {status:'failed', error:error.message || '未收到任务回执，请先检查生成记录。'});
+          }
+          scheduleSave();
+        }
+        throw error;
+      } finally {
+        delete sourceNode.dataset.elementSubmitting;
+      }
+    }
+    window.CanvasFlowElementBridge = {listElementModels, submitElementEdit};
+
+    function markDepthOutput(node, providerName = '火山引擎 AI MediaKit') {
       node.dataset.videoTool = 'depth';
+      node.dataset.depthProviderName = providerName;
       const badge = node.querySelector('.media-badge');
       if (badge) badge.textContent = '深度参考';
       const name = node.querySelector('.model-name strong');
-      if (name) name.textContent = '火山 AI MediaKit';
+      if (name) name.textContent = providerName;
       const detail = node.querySelector('.model-name span');
       if (detail) detail.textContent = '动作与运镜参考视频';
     }
@@ -9279,6 +10445,437 @@ return {box:null,refresh(){},dispose(){}};
       if (data.length <= inlineLimit) return data;
       return prepareReferenceImage(dataUrlToFile(data, '图片反推参考'));
     }
+
+    function shotVideoSource(node) {
+      if (!node || !['model', 'output'].includes(node.dataset.node)) return null;
+      const url = node.dataset.videoUrl || nodeVideoElement(node)?.getAttribute('src') || '';
+      if (!url || /^(data|blob):/i.test(url)) return null;
+      const trim = node.dataset.trimEnd === undefined ? null : {
+        start:Number(node.dataset.trimStart || 0), end:Number(node.dataset.trimEnd)
+      };
+      // Model cards may also store an input reference in previewMedia. Only output cards use it as the result poster.
+      const video = nodeVideoElement(node);
+      const candidate = (video?.getAttribute('src') === url && video.getAttribute('poster')) ||
+        (node.dataset.node === 'output' && node.dataset.previewMedia);
+      const poster = validElementMediaUrl(candidate, 'image') ? candidate : '';
+      return {id:node.dataset.nodeId, name:nodeLabel(node), url, trim, poster};
+    }
+    function shotSource(node) {
+      const edges = window.CanvasFlowConnections?.getEdges() || [];
+      for (const edge of edges.slice().reverse()) {
+        if (edge.target !== node.dataset.nodeId) continue;
+        const source = shotVideoSource(stage.querySelector('.flow-node[data-node-id="' + CSS.escape(edge.source) + '"]'));
+        if (source) return source;
+      }
+      return null;
+    }
+    function linkShotSource(node, source) {
+      const conn = window.CanvasFlowConnections;
+      if (!shotVideoSource(source) || !node.isConnected || !conn) throw new Error('请选择可播放的视频节点。');
+      const from = source.dataset.nodeId, to = node.dataset.nodeId;
+      const existing = conn.getEdges();
+      if (!existing.some(e => e.source === from && e.target === to)
+          && !conn.connect(source.querySelector('.port-right'), node.querySelector('.port-left'))) {
+        throw new Error('无法连接此视频，请检查连线。');
+      }
+      const edges = conn.getEdges();
+      if (edges.some(e => e.target === to && e.source !== from)) {
+        remember();
+        setGraphEdges(edges.filter(e => e.target !== to || e.source === from));
+      }
+      window.CanvasShotBreakdown.refresh(node);
+      scheduleSave();
+    }
+    function storedElementDraft(node) {
+      return JSON.parse(node.dataset.elementDraft || '{}');
+    }
+    function validElementMediaUrl(value, kind) {
+      if (typeof value !== 'string') return false;
+      if (/^\/media\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(value)) return true;
+      if (kind === 'image' && /^data:image\/(?:png|jpe?g|webp|gif|avif);base64,/i.test(value)) return true;
+      if (!/^https?:\/\//i.test(value) || value.includes('\\')) return false;
+      try { const url = new URL(value); return !!url.hostname && !url.username && !url.password; }
+      catch { return false; }
+    }
+    function elementSourceMedia(node, kind) {
+      if (!node) return null;
+      const nodeId = node.dataset.nodeId;
+      if (kind === 'video') {
+        const source = shotVideoSource(node);
+        return source && validElementMediaUrl(source.url,kind) ? {...source, ...source.trim, nodeId} : null;
+      }
+      if (!nodeHasUsableImage(node)) return null;
+      const image = nodeImageHandles(node);
+      const url = image.previewMedia || image.previewData;
+      return validElementMediaUrl(url,kind) ? {url, nodeId, name:nodeLabel(node)} : null;
+    }
+    function elementInputs(node) {
+      const edges = window.CanvasFlowConnections?.getEdges() || [];
+      return edges.filter(edge => edge.target === node.dataset.nodeId).map(edge =>
+        stage.querySelector('.flow-node[data-node-id="'+CSS.escape(edge.source)+'"]')).filter(Boolean);
+    }
+    function readElementDraft(node) {
+      const draft = storedElementDraft(node);
+      const inputs = elementInputs(node);
+      const linkedImages = new Map(inputs.map(source => [source.dataset.nodeId, elementSourceMedia(source, 'image')]));
+      const images = [];
+      for (const saved of draft.images || []) {
+        const media = saved.nodeId ? linkedImages.get(saved.nodeId) : validElementMediaUrl(saved.url,'image') && saved;
+        if (media) images.push(media);
+        linkedImages.delete(saved.nodeId);
+      }
+      images.push(...[...linkedImages.values()].filter(Boolean));
+      const linkedVideo = inputs.map(source => elementSourceMedia(source, 'video')).filter(Boolean).at(-1);
+      const video = linkedVideo || (!draft.video?.nodeId && validElementMediaUrl(draft.video?.url,'video') ? draft.video : null);
+      return {...draft, mode:draft.mode === 'motion' ? 'motion' : 'replace', images, video,
+        prompt:draft.prompt || '', modelId:draft.modelId || '', resolution:draft.resolution || '', duration:draft.duration || ''};
+    }
+    // Uploads are staged until the form commits a batch. One undo then removes its nodes and edges together.
+    const pendingElementUploads = new WeakMap();
+    function writeElementDraft(node, draft) {
+      if (!node.isConnected) return;
+      const compact = media => media?.nodeId ? {nodeId:media.nodeId, name:media.name} :
+        media?.url ? {url:media.url, name:media.name} : null;
+      const next = {...draft, images:(draft.images || []).map(compact).filter(Boolean), video:compact(draft.video)};
+      const selected = new Set([...next.images, next.video].filter(Boolean).map(media => media.nodeId).filter(Boolean));
+      const graph = window.CanvasFlowConnections;
+      const existing = graph.getEdges();
+      const incoming = elementInputs(node).filter(source => ['image','model','output'].includes(source.dataset.node));
+      const outgoingIds = new Set(incoming.filter(source => !selected.has(source.dataset.nodeId)
+        && (source.dataset.node === 'image' || next.video || shotVideoSource(source))).map(source => source.dataset.nodeId));
+      const additions = [];
+      const staged = [];
+      const pending = pendingElementUploads.get(node);
+      for (const id of selected) {
+        if (incoming.some(source => source.dataset.nodeId === id)) continue;
+        if (pending?.has(id)) {
+          staged.push(pending.get(id));
+          additions.push({source:id,target:node.dataset.nodeId});
+          continue;
+        }
+        const source = stage.querySelector('.flow-node[data-node-id="'+CSS.escape(id)+'"]');
+        if (!source || !graph.canConnect(source.querySelector('.port-right'), node.querySelector('.port-left'))) {
+          throw new Error('无法连接所选素材，请检查节点是否存在或会形成循环。');
+        }
+        additions.push({source:id,target:node.dataset.nodeId});
+      }
+      const json = JSON.stringify(next);
+      if (json === node.dataset.elementDraft && !outgoingIds.size && !additions.length) return;
+      remember();
+      const created = [];
+      try {
+        for (const asset of staged) {
+          const video = asset.kind === 'video';
+          const source = appendNode(video ? 'model' : 'image', {id:asset.nodeId, title:asset.name,
+            left:node.offsetLeft - 440, top:node.offsetTop + created.length * 40});
+          if (!source) throw new Error('无法创建素材节点。');
+          created.push(source);
+          source.dataset.titleCustom = '1';
+          if (video) {
+            source.dataset.jobStatus = 'completed';
+            setModelNodeVideo(source, asset.url);
+          } else setMediaNodeImageUrl(source, asset.url, asset.name, '', '已上传');
+          nudgeOffOccupiedSpot(source);
+        }
+      } catch (error) {
+        for (const source of created) source.remove();
+        throw error;
+      }
+      for (const asset of staged) pending.delete(asset.nodeId);
+      node.dataset.elementDraft = json;
+      if (outgoingIds.size || additions.length) {
+        setGraphEdges([...existing.filter(edge => edge.target !== node.dataset.nodeId || !outgoingIds.has(edge.source)), ...additions]);
+      }
+      if (created.length) {
+        state.nodeCount = $$('.flow-node').length;
+        updateNodeCount();
+        renderMiniMap();
+      }
+      scheduleSave();
+    }
+    const elementEditors = new WeakMap();
+    function refreshElementEditor(node) {
+      if (!node.isConnected) return;
+      const controller = elementEditors.get(node);
+      if (controller) { controller.refresh(); return; }
+      const mounted = window.CanvasElementEditor?.mount(node.querySelector('.element-replace-editor'), {
+        bindPreview:bindToolVideoPreview,
+        read:() => readElementDraft(node),
+        write:draft => writeElementDraft(node, draft),
+        getSource:() => {
+          const source = shotSource(node);
+          return source && validElementMediaUrl(source.url,'video') ? {...source, ...source.trim, nodeId:source.id} : null;
+        },
+        trimSource:media => {
+          const source = media?.nodeId && stage.querySelector('.flow-node[data-node-id="'+CSS.escape(media.nodeId)+'"]');
+          if (source && shotVideoSource(source)) openVideoTrimDialog(source);
+        },
+        isCurrent:() => node.isConnected && !state.projectLoadPending,
+        listMedia:kind => $$('.flow-node',stage).map(source => elementSourceMedia(source,kind)).filter(Boolean),
+        pickCanvas:(kind, choose, report) => pickCanvasToolSource(node,kind,source => elementSourceMedia(source,kind),
+          (_node, media) => choose(media), report),
+        async upload(file) {
+          const context = generationContext(node);
+          const kind = file.type.startsWith('video/') ? 'video' : file.type.startsWith('image/') ? 'image' : '';
+          if (!kind) throw new Error('请选择图片或视频文件。');
+          const media = await uploadMediaFile(file, {throwOnError:true});
+          if (!media?.url || !generationContextActive(context)) throw new Error('当前节点已关闭，素材未关联。');
+          const item = {kind, url:media.url, name:file.name, nodeId:'element-media-'+crypto.randomUUID()};
+          if (!pendingElementUploads.has(node)) pendingElementUploads.set(node, new Map());
+          pendingElementUploads.get(node).set(item.nodeId,item);
+          return item;
+        },
+        models:mode => window.CanvasFlowElementBridge.listElementModels(mode),
+        submit:data => window.CanvasFlowElementBridge.submitElementEdit({...data, sourceNode:node}),
+      });
+      if (mounted) elementEditors.set(node, mounted);
+    }
+    function makeElementReplaceNode(item) {
+      const node = document.createElement('article');
+      node.className = 'flow-node element-replace-node';
+      node.dataset.node = 'element-replace';
+      node.dataset.nodeId = item.id || 'element-'+crypto.randomUUID();
+      node.dataset.elementDraft = JSON.stringify(item.elementDraft || {});
+      node.style.left = (Number(item.left) || 0)+'px';
+      node.style.top = (Number(item.top) || 0)+'px';
+      node.innerHTML = '<div class="media-node-head"><div class="media-heading"><span class="node-title"></span></div></div>'
+        + '<div class="element-replace-editor"></div><span class="port port-left" data-port="in" title="输入端"></span>'
+        + '<span class="port port-right" data-port="out" title="输出端"></span>';
+      node.querySelector('.node-title').textContent = item.title || '元素替换';
+      node.querySelector('.element-replace-editor').addEventListener('pointerdown', () => {
+        if (!node.classList.contains('selected')) selectNode(node);
+      }, true);
+      return node;
+    }
+    function openElementReplaceNode(source) {
+      if (!source?.isConnected || !['model','output'].includes(source.dataset.node)) return;
+      const node = addNode('element-replace', {title:'元素替换', silent:true, near:{
+        left:source.offsetLeft + source.offsetWidth + 80, top:source.offsetTop}});
+      if (!node) return;
+      setGraphEdges([...window.CanvasFlowConnections.getEdges(), {source:source.dataset.nodeId,target:node.dataset.nodeId}]);
+      refreshElementEditor(node);
+      const bounds = nodeBlockBounds([node]);
+      if (bounds) revealBounds({...bounds, bottom:bounds.bottom + 54 / state.zoom});
+      return node;
+    }
+    function refreshElementInputs() {
+      for (const node of stage.querySelectorAll('.element-replace-node')) refreshElementEditor(node);
+    }
+    document.addEventListener('canvasflow:connections-change', refreshElementInputs);
+    new MutationObserver(records => {
+      if (records.some(record => record.target.closest('.flow-node.model-node,.flow-node.output-node'))) {
+        refreshElementInputs();
+        refreshShotNodes();
+      }
+    }).observe(stage, {subtree:true, attributes:true, attributeFilter:[
+      'data-video-url','data-preview-media','data-preview-data','data-trim-start','data-trim-end'
+    ]});
+    function openShotBreakdownNode(source) {
+      const node = addNode('shot-breakdown', {title:'逐帧拉片', silent:true, near:{
+        left:source.offsetLeft + source.offsetWidth + 80, top:source.offsetTop}});
+      if (!node) return;
+      if (shotVideoSource(source)) linkShotSource(node, source);
+      else if (['model', 'output'].includes(source.dataset.node)) {
+        window.CanvasFlowConnections?.connect(source.querySelector('.port-right'), node.querySelector('.port-left'));
+      }
+      return node;
+    }
+    let activeCanvasToolPicker = null;
+    function pickCanvasToolSource(node, kind, resolve, choose, report) {
+      activeCanvasToolPicker?.abort();
+      const controller = new AbortController();
+      const context = generationContext(node);
+      activeCanvasToolPicker = controller;
+      const label = kind === 'video' ? '视频' : '图片';
+      stage.dataset.toolPicking = kind;
+      report('请点击画布上的' + label + '，按 Esc 取消。');
+      const listeners = {capture:true, signal:controller.signal};
+      function stop(event) {
+        if (!generationContextActive(context)) { controller.abort(); return false; }
+        if (node.contains(event.target)) return false;
+        event.preventDefault(); event.stopImmediatePropagation();
+        return true;
+      }
+      stage.addEventListener('pointerdown', stop, listeners);
+      stage.addEventListener('pointerup', stop, listeners);
+      stage.addEventListener('click', event => {
+        if (!stop(event)) return;
+        const source = event.target.closest('.flow-node');
+        const handle = source && resolve(source);
+        if (!handle) return report('此节点没有可用的' + label + '，请选择其他' + label + '。');
+        try { choose(source, handle); controller.abort(); }
+        catch (error) { report(error.message); }
+      }, listeners);
+      document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); controller.abort(); }
+      }, listeners);
+      const watch = new MutationObserver(() => { if (!node.isConnected) controller.abort(); });
+      watch.observe(stage, {childList:true});
+      controller.signal.addEventListener('abort', () => {
+        watch.disconnect();
+        if (activeCanvasToolPicker === controller) {
+          activeCanvasToolPicker = null;
+          delete stage.dataset.toolPicking;
+        }
+        report('');
+      }, {once:true});
+      return controller;
+    }
+    function pickShotSource(node, report) {
+      return pickCanvasToolSource(node, 'video', shotVideoSource, source => linkShotSource(node, source), report);
+    }
+    function shotBreakdownHost() {
+      return {
+        source:shotSource, pick:pickShotSource, changed:scheduleSave,
+        bindPreview:bindToolVideoPreview,
+        ready:() => Boolean(state.projectId && !state.projectLoadPending && !state.isRestoring),
+        models:() => api('/api/ai/models', {throwOnError:true}),
+        async upload(node, file) {
+          if (!(file.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|mkv)$/i.test(file.name))) throw new Error('请选择视频文件。');
+          const context = generationContext(node);
+          const uploaded = await uploadMediaFile(file, {throwOnError:true});
+          if (!uploaded?.url || !generationContextActive(context)) throw new Error('原画布已更改，视频未关联。');
+          const source = addNode('model', {title:file.name, silent:true, near:{left:node.offsetLeft - 430, top:node.offsetTop}});
+          if (!source) throw new Error('无法创建来源视频节点。');
+          source.dataset.titleCustom = '1'; source.dataset.jobStatus = 'completed';
+          setModelNodeVideo(source, uploaded.url);
+          linkShotSource(node, source);
+          selectNode(node);
+          stopViewportAnimation();
+          revealNode(node);
+        },
+        analyze:analyzeShotBreakdown
+      };
+    }
+    async function analyzeShotBreakdown(node, source, dimensions, modelId, signal, submitMissing = false) {
+      const context = generationContext(node), account = currentUser()?.id, ownerId = node.dataset.nodeId;
+      const sameProject = () => !state.projectLoadPending && state.projectId === context.projectId
+        && JSON.stringify(workspaceHeader()) === JSON.stringify(context.headers);
+      const request = (path, options = {}) => {
+        if (currentUser()?.id !== account) throw new Error('当前账号已切换。');
+        return api(path, {...options, headers:{'X-Workspace-Id':'', ...context.headers}, throwOnError:true});
+      };
+      const existing = window.CanvasShotBreakdown.read(node).breakdownRequest;
+      const run = existing || {id:crypto.randomUUID(), sourceId:source.id, videoUrl:source.url, modelId, dimensions,
+        ...(source.trim ? {trimStart:source.trim.start, trimEnd:source.trim.end} : {})};
+      const runId = run.id;
+      const identity = {projectId:context.projectId, nodeId:ownerId, requestId:runId};
+      if (!existing) node.dataset.breakdownRequest = JSON.stringify(run);
+      const saved = existing || await saveProject();
+      const live = shotSource(node);
+      if (!saved || !generationContextActive(context) || signal.aborted || live?.id !== run.sourceId
+          || live.url !== run.videoUrl || (live.trim?.end ?? null) !== (run.trimEnd ?? null)
+          || (live.trim?.start || 0) !== (run.trimStart || 0)) {
+        if (!saved && !existing) delete node.dataset.breakdownRequest;
+        throw new Error('来源视频或项目已变化，请重新确认。');
+      }
+      const lookup = () => request('/api/ai/shot-breakdown/status', {method:'POST', signal, body:JSON.stringify(identity)});
+      let response = existing ? await lookup() : null;
+      if (response?.status === 'missing' && !submitMissing) {
+        throw Object.assign(new Error('本机没有这次拉片的提交记录。点击「继续提交拉片」才会发送给模型。'), {breakdownMissing:true});
+      }
+      if (!response || response.status === 'missing') {
+        response = await request('/api/ai/shot-breakdown', {method:'POST', signal, body:JSON.stringify({
+          ...identity, sourceId:run.sourceId, videoUrl:run.videoUrl, modelId:run.modelId, dimensions:run.dimensions,
+          ...(run.trimEnd !== undefined ? {trimStart:run.trimStart, trimEnd:run.trimEnd} : {})
+        })});
+      }
+      while (response?.status === 'running') {
+        await new Promise(resolve => {
+          const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+          const timer = setTimeout(done, 1000);
+          if (signal.aborted) done(); else signal.addEventListener('abort', done, {once:true});
+        });
+        if (signal.aborted) throw new Error('已停止等待。');
+        response = await lookup();
+      }
+      if (response?.status === 'failed') {
+        throw Object.assign(new Error(response.message || '拉片分析失败。'), {breakdownTerminal:true});
+      }
+      if (!response?.groups?.length) throw new Error('服务未返回拆解结果。');
+      const endpoint = '/api/projects/' + encodeURIComponent(context.projectId);
+      function addition(graph) {
+        const parent = graph.nodes.find(n => n.id === ownerId && n.type === 'shot-breakdown');
+        if (!parent) throw new Error('原拉片节点已删除。');
+        if (parent.breakdownRequest?.id !== runId) throw new Error('原节点已更换拉片任务，旧结果未添加。');
+        const linked = graph.edges.some(e => e.source === source.id && e.target === ownerId);
+        const input = graph.nodes.find(n => n.id === source.id);
+        if (!linked || input?.videoUrl !== source.url || (input.trimEnd ?? null) !== (source.trim?.end ?? null)
+            || (input.trimStart || 0) !== (source.trim?.start || 0)) throw new Error('来源素材已更换，未写入旧结果。');
+        const priorIds = new Set(graph.edges.filter(e => e.source === ownerId).map(e => e.target));
+        const left = parent.left + 520;
+        const top = graph.nodes.reduce((y, n) => priorIds.has(n.groupId) ? Math.max(y, n.top + 450) : y, parent.top);
+        return window.CanvasShotBreakdown.buildGraph(response.groups, ownerId, {left, top}, runId);
+      }
+      async function saveResult(saveSignal) {
+        for (let attempt = 0; attempt < 4; attempt++) {
+          if (saveSignal.aborted) throw new Error('已取消拉片。');
+          if (currentUser()?.id !== account) throw new Error('当前账号已切换。');
+          const firstGroup = 'group-' + runId + '-0';
+          if (sameProject()) {
+            // Other tabs can resume the same paid task. If one already saved it,
+            // adopt its revision while this tab has no unsaved canvas edits.
+            if (existing) {
+              const {project} = await request(endpoint);
+              if (!sameProject()) continue;
+              if (project.revision > state.projectRevision && !pendingProjectSnapshots.has(context.projectId)
+                  && canvasSignature(projectSnapshot(graphSnapshot())) === savedCanvasSignature) {
+                applyLoadedProject(project);
+                if (project.groups.some(g => g.id === firstGroup)) return;
+                if (!project.nodes.some(n => n.id === ownerId)) throw new Error('原拉片节点已删除。');
+              }
+            }
+            const graph = graphSnapshot();
+            const parent = stage.querySelector('.cf-shot-node[data-node-id="' + CSS.escape(ownerId) + '"]');
+            if (!parent) throw new Error('原拉片节点已删除。');
+            if (!graph.groups.some(g => g.id === firstGroup)) {
+              const delta = addition(graph);
+              if (window.CanvasShotBreakdown.read(parent).breakdownRequest?.id === runId) delete parent.dataset.breakdownRequest;
+              remember();
+              for (const item of delta.nodes) {
+                const child = appendNode(item.type, item);
+                applyNodeContent(child, item); applyNodeVisualState(child, item);
+              }
+              state.groups.push(...delta.groups); renderGroups();
+              setGraphEdges([...graph.edges, ...delta.edges]);
+              state.nodeCount = stage.querySelectorAll('.flow-node').length; updateNodeCount(); renderMiniMap();
+            }
+            if (window.CanvasShotBreakdown.read(parent).breakdownRequest?.id === runId) delete parent.dataset.breakdownRequest;
+            if (!await saveProject()) throw new Error('结果已生成，项目保存失败，请重试保存。');
+            return;
+          }
+          const {project} = await request(endpoint);
+          if (sameProject()) continue;
+          if ((project.groups || []).some(g => g.id === firstGroup)) return;
+          const delta = addition(project);
+          const originalNode = project.nodes.find(n => n.id === ownerId);
+          if (originalNode.breakdownRequest?.id === runId) delete originalNode.breakdownRequest;
+          const revision = Number(project.revision) || 0;
+          try {
+            const updated = await request(endpoint, {method:'PUT', body:JSON.stringify({revision,
+              nodes:[...project.nodes, ...delta.nodes], edges:[...project.edges, ...delta.edges],
+              groups:[...(project.groups || []), ...delta.groups], nodeCount:project.nodes.length + delta.nodes.length})});
+            if (sameProject()) {
+              if (state.projectRevision === revision) state.projectRevision = updated.project.revision;
+              continue;
+            }
+            return;
+          } catch (error) { if (error.status !== 409 || attempt === 3) throw error; }
+        }
+        throw new Error('原画布正在更新，请重试保存。');
+      }
+      return {warnings:response.warnings, save(saveSignal) {
+        const lock = 'canvasflow:shot-breakdown:' + context.projectId + ':' + runId;
+        return navigator.locks ? navigator.locks.request(lock, {signal:saveSignal}, () => saveResult(saveSignal)) : saveResult(saveSignal);
+      }};
+    }
+    function refreshShotNodes() {
+      for (const node of stage.querySelectorAll('.cf-shot-node')) window.CanvasShotBreakdown?.refresh(node);
+    }
+    document.addEventListener('canvasflow:connections-change', refreshShotNodes);
+    stage.addEventListener('loadedmetadata', event => {
+      if (event.target.matches('.output-video-element')) refreshShotNodes();
+    }, true);
 
     function openCanvasMediaTool(source, toolId) {
       const context = generationContext(source);
@@ -9387,20 +10984,21 @@ return {box:null,refresh(){},dispose(){}};
           reverseStarted = true;
         },
         writeText:saveReverseText,
-        async submitDepth() {
+        async submitDepth(provider, option) {
           if (!output?.isConnected) {
             output = derived('output', '深度动作捕捉', '');
-            markDepthOutput(output);
           }
+          markDepthOutput(output, option?.label);
           if (!await prepareGenerationSubmission({...context, node:output})) throw new Error('输出节点已关闭。');
           let result;
           try {
             result = await request('/api/media-tools/depth', {method:'POST',body:JSON.stringify({
-              projectId:context.projectId, nodeId:output.dataset.nodeId, requestId, sourceUrl, ...trim
+              projectId:context.projectId, nodeId:output.dataset.nodeId, requestId, sourceUrl, ...trim,
+              provider, ...(option?.model && {model:option.model})
             })});
           } catch (error) {
             if (generationContextActive({...context,node:output})) {
-              if ([400,401,403,404,413,415,422].includes(error.status)) {
+              if ([400,401,403,404,409,413,415,422].includes(error.status)) {
                 deleteNode(output, {silent:true});
                 output = null;
               } else {
@@ -9586,66 +11184,34 @@ return {box:null,refresh(){},dispose(){}};
 
 
     const VIDEO_ASPECT_SHAPES = { '9:16': [11, 20], '16:9': [22, 12], '4:3': [21, 16], '3:4': [15, 20], '1:1': [17, 17], '21:9': [22, 9] };
-    const VIDEO_DURATION_MIN = 5;
-    const VIDEO_DURATION_MAX = 15;
-    // 模型级「最短/最长时长」+ 登记表 `duration` 行 → 滑杆范围。
-    // ★★★ 两个来源的优先级（2026-09-25 定）：
-    //   ① 登记表 `duration` 行**有档位** → 用它的首/末档做范围（**不**与 5~15 取交集！）
-    //      理由：接进来的模型区间差异很大（万相3.0 2~30、快乐马 3~15、vo3.1 固定 8）。
-    //      若仍与 5~15 取交集，万相3.0 会被砍到 5~15、vo3.1 会被撑成 5~15 —— 两头都错。
-    //   ② 没登记 → 回落老的 modelParams.min/maxDuration，并且**仍**与 5~15 取交集（老行为不变）。
     function videoDurationBounds() {
-      const p=currentModelContract(currentVideoModelEntry())?.params?.find(p=>p.name==='duration');
-      if(p?.type==='number'&&!p.options?.length)return {min:Number(p.min)||.01,max:p.max?Number(p.max):Infinity};
-      const params = videoModelParams() || {};
-      const min = parseDurationSeconds(params.minDuration);
-      const max = parseDurationSeconds(params.maxDuration);
-      const lo = min === null ? VIDEO_DURATION_MIN : Math.max(VIDEO_DURATION_MIN, min);
-      const hi = max === null ? VIDEO_DURATION_MAX : Math.min(VIDEO_DURATION_MAX, max);
-      // ① 登记表优先（登记 = 上游权威，不受我们 UI 老上限约束）。
-      const shape = videoSpecDurationShape();
-      if (shape) return { min: shape.min, max: shape.max };
-      // ② 兜底：老行为。
-      return hi >= lo ? { min: lo, max: hi } : { min: VIDEO_DURATION_MIN, max: VIDEO_DURATION_MAX };
+      return {min: VIDEO_DURATION_MIN, max: VIDEO_DURATION_MAX};
     }
-    /**
-     * 当前视频模型的「时长」语义形状（来自登记表 `duration` 行）。
-     *   `null` → 没登记 / 行里没选项 → 滑杆 5~15s、不限档（老行为）
-     *   `{mode:'steps', min, max, steps:[...]}` → 登记了具体档位（滑杆按档吸附）
-     * ★ 档位只认**正整数**（上游的 `auto` 是"让上游自己定"，滑杆表达不了 → 不进口袋表，
-     *   但那个模型仍按剩余数字档当 steps）。
-     * ★ 只有一个档（vo3.1 只认 8s）→ min=max=8，滑杆锁死。
-     */
-    function videoSpecDurationShape() {
-      const values = (VIDEO_SPEC_DURATIONS || []).filter(v => Number.isFinite(v) && v > 0);
-      if (!values.length) return null;
-      const steps = Array.from(new Set(values)).sort((a, b) => a - b);
-      return { mode: 'steps', min: steps[0], max: steps[steps.length - 1], steps };
+    function videoDurationSeconds(value) {
+      const seconds = Number.parseFloat(value);
+      return Math.max(VIDEO_DURATION_MIN, Math.min(VIDEO_DURATION_MAX, Number.isFinite(seconds) ? Math.round(seconds) : 5));
     }
-    /** 把任意秒数吸附到当前模型的合法档位上（没登记 = 原样返回）。 */
-    function snapVideoDuration(seconds) {
-      const shape = videoSpecDurationShape();
-      const n = Number(seconds);
-      if (!shape || !shape.steps.length) return Number.isFinite(n) ? n : VIDEO_DURATION_MIN;
-      if (shape.steps.includes(n)) return n;
-      // 就近取；平局时取**大的**（用户一般想更长，且上游多在短边更严）。
-      let best = shape.steps[0], bestGap = Infinity;
-      for (const s of shape.steps) {
-        const gap = Math.abs(s - n);
-        if (gap < bestGap || (gap === bestGap && s > best)) { best = s; bestGap = gap; }
+    function videoHasDuration(rows, doc, model) {
+      const durationRow = rows?.find(row => row.key === 'duration');
+      if (doc?.params?.length) {
+        return doc.params.some(field => field.name === 'duration' || field.name === durationRow?.field);
       }
-      return best;
+      if (durationRow || doc?.providerContract?.durationOptions?.length) return true;
+      const table = state.modelSpecs?.video || {};
+      return ![model?.model, model?.name].some(key => key && Object.hasOwn(table, key));
     }
-    const videoDurationSeconds = value => {
-      const n = Number(String(value || '').match(/[\d.]+/)?.[0]);
-      const bounds = videoDurationBounds();
-      const clamped = Number.isFinite(n) ? Math.min(bounds.max, Math.max(bounds.min, n)) : bounds.min;
-      return snapVideoDuration(clamped);
-    };
 
-
-
-
+    function videoAudioChoices(model) {
+      if (model?.videoProfile === 'zhongheng-video') return [true, false];
+      if (!model || model.videoProfile === 'sanyuan-video') return null;
+      const row = specRowOf(specRowsFor('video', model), 'generateAudio');
+      if (!row) return null;
+      const values = specRowValues(row);
+      if (!values.length) return [true, false];
+      const allowed = contractControlOptions(model, row.field || row.key, values, state.generationSettings?.modelOptions);
+      return allowed.map(value => String(value).toLowerCase()).flatMap(value =>
+        ['true','on','yes','1'].includes(value) ? [true] : ['false','off','no','0'].includes(value) ? [false] : []);
+    }
 
     function openVideoSpecDialog(anchor) {
       const existing = $('.video-spec-popover');
@@ -9658,55 +11224,49 @@ return {box:null,refresh(){},dispose(){}};
       const aspect = VIDEO_SPEC_RATIOS.includes(settings.aspectRatio) ? settings.aspectRatio : '16:9';
       const resolution = String(settings.resolution || '720P');
       const duration = videoDurationSeconds(settings.duration);
-      const generateAudio = settings.generateAudio !== false;
+      const audioChoices = videoAudioChoices(currentVideoModelEntry());
+      const generateAudio = !['false','off','no','0'].includes(String(settings.generateAudio).toLowerCase());
       // ★ 判据用 `Number.isFinite` 而不是 `|| 1`：用户把数量设成 0 是非法值，兜到 1。
       const count = VIDEO_SPEC_COUNTS.includes(Number(settings.generateCount)) ? Number(settings.generateCount) : 1;
       const bounds = videoDurationBounds();
       const ratios = VIDEO_SPEC_RATIOS;
       const resolutions = VIDEO_SPEC_RESOLUTIONS;
 
-      const aspectCards = ratios.map(value => `<div class="libtv-pset__aspect-card${value === aspect ? ' is-active' : ''}" data-vspec-ratio="${escapeHtml(value)}" role="button" tabindex="0" title="${escapeHtml(videoSpecRatioLabel(value))}"><div class="libtv-pset__aspect-preview">${value === 'adaptive' ? '<span class="vspec-auto-mark"></span>' : `<div style="${aspectBoxStyle(value)}"></div>`}</div><span>${escapeHtml(videoSpecRatioLabel(value))}</span></div>`).join('');
-      const resRow = resolutions.map(value => `<div class="libtv-pset__btn${value === resolution ? ' is-active' : ''}" data-vspec-resolution="${escapeHtml(value)}" role="button" tabindex="0">${escapeHtml(value)}</div>`).join('');
-      const countRow = VIDEO_SPEC_COUNTS.map(value => `<div class="libtv-pset__btn${value === count ? ' is-active' : ''}" data-vspec-count="${value}" role="button" tabindex="0">${value}个</div>`).join('');
-      // ★ 时长的两种形态：登记了离散档 → 档位按钮（上游只认这几个值，滑杆拖中间会被拒）；
-      //   否则 → 沿用滑杆（5~15s，或登记表给的区间）。
-      const durationShape = videoSpecDurationShape();
-      const durationStepBtns = durationShape && durationShape.steps.length > 1 && durationShape.steps.length <= 8
-        ? durationShape.steps.map(sec => `<div class="libtv-pset__btn${sec === duration ? ' is-active' : ''}" data-vspec-duration="${sec}" role="button" tabindex="0">${sec}s</div>`).join('')
-        : '';
-      const durationHint = durationShape
-        ? (durationShape.steps.length === 1
-            ? `该模型固定 ${durationShape.steps[0]} 秒`
-            : (durationStepBtns ? `该模型仅支持 ${durationShape.steps.join(' / ')} 秒` : `该模型支持 ${durationShape.min}~${durationShape.max} 秒`))
-        : `支持 ${bounds.min}~${bounds.max} 秒`;
+      const aspectCards = ratios.map(value => `<div class="model-pset__aspect-card${value === aspect ? ' is-active' : ''}" data-vspec-ratio="${escapeHtml(value)}" role="button" tabindex="0" title="${escapeHtml(videoSpecRatioLabel(value))}"><div class="model-pset__aspect-preview">${value === 'adaptive' ? '<span class="vspec-auto-mark"></span>' : `<div style="${aspectBoxStyle(value)}"></div>`}</div><span>${escapeHtml(videoSpecRatioLabel(value))}</span></div>`).join('');
+      const resRow = resolutions.map(value => `<div class="model-pset__btn${value === resolution ? ' is-active' : ''}" data-vspec-resolution="${escapeHtml(value)}" role="button" tabindex="0">${escapeHtml(value)}</div>`).join('');
+      const countRow = VIDEO_SPEC_COUNTS.map(value => `<div class="model-pset__btn${value === count ? ' is-active' : ''}" data-vspec-count="${value}" role="button" tabindex="0">${value}个</div>`).join('');
+      const durationHint = `支持 ${bounds.min}～${bounds.max} 秒`;
 
       const holder = document.createElement('div');
       holder.className = 'video-spec-popover';
       holder.dataset.anchorId = anchorId;
       holder.setAttribute('role', 'dialog');
       holder.setAttribute('aria-label', '比例 / 清晰度 / 视频时长 / 生成音频 / 生成数量');
-      holder.innerHTML = `<div class="libtv-pset__group"><div class="libtv-pset__title">比例</div>
-          <div class="libtv-pset__aspect-grid">${aspectCards}</div></div>
-        <div class="libtv-pset__group"><div class="libtv-pset__title">清晰度</div>
-          <div class="libtv-pset__row">${resRow}</div></div>
-        <div class="libtv-pset__group"><div class="libtv-pset__title">视频时长<i class="libtv-pset__tips" aria-hidden="true" title="${escapeHtml(durationHint)}"></i></div>
-          ${durationStepBtns ? `<div class="libtv-pset__row">${durationStepBtns}</div>` : ''}
-          <div class="libtv-pset__slider-row">
-            <input type="range" class="libtv-pset__slider" min="${bounds.min}" max="${bounds.max}" step="1" value="${duration}" aria-label="视频时长" />
-            <span class="libtv-pset__num-shell"><input type="number" class="libtv-pset__num" min="${bounds.min}" max="${bounds.max}" step="1" value="${duration}" aria-label="输入视频时长" /></span>
-            <span class="libtv-pset__unit">s</span>
+      holder.innerHTML = `<div class="model-pset__group"><div class="model-pset__title">比例</div>
+          <div class="model-pset__aspect-grid">${aspectCards}</div></div>
+        <div class="model-pset__group"><div class="model-pset__title">清晰度</div>
+          <div class="model-pset__row">${resRow}</div></div>
+        <div class="model-pset__group"><div class="model-pset__title">视频时长<i class="model-pset__tips" aria-hidden="true" title="${escapeHtml(durationHint)}"></i></div>
+          <div class="model-pset__slider-row">
+            <input type="range" class="model-pset__slider" min="${bounds.min}" max="${bounds.max}" step="1" value="${duration}" aria-label="视频时长" />
+            <span class="model-pset__num-shell"><input type="number" class="model-pset__num" min="${bounds.min}" max="${bounds.max}" step="1" value="${duration}" aria-label="输入视频时长" /></span>
+            <span class="model-pset__unit">s</span>
           </div>
-          <div class="libtv-pset__hint">${escapeHtml(durationHint)}</div></div>
-        <div class="libtv-pset__group"><div class="libtv-pset__title">生成音频<i class="libtv-pset__tips" aria-hidden="true" title="为生成的视频添加音频内容"></i></div>
-          <div class="libtv-pset__row">${[['on', '开启'], ['off', '关闭']].map(([id, label]) => `<div class="libtv-pset__btn${(id === 'on') === generateAudio ? ' is-active' : ''}" data-vspec-audio="${id}" role="button" tabindex="0">${label}</div>`).join('')}</div></div>
-        <div class="libtv-pset__group"><div class="libtv-pset__title">生成数量</div>
-          <div class="libtv-pset__row libtv-pset__row--3">${countRow}</div></div>`;
+          <div class="model-pset__hint">${escapeHtml(durationHint)}</div></div>
+        <div class="model-pset__group"><div class="model-pset__title">生成音频<i class="model-pset__tips" aria-hidden="true" title="为生成的视频添加音频内容"></i></div>
+          <div class="model-pset__row">${[[true, '开启'], [false, '关闭']].map(([value, label]) => {
+            const enabled = audioChoices?.includes(value) ?? true;
+            const active = enabled && (audioChoices?.length === 1 || value === generateAudio);
+            return `<button type="button" class="model-pset__btn${active ? ' is-active' : ''}${enabled ? '' : ' is-disabled'}" data-vspec-audio="${value ? 'on' : 'off'}" aria-pressed="${active}"${enabled ? '' : ' disabled'}>${label}</button>`;
+          }).join('')}</div>${audioChoices === null ? '<div class="model-pset__hint">此接口通过提示词传达声音要求，效果取决于模型的音频能力。</div>' : ''}</div>
+        <div class="model-pset__group"><div class="model-pset__title">生成数量</div>
+          <div class="model-pset__row model-pset__row--3">${countRow}</div></div>`;
       document.body.appendChild(holder);
       positionImageSettingsPopover(holder, anchor);
 
       const commit = () => { syncGenerationControls(); scheduleSave(); };
-      const slider = holder.querySelector('.libtv-pset__slider');
-      const numberInput = holder.querySelector('.libtv-pset__num');
+      const slider = holder.querySelector('.model-pset__slider');
+      const numberInput = holder.querySelector('.model-pset__num');
 
       const syncSliderFill = () => {
         if (!slider) return;
@@ -9721,8 +11281,6 @@ return {box:null,refresh(){},dispose(){}};
         state.generationSettings.duration = `${seconds} 秒`;
         if (slider) slider.value = String(seconds);
         if (numberInput) numberInput.value = String(seconds);
-        // ★ 档位按钮的高亮也要跟着走 —— 用户拖滑杆吸附到 8s 时，按钮要跳到 8s 那颗。
-        $$('[data-vspec-duration]', holder).forEach(el => el.classList.toggle('is-active', Number(el.dataset.vspecDuration) === seconds));
         syncSliderFill();
         commit();
       };
@@ -9735,11 +11293,6 @@ return {box:null,refresh(){},dispose(){}};
           // Auto（自适应）没有固定像素尺寸 → 只刷卡片布局，不写 media-dimension。
           syncVideoRatioLabels();
           scheduleSave();
-          return;
-        }
-        const durBtn = event.target.closest('[data-vspec-duration]');
-        if (durBtn) {
-          setDuration(durBtn.dataset.vspecDuration);
           return;
         }
         const resBtn = event.target.closest('[data-vspec-resolution]');
@@ -9756,9 +11309,13 @@ return {box:null,refresh(){},dispose(){}};
           return;
         }
         const audioBtn = event.target.closest('[data-vspec-audio]');
-        if (audioBtn) {
+        if (audioBtn && !audioBtn.disabled) {
           state.generationSettings.generateAudio = audioBtn.dataset.vspecAudio === 'on';
-          $$('[data-vspec-audio]', holder).forEach(el => el.classList.toggle('is-active', el === audioBtn));
+          state.generationSettings.audioPreferenceExplicit = true;
+          $$('[data-vspec-audio]', holder).forEach(el => {
+            el.classList.toggle('is-active', el === audioBtn);
+            el.setAttribute('aria-pressed', String(el === audioBtn));
+          });
           commit();
         }
       });
@@ -9784,9 +11341,10 @@ return {box:null,refresh(){},dispose(){}};
     //   `_extract_dock_prompts.js` 从 app.js 生成（守卫测试 `_test_dock_prompt_defaults.py`）。
     // ★ r844 新增第三张表 `emotionDynamic`：动态表情的提示词（通用文案骨架 + 每档要点正文）。
     //   以前动态那段 `@表情变化：…` 是**写死**在 `emotionDynamicPrompt()` 里的，管理员改不了。
-    let dockPrompts = { camera: {}, emotion: {}, emotionDynamic: {}, roleStudio: {} };
-    async function loadDockPrompts({requireRolePrompts = false} = {}) {
+    let dockPrompts = { camera: {}, emotion: {}, emotionDynamic: {}, roleStudio: {}, filmGuidance: {} };
+    async function loadDockPrompts({requireRolePrompts = false, requireFilmGuidance = false} = {}) {
       const result = await api('/api/dock-prompts');
+      if (requireFilmGuidance && !result?.prompts?.filmGuidance) throw new Error('影视指导提示词未载入，请确认本机服务已更新后重试。');
       if (requireRolePrompts && !result?.prompts?.roleStudio) throw new Error('角色提示词未载入，请确认本地服务已更新后重试。');
       if (result?.prompts) {
         dockPrompts = {
@@ -9794,6 +11352,7 @@ return {box:null,refresh(){},dispose(){}};
           emotion: result.prompts.emotion || {},
           emotionDynamic: result.prompts.emotionDynamic || {},
           roleStudio: result.prompts.roleStudio || {},
+          filmGuidance: result.prompts.filmGuidance || {},
         };
         window.CanvasFlowRolePrompts?.setOverrides(dockPrompts.roleStudio);
       }
@@ -9907,16 +11466,20 @@ return {box:null,refresh(){},dispose(){}};
      * `options.draft` 传表情编辑器当前的动态草稿时，动态页签的预览第一条就显示它的真实效果。
      */
     async function openDockPromptEditor(kind, options = {}) {
-      const meta = DOCK_PROMPT_EDITOR[kind];
+      const filmEditor = kind === 'filmGuidance';
+      const meta = filmEditor ? options : DOCK_PROMPT_EDITOR[kind];
       if (!meta) return;
       if (!isAdminUser()) return showToast('提示词只有管理员可以查看和修改', '×');
       // 每次打开都重拉一次：别人（或另一个标签页）刚改过也能看到最新值。
       const roleEditor = kind === 'roleStudio';
-      if (roleEditor) {
+      const nested = roleEditor || filmEditor;
+      const refreshPrompts = () => loadDockPrompts({requireRolePrompts:roleEditor, requireFilmGuidance:filmEditor});
+      if (nested) {
         try {
-          await Promise.all([loadDockPrompts({requireRolePrompts:true}), window.CanvasFlowRolePrompts.ready]);
+          await Promise.all([refreshPrompts(), roleEditor && window.CanvasFlowRolePrompts.ready]);
         } catch (error) {
-          options.onError?.(error.message || '角色提示词载入失败，请重试。');
+          if (options.onError) options.onError(error.message);
+          else showToast(error.message || '提示词载入失败，请重试。', '×');
           return;
         }
         if (!options.parentDialog?.open) return;
@@ -9930,6 +11493,7 @@ return {box:null,refresh(){},dispose(){}};
       // 条目清单：camera = 画廊的 23 条；emotion = 平静 + 10 情绪 × 5 档（带分组标题）。
       // 动态页签 = 11 项「通用文案」骨架 + 上面那 51 档（留空沿用静态，所以给 placeholder）。
       const itemsFor = tab => {
+        if (filmEditor) return tab.items;
         if (roleEditor) return window.CanvasFlowRolePrompts.entries.filter(item => item.mode === tab.id);
         if (tab.kind === 'camera') {
           return CAMERA_MOTION_PRESETS.map(preset => ({
@@ -9973,18 +11537,18 @@ return {box:null,refresh(){},dispose(){}};
         return items;
       };
 
-      const layer = document.createElement(roleEditor ? 'dialog' : 'div');
+      const layer = document.createElement(nested ? 'dialog' : 'div');
       layer.className = 'dock-prompt-layer';
-      if (roleEditor) layer.setAttribute('aria-label', meta.title);
+      if (nested) layer.setAttribute('aria-label', meta.title);
       const cardHtml = (tab, item) => {
         const entry = dockPrompts[tab.kind]?.[item.key] || {};
-        const prompt = entry.prompt || '';
+        const prompt = entry.prompt || item.defaultPrompt || '';
         const custom = Boolean(entry.custom);
         const placeholder = item.placeholder ? ` placeholder="${escapeHtml(item.placeholder)}"` : '';
         const inherit = item.placeholder
           ? `<span class="dock-prompt-inherit" title="${escapeHtml(item.hint)}：${escapeHtml(item.placeholder)}">${escapeHtml(item.hint)}：${escapeHtml(item.placeholder)}</span>`
           : '';
-        return `<article class="preset-prompt-card${custom ? ' is-custom' : ''}" data-dock-prompt-card="${escapeHtml(item.key)}" data-dock-prompt-search="${escapeHtml(`${item.group} ${item.title}`.trim())}">
+        return `<article class="preset-prompt-card${custom ? ' is-custom' : ''}${item.key === options.selectedKey ? ' is-current' : ''}" data-dock-prompt-card="${escapeHtml(item.key)}" data-dock-prompt-search="${escapeHtml(`${item.group} ${item.title}`.trim())}">
           <header class="preset-prompt-head">
             <strong>${escapeHtml(item.title)}</strong>
             ${item.group ? `<span class="dock-prompt-group">${escapeHtml(item.group)}</span>` : ''}
@@ -9998,7 +11562,7 @@ return {box:null,refresh(){},dispose(){}};
       const tabsHtml = tabs.length > 1
         ? `<div class="dock-prompt-tabs" role="tablist" aria-label="提示词类型">${tabs.map(tab => `<button type="button" role="tab" aria-selected="${tab.id === tabId}" class="${tab.id === tabId ? 'is-active' : ''}" data-dock-prompt-tab="${escapeHtml(tab.id)}">${escapeHtml(tab.label)}</button>`).join('')}</div>`
         : '';
-      layer.innerHTML = `<div class="dock-prompt-dialog"${roleEditor ? '' : ` role="dialog" aria-modal="true" aria-label="${escapeHtml(meta.title)}"`}>
+      layer.innerHTML = `<div class="dock-prompt-dialog"${nested ? '' : ` role="dialog" aria-modal="true" aria-label="${escapeHtml(meta.title)}"`}>
         <header class="dock-prompt-head">
           <div><h2>${escapeHtml(meta.title)}</h2><p data-dock-prompt-sub>${escapeHtml(tabOf(tabId).sub || '')}</p></div>
           <button type="button" class="dock-prompt-close" data-dock-prompt-close aria-label="关闭">×</button>
@@ -10019,8 +11583,12 @@ return {box:null,refresh(){},dispose(){}};
           <span class="dock-prompt-hint" data-dock-prompt-hint role="status"></span>
         </footer>
       </div>`;
+      const lifetime = new AbortController();
       document.body.appendChild(layer);
-      if (roleEditor) layer.showModal();
+      if (nested) {
+        layer.showModal();
+        options.parentDialog?.addEventListener('close', () => layer.remove(), {once:true,signal:lifetime.signal});
+      }
 
       const list = layer.querySelector('[data-dock-prompt-list]');
       const summary = layer.querySelector('[data-dock-prompt-summary]');
@@ -10037,7 +11605,7 @@ return {box:null,refresh(){},dispose(){}};
       const readTable = () => {
         const table = {};
         list.querySelectorAll('[data-dock-prompt-key]').forEach(area => {
-          if (!roleEditor || area.value !== area.defaultValue) table[area.dataset.dockPromptKey] = area.value;
+          if (!nested || area.value !== area.defaultValue) table[area.dataset.dockPromptKey] = area.value;
         });
         return table;
       };
@@ -10088,7 +11656,7 @@ return {box:null,refresh(){},dispose(){}};
       const paintSummary = () => {
         const tab = tabOf(activeTab);
         const items = itemsFor(tab);
-        if (roleEditor && search.value.trim()) {
+        if (nested && search.value.trim()) {
           const visible = list.querySelectorAll('[data-dock-prompt-card]:not([hidden])').length;
           summary.textContent = visible ? `找到 ${visible} 项` : '没有匹配的提示词';
           return;
@@ -10117,8 +11685,9 @@ return {box:null,refresh(){},dispose(){}};
         });
         if (subEl) subEl.textContent = tab.sub || '';
         if (search) search.value = '';
-        if (roleEditor) {
+        if (nested) {
           list.parentElement.scrollTop = 0;
+          if (filmEditor) list.querySelector('.is-current')?.scrollIntoView({block:'nearest'});
           hint.textContent = '保存或恢复仅作用于当前分类，对所有项目生效。';
         }
         if (previewEl) previewEl.hidden = tab.kind !== 'emotionDynamic';
@@ -10132,21 +11701,22 @@ return {box:null,refresh(){},dispose(){}};
         list.querySelectorAll('[data-dock-prompt-card]').forEach(card => {
           card.hidden = Boolean(query) && !String(card.dataset.dockPromptSearch || '').toLowerCase().includes(query);
         });
-        if (roleEditor) paintSummary();
+        if (nested) paintSummary();
       });
       layer.addEventListener('input', event => {
         const area = event.target?.closest?.('[data-dock-prompt-key]');
         if (!area) return;
         const count = layer.querySelector(`[data-dock-prompt-count="${CSS.escape(area.dataset.dockPromptKey)}"]`);
         if (count) count.textContent = `${area.value.length} 字`;
-        if (!roleEditor) drafts[activeTab] = readTable();
+        if (!nested) drafts[activeTab] = readTable();
         paintPreview();
       });
       const close = () => {
-        if (roleEditor && layer.open) layer.close();
+        lifetime.abort();
+        if (nested && layer.open) layer.close();
         layer.remove();
       };
-      if (roleEditor) {
+      if (nested) {
         layer.addEventListener('cancel', event => { event.preventDefault(); close(); });
         layer.addEventListener('keydown', event => event.stopPropagation());
         layer.addEventListener('keyup', event => event.stopPropagation());
@@ -10162,9 +11732,14 @@ return {box:null,refresh(){},dispose(){}};
         }
         const saveButton = event.target.closest('[data-dock-prompt-save]');
         const resetButton = event.target.closest('[data-dock-prompt-reset]');
-        if (roleEditor && (saveButton || resetButton)) {
+        if (nested && (saveButton || resetButton)) {
           const tab = tabOf(activeTab);
           const changes = resetButton ? Object.fromEntries(itemsFor(tab).map(item => [item.key, ''])) : readTable();
+          if (filmEditor && !resetButton) {
+            for (const item of itemsFor(tab)) {
+              if (changes[item.key]?.trim() === item.defaultPrompt?.trim()) changes[item.key] = '';
+            }
+          }
           if (!Object.keys(changes).length) { hint.textContent = '当前分类没有待保存的修改。'; return; }
           const buttons = layer.querySelectorAll('[data-dock-prompt-save], [data-dock-prompt-reset], [data-dock-prompt-tab]');
           buttons.forEach(button => { button.disabled = true; });
@@ -10172,9 +11747,10 @@ return {box:null,refresh(){},dispose(){}};
           hint.textContent = '正在保存…';
           try {
             const result = await api('/api/dock-prompts', { method: 'PUT', throwOnError: true,
-              body: JSON.stringify({partial:true, prompts:{roleStudio:changes}}) });
+              body: JSON.stringify({partial:true, prompts:{[tab.kind]:changes}}) });
             if (!result?.ok || !result.partial) throw new Error('服务未确认保存，请刷新后重试。');
-            await loadDockPrompts({requireRolePrompts:true});
+            await refreshPrompts();
+            options.onSaved?.();
             if (!layer.isConnected) return;
             delete drafts[tab.id];
             renderTab(tab.id);
@@ -10212,8 +11788,8 @@ return {box:null,refresh(){},dispose(){}};
         }
       });
       // 打开时给个焦点提示（面板本身滚动，不抢焦点）
-      if (!roleEditor && hint) hint.textContent = '改动会立即对所有人生效（全局一套）';
-      if (roleEditor) search.focus({preventScroll:true});
+      if (!nested && hint) hint.textContent = '改动会立即对所有人生效（全局一套）';
+      if (nested) search.focus({preventScroll:true});
       setTimeout(() => layer.classList.add('is-open'), 0);
     }
 
@@ -10251,6 +11827,14 @@ return {box:null,refresh(){},dispose(){}};
     }
     function writeCameraFavorites(set) {
       try { localStorage.setItem(CAMERA_FAV_KEY, JSON.stringify(Array.from(set))); } catch (error) { /* 忽略 */ }
+    }
+
+    function updateCameraMoveLabel(name) {
+      const label = $('#cameraMoveLabel');
+      if (!label) return;
+      const selected = name && name !== '无运镜';
+      label.textContent = selected ? name : '运镜';
+      label.closest('button').title = selected ? `运镜 · ${name}` : '运镜';
     }
 
     function insertCameraMotionToken(name) {
@@ -10390,8 +11974,7 @@ return {box:null,refresh(){},dispose(){}};
           const name = card.dataset.motionName;
           insertCameraMotionToken(name);
           state.generationSettings.cameraMove = name;
-          const label = $('#cameraMoveLabel');
-          if (label) label.textContent = name;
+          updateCameraMoveLabel(name);
           scheduleSave();
           layer.remove();
           showToast(`已插入运镜：${name}`, '🎬');
@@ -10968,36 +12551,6 @@ return {box:null,refresh(){},dispose(){}};
       const live = new Set($$('.flow-node').map(n => n.dataset.nodeId));
       $$('.node-preset-panel').forEach(p => { if (!live.has(p.dataset.presetFor)) p.remove(); });
     }
-    // 替换素材：挑一个本地视频替换当前节点成片。
-    // **必须落盘**：以前直接 `URL.createObjectURL(file)` 塞进 dataset.videoUrl，
-    // 那个 blob: 地址只活在当前标签页 —— 刷新就没了，分享页更拿不到（快照里是个死链接）。
-    // 现在先传到服务端换回 /media/<file>，节点存真地址，刷新/分享都能播。
-    function replaceVideoSource(node) {
-      if (!node) return;
-      const input = document.createElement('input');
-      input.type = 'file';
-      input.accept = 'video/*';
-      input.style.display = 'none';
-      input.addEventListener('change', async () => {
-        const file = input.files?.[0];
-        input.remove();
-        if (!file) return;
-        remember();
-        // 先给个即时反馈（blob 预览），再等上传结果换成持久地址 —— 大视频上传要几秒。
-        setModelNodeVideo(node, URL.createObjectURL(file));
-        scheduleSave();
-        refreshQuickToolbarState();
-        const saved = await uploadMediaFile(file);
-        if (!saved?.url) return;                       // 失败时已 toast，保留 blob 预览不炸掉界面
-        if (!document.contains(node)) return;          // 上传期间节点被删了就别再写
-        setModelNodeVideo(node, saved.url);
-        node.dataset.mediaId = saved.mediaId || '';
-        scheduleSave();
-        showToast(`已替换为「${file.name}」`, '↔');
-      });
-      document.body.appendChild(input);
-      input.click();
-    }
     // 把 <video> 当前画面抓成 PNG（跨域 / 未就绪时返回空串）。
     function drawVideoFrame(video, maxWidth = 1280) {
       const vw = video?.videoWidth || 0, vh = video?.videoHeight || 0;
@@ -11094,17 +12647,6 @@ return {box:null,refresh(){},dispose(){}};
     const VIDEO_SPEC_RESOLUTIONS = ['480P', '720P', '1080P', '4K'];
     const VIDEO_SPEC_COUNTS = [1, 2, 4];
     const videoSpecRatioLabel = value => VIDEO_SPEC_RATIO_LABELS[value] || value;
-    // ★★★ 「时长」也是**语义规格键**（与 aspectRatio / resolution / count 同级，2026-09-25）。
-    //   登记表里该模型的 `duration` 行 → 投影成一个**秒数数组**（升序、去重、只留正整数）。
-    //   形状三态（`videoSpecDurationShape()`）：
-    //     · `null`（没登记 / 行里没选项）→ 老行为：滑杆 5~15s，档位不限
-    //     · `{mode:'free', min, max}`（登记了区间但不是「离散档位」）→ 滑杆收窄到该区间
-    //     · `{mode:'steps', steps:[...]}`（登记了具体档位）→ 滑杆按档位吸附 + 显示档位按钮
-    //   ★ 为什么要「吸附」这一步：上游对很多模型只认固定档（如 vo3.1 只认 8s、
-    //     即梦3.5Pro 只认 4/8/12），滑杆拖到 7s 会被上游拒或静默改成 8s →
-    //     面板显示 7s、成片 8s，用户以为坏了。吸附 = 面板就只可能显示上游认的值。
-    const VIDEO_SPEC_DURATIONS = [];
-    const VIDEO_SPEC_DURATION_LABELS = {};
     // 当前值不在标准选项里（旧存档 / 模型特有档位）时，把它插到列表里，别让选中项凭空消失。
     function withCurrentOption(options, current) {
       const list = options.slice();
@@ -11148,6 +12690,54 @@ return {box:null,refresh(){},dispose(){}};
         return body.innerText;
       }
       return body.textContent || '';
+    }
+    function promptPresetHash(prompt) {
+      const text = prompt.trim();
+      let hash = 2166136261;
+      for (let index = 0; index < text.length; index++) {
+        hash = Math.imul(hash ^ text.charCodeAt(index), 16777619);
+      }
+      return text.length.toString(36) + '-' + (hash >>> 0).toString(36);
+    }
+    function promptLibraryWorkspaceKey() {
+      return JSON.stringify([currentUser()?.id || 'local', currentWorkspaceId()]);
+    }
+    // Positioning the toolbar also refreshes its buttons during pan and zoom.
+    // Keep the last shelf lookup until the text, workspace or library changes.
+    let lastPresetLookup = null;
+    function invalidatePresetLookup() {
+      lastPresetLookup = null;
+      refreshQuickToolbarState();
+    }
+    window.addEventListener('canvasflow:prompt-library-changed', invalidatePresetLookup);
+    window.addEventListener('storage', event => {
+      if (!event.key || event.key.startsWith('canvasflow.prompt-library.v1:')) invalidatePresetLookup();
+    });
+    function textPresetSaveReason(node) {
+      const text = textNodeText(node).trim();
+      if (!text) return '请先输入提示词内容';
+      if (!nodeLabelEl(node)?.textContent.trim()) return '请先输入提示词名称';
+      if (text.length > 5000 && Array.from(text).length > 5000) return '文本内容超过5000字，不支持保存为预设';
+      const workspaceKey = promptLibraryWorkspaceKey();
+      if (!lastPresetLookup || lastPresetLookup.text !== text || lastPresetLookup.workspaceKey !== workspaceKey) {
+        lastPresetLookup = {text, workspaceKey, hash:promptPresetHash(text), saved:window.CanvasPromptLibrary.hasSavedText({text, workspaceKey})};
+      }
+      return node.dataset.promptPresetBaseline === lastPresetLookup.hash || lastPresetLookup.saved ? '提示词已保存' : '';
+    }
+    function saveTextNodePreset(node) {
+      if (textPresetSaveReason(node)) return;
+      const text = textNodeText(node).trim();
+      try {
+        const saved = window.CanvasPromptLibrary.saveFromNode({title:nodeLabel(node), text, workspaceKey:promptLibraryWorkspaceKey()});
+        if (saved) {
+          node.dataset.promptPresetBaseline = promptPresetHash(text);
+          scheduleSave();
+          showToast('已保存至 预设提示词-我的', '✓');
+        }
+        invalidatePresetLookup();
+      } catch {
+        showToast('保存失败，请检查本机存储空间和浏览器权限。', 'ⓘ');
+      }
     }
     // 文本节点卡片里没有正文时不给「双击编辑」入口：去掉 hover 手型与提示，双击也不进编辑态。
     function syncPromptNodeTextState(node) {
@@ -11233,11 +12823,12 @@ return {box:null,refresh(){},dispose(){}};
       const raw = (audioNodeTrack(node)?.name || nodeLabelEl(node)?.textContent || 'audio').trim() || 'audio';
       return raw.replace(/[\\/:*?"<>|]+/g, '_').slice(0, 40) || 'audio';
     }
-    function audioExtension(dataUrl) {
-      if (/^data:audio\/mpeg/.test(dataUrl)) return 'mp3';
-      if (/^data:audio\/ogg/.test(dataUrl)) return 'ogg';
-      if (/^data:audio\/(mp4|m4a)/.test(dataUrl)) return 'm4a';
-      return 'wav';
+    function audioExtension(source) {
+      if (source.startsWith('data:')) {
+        const mime = source.slice(5, source.indexOf(';'));
+        return mime === 'audio/m4a' ? '.m4a' : MEDIA_EXT_BY_MIME[mime] || '.wav';
+      }
+      return source.split(/[?#]/, 1)[0].match(/\.(mp3|m4a|wav|ogg|opus|flac|aac|weba|webm)$/i)?.[0].toLowerCase() || '.wav';
     }
     // 上传素材到素材库：优先**原始二进制落盘**（r684）。
     // 老实现把 base64 塞进 JSON，服务端 `len(data) > 5MB` 就不存 data，
@@ -11429,7 +13020,9 @@ return {box:null,refresh(){},dispose(){}};
       if (!data) return showToast('这个音频节点还没有音频', '×');
       const link = document.createElement('a');
       link.href = data;
-      link.download = `${audioNodeFileName(node)}.${audioExtension(data)}`;
+      const name = audioNodeFileName(node);
+      const ext = audioExtension(data);
+      link.download = name.toLowerCase().endsWith(ext) ? name : name + ext;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -11719,8 +13312,6 @@ return {box:null,refresh(){},dispose(){}};
     function openEmotionEditor() {
       const existing = $('.ftv-emotion-dialog-layer');
       if (existing) { existing.remove(); return; }
-      // ★★★ r860：音频节点也走这个入口（底栏 `#emotionBtn` 现在三种节点都显示），
-      //   但**落地方式不同** —— 见 `applyAudioEmotion()` 的注释。这里先判定上下文。
       const audioContext = $('.flow-node.selected')?.dataset.node === 'audio';
       if (audioContext && !audioEmotionSupported()) {
         return showToast('当前音频模型没有情绪参数，可在「偏好设置 · 模型管理 · 音频规格」里为它登记 emotion / emotion_scale', '☺');
@@ -12921,7 +14512,7 @@ return {box:null,refresh(){},dispose(){}};
         // ★ 不支持的档位**不标选中**：`is-active` 与 `is-disabled` 同时挂会互相打架
         //   （用户会看到"一个灰着的按钮是当前值"）。该模型一档都不支持时，四段里
         //   画质这一段就是"没有选中项 + 全灰 + 一行说明"，语义最清楚。
-        const cls = `libtv-pset__btn${ok && id === quality ? ' is-active' : ''}${ok ? '' : ' is-disabled'}`;
+        const cls = `model-pset__btn${ok && id === quality ? ' is-active' : ''}${ok ? '' : ' is-disabled'}`;
         const attrs = ok ? ' tabindex="0"' : ' tabindex="-1" aria-disabled="true" title="当前生图模型不支持该画质档"';
         return `<div class="${cls}" data-image-quality="${id}" role="button"${attrs}>${label}</div>`;
       }).join('');
@@ -12930,22 +14521,22 @@ return {box:null,refresh(){},dispose(){}};
       const qualityHint = !Array.isArray(supportedQualities) ? ''
         : supportedQualities.length
           ? (supportedLabels.length < IMAGE_QUALITY_OPTIONS.length
-            ? `<div class="libtv-pset__hint">当前模型仅支持：${supportedLabels.join(' / ')}</div>`
+            ? `<div class="model-pset__hint">当前模型仅支持：${supportedLabels.join(' / ')}</div>`
             : '')
-          : '<div class="libtv-pset__hint">当前模型不支持画质设置，该档位不会发往上游</div>';
+          : '<div class="model-pset__hint">当前模型不支持画质设置，该档位不会发往上游</div>';
       const holder = document.createElement('div');
       holder.className = 'image-settings-popover';
       holder.dataset.anchorId = anchorId;
       holder.setAttribute('role', 'dialog');
-      holder.setAttribute('aria-label', '画质 / 清晰度 / 比例 / 生成数量');
-      holder.innerHTML = `<div class="libtv-pset__group"><div class="libtv-pset__title">画质</div>
-          <div class="libtv-pset__row">${qualityRow}</div>${qualityHint}</div>
-        <div class="libtv-pset__group"><div class="libtv-pset__title">清晰度</div>
-          <div class="libtv-pset__row">${IMAGE_RES_TIERS.map(value => `<div class="libtv-pset__btn${value === tier ? ' is-active' : ''}" data-res-tier="${value}" role="button" tabindex="0">${value}</div>`).join('')}</div></div>
-        <div class="libtv-pset__group"><div class="libtv-pset__title">比例</div>
-          <div class="libtv-pset__aspect-grid">${IMAGE_ASPECT_RATIOS.map(value => `<div class="libtv-pset__aspect-card${value === aspect ? ' is-active' : ''}" data-aspect="${value}" role="button" tabindex="0" title="${aspectCardLabel(value)}"><div class="libtv-pset__aspect-preview">${isAutoAspect(value) ? '<span class="libtv-pset__aspect-auto">自适应</span>' : `<div style="${aspectBoxStyle(value)}"></div>`}</div><span>${aspectCardLabel(value)}</span></div>`).join('')}</div></div>
-        <div class="libtv-pset__group"><div class="libtv-pset__title">生成数量</div>
-          <div class="libtv-pset__row">${IMAGE_COUNTS.map(value => `<div class="libtv-pset__btn${value === count ? ' is-active' : ''}" data-image-count="${value}" role="button" tabindex="0">${value}张</div>`).join('')}</div></div>`;
+      holder.setAttribute('aria-label', '画质 / 清晰度 / 比例 / 生成数量 / 背景');
+      holder.innerHTML = `<div class="model-pset__group"><div class="model-pset__title">画质</div>
+          <div class="model-pset__row">${qualityRow}</div>${qualityHint}</div>
+        <div class="model-pset__group"><div class="model-pset__title">清晰度</div>
+          <div class="model-pset__row">${IMAGE_RES_TIERS.map(value => `<div class="model-pset__btn${value === tier ? ' is-active' : ''}" data-res-tier="${value}" role="button" tabindex="0">${value}</div>`).join('')}</div></div>
+        <div class="model-pset__group"><div class="model-pset__title">比例</div>
+          <div class="model-pset__aspect-grid">${IMAGE_ASPECT_RATIOS.map(value => `<div class="model-pset__aspect-card${value === aspect ? ' is-active' : ''}" data-aspect="${value}" role="button" tabindex="0" title="${aspectCardLabel(value)}"><div class="model-pset__aspect-preview">${isAutoAspect(value) ? '<span class="model-pset__aspect-auto">自适应</span>' : `<div style="${aspectBoxStyle(value)}"></div>`}</div><span>${aspectCardLabel(value)}</span></div>`).join('')}</div></div>
+        <div class="model-pset__group"><div class="model-pset__title">生成数量</div>
+          <div class="model-pset__row">${IMAGE_COUNTS.map(value => `<div class="model-pset__btn${value === count ? ' is-active' : ''}" data-image-count="${value}" role="button" tabindex="0">${value}张</div>`).join('')}</div></div>`;
       document.body.appendChild(holder);
       addImageUpstreamControls(holder,anchor);
       positionImageSettingsPopover(holder, anchor);
@@ -13099,190 +14690,6 @@ return {box:null,refresh(){},dispose(){}};
       }
       // 比例/清晰度一改，空图片节点上的规格标签要立刻跟上（否则它还挂着旧的目标尺寸）。
       syncImageDimensionLabels();
-      // 摄像机按钮的蓝点 / tooltip 也跟着刷新。
-      syncCameraControlLabels();
-    }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    const CAMERA_CELL_H = 96;
-    const CAMERA_FRAME_TOP = 30;
-    const CAMERA_CHEVRON_DOWN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
-    const CAMERA_CHEVRON_UP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>';
-
-    function cameraColumnIndex(group, key) {
-      const items = cameraLibraryItems(group);
-      if (!items.length) return 0;
-      const fallback = () => {
-        const idx = items.findIndex(item => item.default === true);
-        return idx >= 0 ? idx : 0;
-      };
-      if (!key) return fallback();
-      const idx = items.findIndex(item => item.key === key);
-      return idx >= 0 ? idx : fallback();
-    }
-    function cameraColumnHtml(col, cam) {
-      const items = cameraLibraryItems(col.key);
-      if (!items.length) return '';
-      const hasImage = items.some(item => item.thumb);
-      const index = cameraColumnIndex(col.key, cam[col.key]);
-      const cells = items.map((item, i) => {
-        const active = i === index;
-        const visual = item.thumb
-          ? `<img src="${escapeHtml(item.thumb)}" alt="" draggable="false" />`
-          : `<span class="camera-cell__num">${escapeHtml(String(item.name || '').replace(/\s*mm$/i, ''))}</span>`;
-        return `<button type="button" class="camera-cell${active ? ' is-active' : ''}${hasImage ? ' camera-cell--img' : ''}" data-camera-pick="${i}" aria-label="${escapeHtml(item.name || '')}">${visual}</button>`;
-      }).join('');
-      const current = items[index] || {};
-      const caption = col.big ? (col.unit || '') : (current.name || '');
-      return `<div class="camera-col" data-camera-col="${col.key}" data-camera-index="${index}">
-        <div class="camera-col__arrow"><button type="button" class="camera-col__nav" data-camera-step="-1" aria-label="上一个${col.title}"${index === 0 ? ' disabled' : ''}>${CAMERA_CHEVRON_UP}</button></div>
-        <div class="camera-col__window">
-          <div class="camera-col__frame"><span class="camera-col__title">${col.title}</span></div>
-          <div class="camera-col__viewport"><div class="camera-col__track" style="transform:translateY(${-CAMERA_CELL_H * index + CAMERA_FRAME_TOP}px)">${cells}</div></div>
-        </div>
-        <div class="camera-col__arrow"><button type="button" class="camera-col__nav" data-camera-step="1" aria-label="下一个${col.title}"${index === items.length - 1 ? ' disabled' : ''}>${CAMERA_CHEVRON_DOWN}</button></div>
-        <span class="camera-col__label" title="${escapeHtml(current.name || '')}">${escapeHtml(caption)}</span>
-      </div>`;
-    }
-    function cameraColumnsHtml(cam) {
-      // 原版在每列**两侧**都放分隔线（4 列 → 5 条）：首尾各一条，所以最左/最右也有竖线。
-      const divider = '<span class="camera-col__divider" aria-hidden="true"><i></i></span>';
-      return divider + CAMERA_COLUMNS.map(col => cameraColumnHtml(col, cam)).join(divider) + divider;
-    }
-    // 只改 transform / 选中态 / 值标签 / 箭头禁用态，**不重建 DOM** —— 否则轮播的 0.3s 过渡会丢。
-    function syncCameraPanel(holder, cam) {
-      CAMERA_COLUMNS.forEach(col => {
-        const colEl = holder.querySelector(`[data-camera-col="${col.key}"]`);
-        if (!colEl) return;
-        const items = cameraLibraryItems(col.key);
-        if (!items.length) return;
-        const index = cameraColumnIndex(col.key, cam[col.key]);
-        const current = items[index] || {};
-        colEl.dataset.cameraIndex = String(index);
-        const track = colEl.querySelector('.camera-col__track');
-        if (track) track.style.transform = `translateY(${-CAMERA_CELL_H * index + CAMERA_FRAME_TOP}px)`;
-        colEl.querySelectorAll('.camera-cell').forEach((cell, i) => cell.classList.toggle('is-active', i === index));
-        const label = colEl.querySelector('.camera-col__label');
-        if (label) {
-          const caption = col.big ? (col.unit || '') : (current.name || '');
-          label.textContent = caption;
-          label.title = current.name || '';
-        }
-        const ups = colEl.querySelectorAll('.camera-col__nav');
-        if (ups[0]) ups[0].disabled = index === 0;
-        if (ups[1]) ups[1].disabled = index === items.length - 1;
-      });
-      const stateEl = holder.querySelector('.camera-panel__state');
-      if (stateEl) stateEl.textContent = cam.enabled ? '开启' : '关闭';
-      const sw = holder.querySelector('.camera-switch');
-      if (sw) { sw.classList.toggle('is-on', cam.enabled); sw.setAttribute('aria-checked', cam.enabled ? 'true' : 'false'); }
-    }
-    function positionCameraPanel(holder, anchor) {
-      placeFloatingPanel(holder, anchor, 642, 300);
-    }
-    function syncCameraControlLabels() {
-      const cam = normalizeCameraControl(state.imageGenerationSettings?.cameraControl);
-      const dot = $('#cameraControlDot');
-      if (dot) dot.hidden = !cam.enabled;
-      const btn = $('#cameraControlBtn');
-      if (btn) {
-        btn.title = cam.enabled ? `摄像机：${cameraControlSummary(cam)}` : '摄像机（已关闭）';
-        btn.classList.toggle('is-on', cam.enabled);
-      }
-    }
-    function openCameraPanel(anchor) {
-      const existing = $('.camera-panel');
-      const anchorId = anchor?.id || '';
-      if (existing && existing.dataset.anchorId === anchorId) { existing.remove(); return; }
-      existing?.remove();
-      const cam = normalizeCameraControl(state.imageGenerationSettings?.cameraControl);
-      const holder = document.createElement('div');
-      holder.className = 'camera-panel';
-      holder.dataset.anchorId = anchorId;
-      holder.setAttribute('role', 'dialog');
-      holder.setAttribute('aria-label', '摄像机');
-      holder.innerHTML = `<div class="camera-panel__head"><strong>摄像机</strong><button type="button" class="camera-panel__close" aria-label="关闭">×</button></div>
-        <div class="camera-panel__cols">${cameraColumnsHtml(cam)}</div>
-        <div class="camera-panel__foot">
-          <span class="camera-panel__state">${cam.enabled ? '开启' : '关闭'}</span>
-          <button type="button" class="camera-switch${cam.enabled ? ' is-on' : ''}" role="switch" aria-checked="${cam.enabled ? 'true' : 'false'}" aria-label="启用摄像机"><span></span></button>
-        </div>`;
-      document.body.appendChild(holder);
-      positionCameraPanel(holder, anchor);
-
-      const apply = patch => {
-        const next = normalizeCameraControl({ ...normalizeCameraControl(state.imageGenerationSettings?.cameraControl), ...patch });
-        state.imageGenerationSettings.cameraControl = next;
-        // 只改 transform / 选中态（不重建 DOM），保住轮播的 0.3s 过渡。
-        syncCameraPanel(holder, next);
-        syncCameraControlLabels();
-        scheduleSave();
-      };
-      const step = (group, delta) => {
-        const items = cameraLibraryItems(group);
-        if (!items.length) return;
-        const current = normalizeCameraControl(state.imageGenerationSettings.cameraControl)[group];
-        const index = cameraColumnIndex(group, current);
-
-        const nextIndex = Math.min(items.length - 1, Math.max(0, index + delta));
-        if (nextIndex === index) return;
-        apply({ [group]: items[nextIndex].key });
-      };
-      holder.addEventListener('click', event => {
-        if (event.target.closest('.camera-panel__close')) { holder.remove(); return; }
-        const sw = event.target.closest('.camera-switch');
-        if (sw) {
-          const cam2 = normalizeCameraControl(state.imageGenerationSettings.cameraControl);
-          apply({ enabled: !cam2.enabled });
-          return;
-        }
-        const nav = event.target.closest('[data-camera-step]');
-        if (nav) {
-          if (nav.disabled) return;
-          step(nav.closest('[data-camera-col]')?.dataset.cameraCol, Number(nav.dataset.cameraStep));
-          return;
-        }
-        // 点任意一格 = 直接选中它（原版没有「弹出列表」这一步）。
-        const pick = event.target.closest('[data-camera-pick]');
-        if (pick) {
-          const group = pick.closest('[data-camera-col]')?.dataset.cameraCol;
-          const items = cameraLibraryItems(group);
-          const item = items[Number(pick.dataset.cameraPick)];
-          if (group && item) apply({ [group]: item.key });
-        }
-      });
-      // 滚轮换档：原版 |deltaY| > 15 才动，350ms 节流。
-      let wheelLock = null;
-      holder.addEventListener('wheel', event => {
-        const win = event.target.closest('.camera-col__window');
-        if (!win) return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (wheelLock) return;
-        if (Math.abs(event.deltaY) < 15) return;
-        const group = win.closest('[data-camera-col]')?.dataset.cameraCol;
-        step(group, event.deltaY > 0 ? 1 : -1);
-        wheelLock = setTimeout(() => { wheelLock = null; }, 350);
-      }, { passive: false });
-      const onOutside = event => {
-        if (!document.contains(holder)) { document.removeEventListener('pointerdown', onOutside, true); return; }
-        if (holder.contains(event.target) || anchor?.contains(event.target)) return;
-        holder.remove();
-        document.removeEventListener('pointerdown', onOutside, true);
-      };
-      setTimeout(() => document.addEventListener('pointerdown', onOutside, true), 0);
     }
 
     // ----- 源文件节点 -----
@@ -13335,11 +14742,13 @@ return {box:null,refresh(){},dispose(){}};
     const RETIRED_NODE_TYPES = new Set(['charview', 'animation', 'storyboard', 'markdown', 'panorama']);
 
     function makeNode(type, options = {}) {
+      if (type === 'element-replace') return makeElementReplaceNode(options);
+      if (type === 'shot-breakdown') return window.CanvasShotBreakdown.create(shotBreakdownHost(), options);
       if (['prompt', 'image', 'audio', 'model', 'output', 'sourcefile', 'director', 'script'].includes(type)) return makeMediaNode(type, options);
       const presets = {
         prompt: ['文本节点', '描述镜头、动作、情绪和光线，让 AI 理解你的想法。', 'PROMPT', '✦', '草稿', 'draft'],
         image: ['图片节点', '上传一张图片作为首帧或风格参考。', 'IMAGE REFERENCE', '▧', '待上传', 'draft'],
-        audio: ['音频节点', '选择音乐或描述你想要的声音氛围。', 'AUDIO', '≋', '待添加', 'draft'],
+        audio: ['音频节点', '', 'AUDIO', '≋', '待添加', 'draft'],
         output: ['视频节点', '', 'VIDEO OUTPUT', '▶', '未生成', 'waiting'],
       }[type];
       if (type === 'model' && nodeTemplates.model) {
@@ -13728,18 +15137,164 @@ return {box:null,refresh(){},dispose(){}};
       return Boolean(preview && (preview.classList.contains('has-image')
         || preview.dataset.previewData || preview.dataset.previewMedia));
     }
-    // 画面区域保持纯展示：不再绑定点击放大预览（图片与视频一致）。
-    function ensureImagePreviewControl(node) {
-      if (!node?.matches?.('.image-node')) return;
-      const preview = node.querySelector('.image-media-preview');
-      if (!preview || preview.dataset.previewBound) return;
-      preview.dataset.previewBound = '1';
-      preview.removeAttribute('role');
-      preview.removeAttribute('tabindex');
-      preview.title = '';
+    function ensureMediaPreviewControl(node) {
+      if (!node?.matches?.('.image-node, .model-node, .output-node, .audio-node')) return;
+      const preview = node.querySelector('.media-preview, .output-preview');
+      if (!preview) return;
+      if (node.matches('.image-node')) {
+        renderImageResultStack(node);
+        preview.removeAttribute('role');
+        preview.removeAttribute('tabindex');
+        preview.title = '';
+      }
+      if (preview.querySelector('.media-replace-trigger')) return;
+      const replace = document.createElement('button');
+      replace.type = 'button';
+      replace.className = 'media-replace-trigger';
+      replace.title = '替换素材';
+      replace.setAttribute('aria-label', '替换素材');
+      replace.setAttribute('aria-haspopup', 'menu');
+      replace.setAttribute('aria-expanded', 'false');
+      replace.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 4-4 4 4 4M3 8h16m-2 12 4-4-4-4m4 4H5"/></svg>';
+      replace.addEventListener('click', event => {
+        event.stopPropagation();
+        openMediaReplacement(node, replace);
+      });
+      preview.append(replace);
     }
 
-    function createOutputVideoSurface(video) {
+    function closeImageResultStack(restoreFocus = false) {
+      const node = expandedImageStackNode;
+      expandedImageStackNode = null;
+      if (!node?.isConnected) return;
+      renderImageResultStack(node);
+      if (restoreFocus) node.querySelector('.image-stack-toggle')?.focus({preventScroll:true});
+    }
+
+    function renderImageResultStack(node) {
+      const preview = node.querySelector('.image-media-preview');
+      if (!preview) return;
+      const results = readImageResults(node);
+      let deck = node.querySelector('.image-stack-deck');
+      if (results.length < 2) {
+        if (expandedImageStackNode === node) expandedImageStackNode = null;
+        deck?.remove();
+        return;
+      }
+      if (!deck) {
+        deck = document.createElement('div');
+        deck.className = 'image-stack-deck';
+        deck.setAttribute('role', 'group');
+        deck.setAttribute('aria-label', '生成图片');
+        deck.innerHTML = '<button type="button" class="image-stack-toggle"></button>';
+        preview.after(deck);
+        deck.addEventListener('click', event => {
+          const button = event.target.closest('button');
+          if (!button) return;
+          event.stopPropagation();
+          if (button.classList.contains('image-stack-toggle')) {
+            if (expandedImageStackNode === node) return closeImageResultStack(true);
+            closeImageResultStack();
+            if (singleSelectedNode() !== node) selectNode(node);
+            expandedImageStackNode = node;
+            return renderImageResultStack(node);
+          }
+          const card = button.closest('.image-stack-option');
+          const position = Number(card.dataset.position);
+          const result = readImageResults(node)[position];
+          if (!result) return;
+          if (button.classList.contains('image-stack-download')) return downloadImageNode(node, result);
+          if (button.classList.contains('image-stack-primary')) {
+            selectImageResult(node, position);
+            deck.querySelector('.image-stack-toggle').focus({preventScroll:true});
+          }
+        });
+        // A card can extend well beyond the node. Keep its image from initiating a node drag.
+        deck.addEventListener('pointerdown', event => event.stopPropagation());
+      }
+      const badge = deck.querySelector('.image-stack-toggle');
+      const open = expandedImageStackNode === node;
+      deck.classList.toggle('is-expanded', open);
+      const action = open ? '收起图片' : '展开所有图片';
+      badge.innerHTML = open ? DOCK_COLLAPSE_ICON + '收起' : DOCK_EXPAND_ICON + results.length + '张';
+      badge.setAttribute('aria-expanded', String(open));
+      badge.title = action;
+      badge.setAttribute('aria-label', action + '（' + results.length + '张）');
+
+      // Keep the same DOM card for each result so transforms animate when the cover changes.
+      const existing = new Map(Array.from(deck.querySelectorAll('.image-stack-option'), card => [card.dataset.key, card]));
+      const occurrences = new Map();
+      const columns = Math.ceil(Math.sqrt(results.length));
+      const rows = Math.ceil(results.length / columns);
+      results.forEach((result, i) => {
+        const identity = result.jobId || result.url;
+        const occurrence = occurrences.get(identity) || 0;
+        occurrences.set(identity, occurrence + 1);
+        const key = JSON.stringify([identity, occurrence]);
+        let card = existing.get(key);
+        if (card) existing.delete(key);
+        else {
+          card = document.createElement('div');
+          card.className = 'image-stack-option';
+          card.dataset.key = key;
+          card.innerHTML = '<img alt="" draggable="false"><div class="image-stack-actions"><button type="button" class="image-stack-download" title="下载图片" aria-label="下载图片"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 18v3h16v-3"/></svg>下载</button><button type="button" class="image-stack-primary" title="设为主图" aria-label="设为主图">设为主图</button></div>';
+          deck.append(card);
+        }
+        card.dataset.position = String(i);
+        const image = card.querySelector('img');
+        if (image.getAttribute('src') !== result.url) image.src = result.url;
+        image.alt = '第 ' + (i + 1) + ' 张生成图片';
+        card.inert = !open;
+        card.querySelector('.image-stack-primary').hidden = i === 0;
+        const x = Math.floor(i / rows);
+        const y = x % 2 ? (i % rows) - rows + 1 : -(i % rows);
+        card.style.setProperty('--stack-x', String(x));
+        card.style.setProperty('--stack-y', String(y));
+        card.style.setProperty('--stack-layer', String(i));
+      });
+      for (const card of existing.values()) card.remove();
+    }
+
+    document.addEventListener('pointerdown', event => {
+      if (expandedImageStackNode && !expandedImageStackNode.contains(event.target)) closeImageResultStack();
+    }, true);
+    document.addEventListener('keydown', event => {
+      if (expandedImageStackNode && event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeImageResultStack(true);
+      }
+    }, true);
+
+    function bindToolVideoPreview(video) {
+      const container = video.parentElement, anchor = video.nextSibling;
+      let previousUrl = '', start = 0, previousPoster = '';
+      const {element, setPoster} = createOutputVideoSurface(video, () => start);
+      container.insertBefore(element, anchor);
+      const seekStart = () => {
+        if (video.readyState >= 1 && Math.abs(video.currentTime - start) > .001) video.currentTime = start;
+      };
+      video.addEventListener('loadedmetadata', seekStart);
+      return (source) => {
+        const url = source?.url || '';
+        const from = Number(source?.trim?.start ?? source?.start ?? 0);
+        const poster = from > 0 ? '' : source?.poster || '';
+        element.hidden = video.hidden = !url;
+        if (url === previousUrl && from === start && poster === previousPoster) return;
+        const changedUrl = url !== previousUrl, changedStart = from !== start;
+        previousUrl = url; start = from; previousPoster = poster;
+        if (changedUrl || changedStart) video.pause();
+        video.preload = poster ? 'metadata' : 'auto';
+        setPoster(poster);
+        if (changedUrl) {
+          if (url) video.src = url;
+          else video.removeAttribute('src');
+          video.load();
+        } else if (changedStart) seekStart();
+      };
+    }
+
+    function createOutputVideoSurface(video, clipStart) {
       const surface = document.createElement('div');
       surface.className = 'output-video-surface';
       const cover = new Image();
@@ -13755,9 +15310,8 @@ return {box:null,refresh(){},dispose(){}};
       // A scaled canvas node can lose the native video layer after its first play.
       // Paint decoded frames only during playback; keep the original still underneath.
       const context = frame.getContext('2d');
-      if (!context) return surface;
       function paintFrame() {
-        if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return false;
+        if (!context || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return false;
         const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
         const width = Math.max(1, Math.round(video.videoWidth * scale));
         const height = Math.max(1, Math.round(video.videoHeight * scale));
@@ -13779,16 +15333,26 @@ return {box:null,refresh(){},dispose(){}};
         video.preload = 'auto';
         paintFrame();
       };
-      if (video.poster) cover.src = video.poster;
-      video.addEventListener('loadeddata', () => {
-        if (cover.naturalWidth || !paintFrame()) return;
+      function setPoster(url) {
+        cover.hidden = frame.hidden = true;
+        if (url) {
+          video.poster = cover.src = url;
+        } else {
+          cover.removeAttribute('src');
+          video.removeAttribute('poster');
+        }
+      }
+      setPoster(video.getAttribute('poster'));
+      function captureInitialFrame() {
+        if (cover.naturalWidth || video.seeking || (clipStart && Math.abs(video.currentTime - clipStart()) > .04) || !paintFrame()) return;
         if (!video.poster) {
           try {
             video.poster = frame.toDataURL('image/jpeg', .85);
             cover.src = video.poster;
           } catch { /* A remote video can be drawn even if the frame cannot be exported. */ }
         }
-      }, { once: true });
+      }
+      video.addEventListener('loadeddata', captureInitialFrame);
 
       let pendingFrame = null;
       function paintPlaying() {
@@ -13813,8 +15377,13 @@ return {box:null,refresh(){},dispose(){}};
       }
       video.addEventListener('pause', showStill);
       video.addEventListener('error', showStill);
-      video.addEventListener('seeked', () => { if (video.paused) showStill(); });
-      return surface;
+      video.addEventListener('seeked', () => {
+        if (video.paused) {
+          if (clipStart && !video.poster) captureInitialFrame();
+          showStill();
+        }
+      });
+      return {element:surface, setPoster};
     }
 
     function setOutputVideoPreview(output, videoUrl, posterUrl, preserveTrim = false) {
@@ -13856,7 +15425,7 @@ return {box:null,refresh(){},dispose(){}};
         applyNodeAspectSizing(output);
       });
       bindTrimPlayback(video, output);
-      preview.prepend(createOutputVideoSurface(video));
+      preview.prepend(createOutputVideoSurface(video).element);
     }
     // 模型卡生成状态浮层：独立于模型名徽标，避免被 syncGenerationControls 覆盖。
     function setModelJobState(node, text) {
@@ -14045,11 +15614,12 @@ return {box:null,refresh(){},dispose(){}};
 
     function bindNode(node) {
       bindInlineEdit(node);
+      if (node.dataset.node === 'element-replace') refreshElementEditor(node);
       applyNodeAspectSizing(node);
       // 恢复上次保存的裁剪画幅（静默，不弹提示）。
       if (node.dataset.cropZoom) applyVideoCrop(node, Number(node.dataset.cropZoom), { silent: true });
       removeNodeHeaderActions(node);
-      ensureImagePreviewControl(node);
+      ensureMediaPreviewControl(node);
       ensureOutputPreviewBehavior(node);
       if (node.dataset.node === 'script' && !node.dataset.scriptBound) {
         node.dataset.scriptBound = '1';
@@ -14075,14 +15645,6 @@ return {box:null,refresh(){},dispose(){}};
         });
       }
       node.addEventListener('pointerdown', event => {
-
-        if (state.spaceHeld && event.button === 0) {
-          event.stopPropagation();
-          state.drag = { type: 'canvas', startX: event.clientX, startY: event.clientY, panX: state.panX, panY: state.panY };
-          wrap.classList.add('is-panning');
-          try { wrap.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
-          return;
-        }
         // ★★★ r845：可编辑文本（卡片标题 / 文本节点正文 / 输出标签）上**也要能拖动卡片**。
         //   以前这里命中 `.inline-editable` 就**只选中、直接 return**，理由是：
         //     "Editable text must keep the native click/dblclick target; capturing the pointer
@@ -14294,10 +15856,20 @@ return {box:null,refresh(){},dispose(){}};
         if (!data || !document.contains(node) || !generationContextActive(context)
             || node.dataset.previewAsset !== assetId) return;
         setMediaNodeImage(node, data, name, assetId, node.dataset.mediaPromptAbsent ? '' : undefined, preserveCaption);
+        if (state.linkedRefs?.some(ref => ref.sourceNodeId === node.dataset.nodeId)) syncLinkedReferences();
       }).finally(() => pendingAssetRestores.delete(key));
     }
     function applyNodeVisualState(node, item) {
       if (!node || !item) return;
+      for (const field of ['expandedGeneratorWidth', 'expandedGeneratorHeight']) {
+        if (Number.isInteger(item[field]) && item[field] > 0) node.dataset[field] = String(item[field]);
+        else delete node.dataset[field];
+      }
+      if (node.dataset.node === 'element-replace') {
+        node.dataset.elementDraft = JSON.stringify(item.elementDraft || {});
+        refreshElementEditor(node);
+      }
+      if (node.dataset.node === 'shot-breakdown') window.CanvasShotBreakdown.restore(node, item);
       if (item.roleAsset && state.roleSnapshots.has(item.roleAsset.ref) && [0,1,2,3].includes(item.roleAsset.slot)) {
         node.dataset.roleSnapshotRef = item.roleAsset.ref;
         node.dataset.roleSnapshotSlot = String(item.roleAsset.slot);
@@ -14305,10 +15877,16 @@ return {box:null,refresh(){},dispose(){}};
       if (node.dataset.node === 'prompt') {
         node.dataset.textInstruction = String(item.textInstruction || '');
       }
+      if (['image', 'audio', 'model', 'output'].includes(node.dataset.node)) {
+        if (item.modelId) node.dataset.modelId = item.modelId;
+        else delete node.dataset.modelId;
+        if (item.modelName) node.dataset.modelName = item.modelName;
+        else delete node.dataset.modelName;
+      }
       if (item.generationProfile && typeof item.generationProfile.model === 'string' && Array.isArray(item.generationProfile.specs)) {
         node.dataset.generationProfile = JSON.stringify(item.generationProfile);
       } else delete node.dataset.generationProfile;
-      if (typeof item.mediaPrompt === 'string') node.dataset.mediaPrompt = item.mediaPrompt;
+      if (typeof item.mediaPrompt === 'string') node.dataset.mediaPrompt = node.dataset.node === 'audio' && isLegacyAudioPlaceholder(item.mediaPrompt) ? '' : item.mediaPrompt;
       else delete node.dataset.mediaPrompt;
       if (item.mediaPrompt === null) node.dataset.mediaPromptAbsent = '1';
       else delete node.dataset.mediaPromptAbsent;
@@ -14348,6 +15926,7 @@ return {box:null,refresh(){},dispose(){}};
       if (typeof item.scriptTheme === 'string') node.dataset.scriptTheme = item.scriptTheme;
       else delete node.dataset.scriptTheme;
       if (item.scriptStyle) node.dataset.scriptStyle = item.scriptStyle;
+      else delete node.dataset.scriptStyle;
       if (item.autoLink) node.dataset.autoLink = item.autoLink;
       else delete node.dataset.autoLink;
       if (item.imageHistory) {
@@ -14419,12 +15998,19 @@ return {box:null,refresh(){},dispose(){}};
         node.dataset.previewAsset = item.previewAsset;
         queuePreviewAssetRestore(node, item.previewAsset, item.previewName || '', typeof item.copy === 'string');
       }
+      if (node.dataset.node === 'image') {
+        if (Array.isArray(item.imageResults) && item.imageResults.length) node.dataset.imageResults = JSON.stringify(item.imageResults);
+        else delete node.dataset.imageResults;
+        if (['start', 'append'].includes(item.imageBatchAction)) node.dataset.imageBatchAction = item.imageBatchAction;
+        else delete node.dataset.imageBatchAction;
+        renderImageResultStack(node);
+      }
       if (item.previewName && node.matches('.image-node')) node.dataset.previewName = item.previewName;
       if (Number.isFinite(item.trimStart) && Number.isFinite(item.trimEnd) && item.trimEnd > item.trimStart && item.trimStart >= 0) {
         node.dataset.trimStart = String(item.trimStart);
         node.dataset.trimEnd = String(item.trimEnd);
       }
-      if (item.videoTool === 'depth') markDepthOutput(node);
+      if (item.videoTool === 'depth') markDepthOutput(node, item.depthProviderName);
       if (node.dataset.node === 'output') {
         const status = item.jobStatus || ((item.generated || item.videoUrl) ? 'completed' : '');
         if (item.jobId) node.dataset.jobId = item.jobId;
@@ -14531,8 +16117,18 @@ return {box:null,refresh(){},dispose(){}};
         if (current && current.dataset.node === item.type && !needsMediaUpgrade) {
           current.style.left = `${Number(item.left) || 0}px`;
           current.style.top = `${Number(item.top) || 0}px`;
+          if (!item.promptPresetBaseline) delete current.dataset.promptPresetBaseline;
+          if (!item.styleTone) delete current.dataset.styleTone;
+          if (!item.filmGuideClosed) delete current.dataset.filmGuideClosed;
+          if (!item.filmCamera) delete current.dataset.filmCamera;
+          if (!item.filmSource && current.dataset.filmSource) styleFilmSource(current, null);
           applyNodeContent(current, item);
           if (item.trackId) applyAudioTrack(current, item.trackId);
+          else if (item.type === 'audio') {
+            delete current.dataset.trackId;
+            if (!item.audioUrl) delete current.dataset.audioUrl;
+            if (!item.audioName) delete current.dataset.audioName;
+          }
           applyNodeVisualState(current, item);
           stage.appendChild(current);
           keep.add(item.id);
@@ -14552,6 +16148,7 @@ return {box:null,refresh(){},dispose(){}};
       state.nodeCount = $$('.flow-node').length; updateNodeCount();
       if (Array.isArray(project.edges)) setGraphEdges(project.edges);
       // 恢复分组：先清掉画布上的旧框，再按快照重建成员标记。
+      $$('.script-node', stage).forEach(renderScriptSteps);
       $$('.group-frame', stage).forEach(frame => frame.remove());
       state.groups = Array.isArray(project.groups) ? project.groups : [];
       state.groups.forEach(group => {
@@ -14562,6 +16159,7 @@ return {box:null,refresh(){},dispose(){}};
       state.isRestoring = false;
       // 节点 DOM 这时已经是最终集合（被丢弃的旧类型节点已 remove），可以按保存的 layer 还原层级了。
       applySavedNodeLayers(project.nodes);
+      window.CanvasFlowFilmGuide?.sync();
       // 把历史遗留的「源节点 · 类型」拼接标题还原成该类型的固定名称。
       if (normalizeLegacyNodeTitles()) scheduleSave();
       renderGroups();
@@ -14955,7 +16553,7 @@ return {box:null,refresh(){},dispose(){}};
     }
 
 
-const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '音频节点', model: '视频节点', output: '视频节点', sourcefile: '源文件', director: '3D导演台', script: '脚本节点' };
+const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '音频节点', model: '视频节点', output: '视频节点', sourcefile: '源文件', director: '3D导演台', script: '脚本节点', 'element-replace':'元素替换' };
 
     function nodeLabelEl(node) {
       return node.querySelector('.node-title') || node.querySelector('.model-name strong') || node.querySelector('.output-meta span');
@@ -15820,6 +17418,39 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       const copyLabel = nodeLabelEl(copy);
       if (sourceLabel && copyLabel) copyLabel.textContent = `${sourceLabel.textContent.trim()} 副本`;
       if (node.dataset.generationProfile) copy.dataset.generationProfile = node.dataset.generationProfile;
+      for (const field of ['expandedGeneratorWidth', 'expandedGeneratorHeight']) {
+        if (node.dataset[field]) copy.dataset[field] = node.dataset[field];
+      }
+      if (node.dataset.filmGuideClosed) copy.dataset.filmGuideClosed = '1';
+      if (node.dataset.filmCamera) copy.dataset.filmCamera = node.dataset.filmCamera;
+      if (node.dataset.filmSource) {
+        const source = JSON.parse(node.dataset.filmSource);
+        styleFilmSource(copy, {...source, owner:''});
+      }
+      if (filmTargetType(node)) {
+        const choices = filmSelections(node.dataset.nodeId);
+        const tone = Object.fromEntries(Object.entries(choices).map(([kind,item]) => [filmSlotKey(kind),item]));
+        if (Object.keys(tone).length) copy.dataset.styleTone = JSON.stringify(tone);
+      }
+      if (type === 'shot-breakdown') {
+        const {breakdownDimensions} = window.CanvasShotBreakdown.read(node);
+        window.CanvasShotBreakdown.restore(copy, {breakdownDimensions});
+      }
+      if (type === 'element-replace' || type === 'script') {
+        const edges = window.CanvasFlowConnections.getEdges();
+        const inputs = edges.filter(edge => edge.target === node.dataset.nodeId);
+        setGraphEdges([...edges, ...inputs.map(edge => ({source:edge.source, target:copy.dataset.nodeId}))]);
+        if (type === 'element-replace') {
+          copy.dataset.elementDraft = node.dataset.elementDraft;
+          refreshElementEditor(copy);
+        } else {
+          for (const key of ['scriptTheme', 'scriptStyle', 'shots', 'scriptAssets']) {
+            if (node.dataset[key] !== undefined) copy.dataset[key] = node.dataset[key];
+          }
+          renderScriptSteps(copy);
+        }
+      }
+      if (node.dataset.node === 'image' && node.dataset.modelId) copy.dataset.modelId = node.dataset.modelId;
       const sourceCopy = node.querySelector('.node-copy');
       const targetCopy = copy.querySelector('.node-copy');
       if (sourceCopy && targetCopy) targetCopy.textContent = sourceCopy.textContent;
@@ -15829,11 +17460,11 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       } else if (type === 'image' || type === 'model' || type === 'output') {
         copy.dataset.mediaPrompt = mediaNodePrompt(node);
       }
-      for (const key of ['roleSnapshotRef','roleSnapshotSlot','roleVoice']) if (node.dataset[key] !== undefined) copy.dataset[key] = node.dataset[key];
+      for (const key of ['roleSnapshotRef','roleSnapshotSlot','roleVoice','audioComposer']) if (node.dataset[key] !== undefined) copy.dataset[key] = node.dataset[key];
       if (node.dataset.mediaPromptMentions) copy.dataset.mediaPromptMentions = node.dataset.mediaPromptMentions;
-      if (type === 'script' && node.dataset.scriptTheme !== undefined) copy.dataset.scriptTheme = node.dataset.scriptTheme;
       if (type === 'prompt') {
         copy.dataset.textInstruction = node.dataset.textInstruction || '';
+        if (node.dataset.promptPresetBaseline) copy.dataset.promptPresetBaseline = node.dataset.promptPresetBaseline;
         applyNodeContent(copy, { copy: textNodeText(node), copyHtml: promptCopyHtml(node) });
       }
       // 图片预览与配乐引用跟着走，否则复制出来是一张空卡/无声节点。
@@ -15856,6 +17487,10 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         }
       }
       if (node.dataset.trackId) applyAudioTrack(copy, node.dataset.trackId);
+      if (node.dataset.imageResults) {
+        copy.dataset.imageResults = node.dataset.imageResults;
+        renderImageResultStack(copy);
+      }
       if (node.dataset.imageHistory) copy.dataset.imageHistory = node.dataset.imageHistory;
       if (node.dataset.node === 'sourcefile') {
         ['fileName', 'fileKind', 'fileSize', 'fileAsset'].forEach(key => { if (node.dataset[key]) copy.dataset[key] = node.dataset[key]; });
@@ -16854,7 +18489,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
 
     // 离开画布（切到项目 / 素材 / 社区 / 模板 / 后台…）时把对话面板收起来：
     // 面板和设置弹窗都是 position:fixed，不收起来会一直浮在别的页面上挡内容。
-    function createStudioVideoAdapter(model) {
+    function createStudioVideoAdapter(model, {editWithImages = false} = {}) {
       const doc = currentModelContract(model) || {};
       const provider = doc.providerContract || model.providerContract || {};
       const hasProvider = Object.keys(provider).length > 0;
@@ -16905,7 +18540,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       const canMix = [hasImage, hasVideo, hasAudio].filter(Boolean).length > 1 || provider.apiReferenceModes?.includes('mixed2video');
       const modeKinds = {
         text2video: [], singleImage2video: ['image'], frames2video: ['image'], image2video: ['image'],
-        video2video: ['video'], videoEdit2video: ['video'], audio2video: ['audio'],
+        video2video: ['video'], videoEdit2video: editWithImages ? ['image','video'] : ['video'], audio2video: ['audio'],
         mixed2video: ['image','video','audio'], videoExtend2video: ['video'], longVideo2video: ['image','video','audio'],
       };
       const listed = {
@@ -16952,14 +18587,15 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       const core = new Set(['aspectRatio','resolution','duration','count','generateAudio']);
       const asOptions = values => values.map(value => ({value:String(value), label:String(value)}));
       const cameraNames = [...new Set(['无运镜', ...CAMERA_MOTION_PRESETS.map(p => p.name), ...readCameraCustom().map(p => p.name)])];
-      const descriptors = rows.slice();
+      const hasDuration = videoHasDuration(rows, doc, model);
+      const descriptors = rows.filter(row => row.key !== 'duration' || hasDuration);
       for (const field of definitions) {
         if (field.type === 'upload' || field.name === 'prompt' || descriptors.some(row => rowName(row) === field.name)) continue;
         descriptors.push({key:field.name, field:field.name, label:field.label, options:field.options || [], default:field.default});
       }
       for (const key of ['duration','resolution','aspectRatio']) {
         if (descriptors.some(row => row.key === key)) continue;
-        const fallback = key === 'duration' ? (!definitions.length || provider.durationOptions?.length)
+        const fallback = key === 'duration' ? hasDuration
           : key === 'resolution' ? provider.resolutions?.length : video.aspectRatio;
         if (fallback) descriptors.push({key, label:{duration:'时长', resolution:'清晰度', aspectRatio:'画面比例'}[key], options:[], default:defaults[key]});
       }
@@ -17004,20 +18640,9 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
           const original = row.options?.length ? row.options : schema.options || [];
           let values = original.map(option => option.value);
           if (row.key === 'duration') {
-            const configured = parseDurationStepsParam(video);
-            if (provider.durationOptions?.length) values = provider.durationOptions;
-            if (configured.length) values = values.length ? values.filter(v => configured.includes(Number(v))) : configured;
-            const res = settings.resolution || defaults.resolution;
-            const numeric = schema.type === 'number' && !schema.options?.length;
-            const hasSteps = values.length > 0;
-            const min = Math.max(Number.parseFloat(video.minDuration) || 0, provider.minDuration || 0,
-              Number(schema.min) || (numeric ? .01 : hasSteps ? 1 : VIDEO_DURATION_MIN));
-            const max = Math.min(Number.parseFloat(video.maxDuration) || Infinity, provider.maxDuration || Infinity,
-              provider.maxByResolution?.[res] || Infinity, Number(schema.max) || (numeric || hasSteps ? Infinity : VIDEO_DURATION_MAX));
-            values = values.filter(v => ['auto','adaptive','-1'].includes(String(v)) || (+v >= min && +v <= max));
-            Object.assign(field, {min, step:numeric ? .01 : 1});
-            if (Number.isFinite(max)) field.max = max;
-            field.default = defaults.duration;
+            result.push({...field, inputType:'number', label:'视频时长（秒）', default:String(videoDurationSeconds(defaults.duration)),
+              min:VIDEO_DURATION_MIN, max:VIDEO_DURATION_MAX, step:1});
+            continue;
           }
           if (row.key === 'resolution' && provider.resolutions?.length) {
             if (provider.omitResolution) continue;
@@ -17032,17 +18657,14 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
           if (values.length) {
             field.options = values.map(value => ({
               value:String(value), label:row.key === 'count' ? value + ' 个' : original.find(option => String(option.value) === String(value))?.label
-                || (row.key === 'duration' && +value > 0 ? value + ' 秒' : String(value))
+                || String(value)
             }));
           } else if (original.length) continue;
-          else if (row.key === 'duration' || schema.type === 'number') {
+          else if (schema.type === 'number') {
             field.inputType = 'number';
-            if (row.key === 'duration' && !/秒/.test(field.label)) field.label += '（秒）';
-            if (row.key !== 'duration') {
-              field.min = Number(schema.min) || .01;
-              if (schema.max != null) field.max = Number(schema.max);
-              field.step = schema.step || 'any';
-            }
+            field.min = Number(schema.min) || .01;
+            if (schema.max != null) field.max = Number(schema.max);
+            field.step = schema.step || 'any';
           }
           else if (row.key === 'generateAudio' || schema.type === 'switch') {
             field.inputType = 'checkbox';
@@ -17063,7 +18685,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         }
         return result;
       }
-      const truth = value => value === true || ['true','1','on'].includes(String(value).toLowerCase());
+      const truth = value => value === true || ['true','1','on','yes'].includes(String(value).toLowerCase());
       function normalize(settings = {}) {
         const next = {};
         for (const field of fieldsFor(settings)) {
@@ -17072,10 +18694,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
             const find = v => field.options.find(option => String(option.value).toLowerCase() === String(v).toLowerCase());
             value = (find(value) || find(field.default) || field.options[0]).value;
           } else if (field.inputType === 'checkbox') value = truth(value);
-          else if (field.inputType === 'number' && field.key === 'duration' && value !== '') {
-            value = Number.parseFloat(value);
-            value = String(Math.min(field.max ?? Infinity, Math.max(field.min, Number.isFinite(value) ? value : field.min)));
-          }
+          else if (field.key === 'duration') value = String(videoDurationSeconds(value));
           next[field.key] = value;
         }
         return next;
@@ -17431,7 +19050,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       let url = new URL(value, document.baseURI);
       if (url.protocol === 'file:') {
         // Portable projects can contain the old absolute file URL of a bundled role.
-        const path = url.pathname.match(/\/((?:role-library|_libtv_roles)\/web\/[^/]+|assets\/.+)$/i);
+        const path = url.pathname.match(/\/((?:role-library|_[a-z0-9-]+_roles)\/web\/[^/]+|assets\/.+)$/i);
         if (!path) throw Error('请通过上传按钮重新选择本机参考图。');
         if (!/^https?:$/.test(location.protocol)) throw Error('请在 CanvasFlow 应用中打开角色编辑器后生成。');
         url = new URL('/' + path[1], location.origin);
@@ -17619,7 +19238,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         : '角色预置声线需要支持风格指令的语音模型，请在配音模型菜单中选择。');
       const preset = window.roleStudioVoicePreset?.(voice.id);
       if (voice.source === 'provider' || profile?.kind === 'registered') {
-        if (profile.kind === 'registered' && model.roleVoiceRegistration !== profile.provider) throw Error('此角色已注册的供应商与当前模型配置不一致。');
+        if (profile.kind === 'registered' && (model.audioWorkflow?.voiceProvider || model.roleVoiceRegistration) !== profile.provider) throw Error('此角色已注册的供应商与当前模型配置不一致。');
         return roleVoicePayload(model, profile.voice, '', line);
       }
       if (!model.design || model.roleVoiceRegistration) throw Error('此角色声线使用声音描述，请接入支持风格指令的语音模型或选择供应商音色。');
@@ -17753,6 +19372,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       }finally{box3DStarting=false;}
     }
     function openView(viewName) {
+      closeCanvasReferencePicker();
       agentCollapseForViewChange();
       if (['admin','profile','community'].includes(viewName)) return;
       // ★ r881：侧边栏「个人中心」入口。个人中心不是「取接口渲染 viewPanel」那一类视图，
@@ -17803,7 +19423,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         window.CanvasFlowAgentHub.mount({host:view, workspaceId:workspaceHeader()['X-Workspace-Id'] || '',
           listSkills:async()=>{if(!await agentLoadUserSkills())throw Error('技能加载失败');return agentAllSkills();},
           syncCommunity:force=>window.CanvasFlowCommunitySkills.sync(force),
-          favorites:()=>agentState.favSkills,
+          favorites:agentFavoriteIds,
           toggleFavorite:agentToggleFavSkill,
           importSkill:agentImportSkillFile,
           importSkillFolder:agentImportSkillFolder,
@@ -18019,15 +19639,19 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       showToast(`已打开${state.projectName}`, '↗');
     }
 
-    function remember() {
+    function remember(snapshot) {
       if (state.isRestoring) return;
-      state.history.push(historySnapshot());
+      state.history.push(snapshot || historySnapshot());
       if (state.history.length > 30) state.history.shift(); state.future = [];
     }
 
     function restoreSnapshot(snapshot) {
       if (!snapshot) return;
       state.isRestoring = true; applyGraph(snapshot);
+      if (snapshot.elementEditorId) {
+        const editor = stage.querySelector('.element-replace-node[data-node-id="'+CSS.escape(snapshot.elementEditorId)+'"]');
+        if (editor) selectNode(editor);
+      }
       state.zoom = Number(snapshot.zoom) || 1; state.panX = Number(snapshot.panX) || 0; state.panY = Number(snapshot.panY) || 0;
       state.projectName = snapshot.projectName || state.projectName; $('#projectName').textContent = state.projectName;
       state.isRestoring = false; updateTransform(); updateNodeCount(); scheduleSave();
@@ -19568,7 +21192,121 @@ const active=currentWorkspace();
       showToast('已退出登录', '↗');
     }
 
+    function libraryReferenceSources(target, context) {
+      const sources = new Map();
+      const connected = new Set(context.edges.map(edge => edge.source));
+      for (const node of $$('.flow-node', stage)) {
+        if (node === target || node.dataset.filmSource) continue;
+        const {node:type, previewAsset, previewMedia, videoUrl} = node.dataset;
+        const keys = [];
+        if (type === 'image') {
+          if (previewAsset) keys.push('id:' + previewAsset);
+          const url = previewMedia || node.querySelector('.media-preview')?.dataset.previewData;
+          if (url) keys.push('image:' + url);
+        } else if (videoUrl) keys.push('video:' + videoUrl);
+        else if (type === 'audio' && canvasAudioReference(node)) keys.push('audio:' + canvasAudioReference(node));
+        for (const key of keys) {
+          if (!sources.has(key) || connected.has(node.dataset.nodeId)) sources.set(key,node);
+        }
+      }
+      return sources;
+    }
+    function libraryReferenceChoice(asset, session, context, sources) {
+      const value = asset.mediaUrl || asset.data || session.libraryMedia?.get(asset.id) || '';
+      const source = sources.get('id:' + asset.id) || (value && sources.get(asset.kind + ':' + value));
+      const status = source ? canvasReferenceStatus(session.target,source,context) : canvasReferenceMediaStatus(context,asset.kind,value);
+      return {value, source, status};
+    }
+    function syncLibraryReferenceCards(context) {
+      const session = canvasReferencePicker;
+      const cards = $$(session ? '#libraryPanel.is-open .library-card, #libraryManager:not([hidden]) .lm-card' :
+        '#libraryList [data-ref-state], #lmGrid [data-ref-state]');
+      if (!cards.length) return;
+      if (session) context ||= canvasReferenceContext(session.target);
+      const sources = session && libraryReferenceSources(session.target,context);
+      const assets = new Map((state.libraryAssets || []).map(asset => [asset.id,asset]));
+      for (const card of cards) {
+        const asset = assets.get(card.dataset.assetId);
+        if (!asset) continue;
+        if (!session) {
+          card.removeAttribute('aria-pressed');
+          delete card.dataset.refState;
+          card.title = asset.name || '未命名素材';
+          continue;
+        }
+        const {status} = libraryReferenceChoice(asset,session,context,sources);
+        card.dataset.refState = status.connected ? 'connected' : status.eligible ? 'available' : 'blocked';
+        card.setAttribute('aria-pressed',String(!!status.connected));
+        card.title = status.reason || ((status.connected ? '取消选择 ' : '选择 ') + asset.name);
+      }
+    }
+    function addCanvasReferenceAsset(target, asset, value) {
+      // The undo snapshot for this connection includes creation of its source.
+      // All asynchronous media loading has finished before the graph is changed.
+      const before = historySnapshot();
+      const type = asset.kind === 'video' ? 'output' : asset.kind;
+      const node = appendNode(type,{title:asset.name,top:target.offsetTop});
+      if (!node) return;
+      node.style.left = (target.offsetLeft - node.offsetWidth - 60) + 'px';
+      nudgeOffOccupiedSpot(node);
+      let added = false;
+      try {
+        if (type === 'image') {
+          const apply = value.startsWith('data:') ? setMediaNodeImage : setMediaNodeImageUrl;
+          apply(node,value,asset.name,asset.id,'来自素材库');
+        } else if (type === 'output') setOutputVideoPreview(node,value);
+        else {
+          const track = readMusicLibrary().find(track => track.data === value);
+          applyAudioTrack(node,track?.id || saveAudioToLibrary(asset.name,value));
+        }
+        libraryReferenceUndo = before;
+        added = toggleCanvasReference(target,node);
+      } finally {
+        libraryReferenceUndo = null;
+        if (!added) node.remove();
+        state.nodeCount = $$('.flow-node',stage).length;
+        updateNodeCount();
+      }
+      return added ? node : null;
+    }
+
+    async function pickLibraryReference(card, session) {
+      const asset = (state.libraryAssets || []).find(item => item.id === card.dataset.assetId);
+      if (!asset) return showToast('素材不可用', 'ⓘ');
+      const current = () => canvasReferencePicker === session && generationContextActive(session.context)
+        && state.activeNodeId === session.target.dataset.nodeId;
+      const choice = () => {
+        const context = canvasReferenceContext(session.target);
+        return libraryReferenceChoice(asset,session,context,libraryReferenceSources(session.target,context));
+      };
+      let {source,status,value} = choice();
+      if (!status.eligible) return showToast(status.reason, 'ⓘ');
+      if (!source && !value) {
+        const pending = session.pendingLibraryAssets ||= new Set();
+        if (pending.has(asset.id)) return;
+        pending.add(asset.id);
+        try {
+          const detail = await api('/api/assets/' + encodeURIComponent(asset.id));
+          if (!current()) return;
+          const url = detail?.asset?.mediaUrl || detail?.asset?.data;
+          if (!url) return showToast('素材没有可用的媒体文件', 'ⓘ');
+          (session.libraryMedia ||= new Map()).set(asset.id,url);
+          ({source,status,value} = choice());
+          if (!status.eligible) return showToast(status.reason, 'ⓘ');
+        } catch {
+          if (current()) showToast('素材加载失败，请重试', 'ⓘ');
+          return;
+        } finally { pending.delete(asset.id); }
+      }
+      if (source) {
+        toggleCanvasReference(session.target,source);
+      } else {
+        addCanvasReferenceAsset(session.target,asset,value);
+      }
+      refreshCanvasReferencePicker();
+    }
     async function insertAssetNode(card) {
+      if (canvasReferencePicker) return pickLibraryReference(card,canvasReferencePicker);
       const name = card.querySelector('strong')?.textContent?.trim() || '素材';
       const kind = card.dataset.kind;
       const assetId = String(card.dataset.assetId || '');
@@ -19744,8 +21482,14 @@ const active=currentWorkspace();
       });
     }
 
-    function showHelp() { $('#helpBackdrop')?.classList.add('open'); }
-    function hideHelp() { $('#helpBackdrop')?.classList.remove('open'); }
+    function setShortcutDialog(backdrop, open, trigger) {
+      if (open === backdrop.classList.contains('open')) return;
+      backdrop.classList.toggle('open', open);
+      if (open) backdrop.querySelector('button').focus({preventScroll:true});
+      else trigger.focus({preventScroll:true});
+    }
+    function showHelp() { setShortcutDialog($('#helpBackdrop'), true, $('#helpBtn')); }
+    function hideHelp() { setShortcutDialog($('#helpBackdrop'), false, $('#helpBtn')); }
 
     const PROMPT_TOKEN_PATTERN = /\[\[(运镜|特效|角色|标记|表情|表情变化):([^\]]+)\]\]/g;
     function syncPromptHighlightScroll() {
@@ -19757,6 +21501,7 @@ const active=currentWorkspace();
       promptInput = $('#promptInput') || promptInput;
       promptHighlight = $('#promptHighlight') || promptHighlight;
       if (!promptInput || !promptHighlight) return;
+      globalThis.CanvasFlowMentions?.sync(promptInput);
       const source = String(promptInput.value || '');
       const owner = $('.flow-node.selected');
       const tokens = [];
@@ -19896,9 +21641,14 @@ const active=currentWorkspace();
     function bindPromptInput() {
       if (!promptInput || promptInput.dataset.inputBound) return;
       promptInput.dataset.inputBound = '1';
+      globalThis.CanvasFlowMentions?.bind(promptInput,{
+        owner:singleSelectedNode, options:mediaMentionOptions, connect:toggleCanvasReference,
+        ready:() => !state.isRestoring && !state.projectLoadPending, project:() => state.projectId,
+        remember, save:scheduleSave, toast:message => showToast(message,'ⓘ')
+      });
       promptInput.addEventListener('input', event => {
         const owner = $$('.flow-node').find(item => item.dataset.nodeId === state.activeNodeId);
-        if (owner?.dataset.mediaPromptMentions && !event?.detail?.reflectOnly && !state.isRestoring) {
+        if (owner?.dataset.mediaPromptMentions && !event?.detail?.mentionEdit && !event?.detail?.reflectOnly && !state.isRestoring) {
           updateMediaMentionsAfterEdit(owner, promptInput.value);
         }
         // 说明文字跟着输入内容走：一写东西就收起来（胶囊本身**常驻**，不因输入而消失）。
@@ -19917,7 +21667,8 @@ const active=currentWorkspace();
         // 自带提示词编辑区的节点（文本 / 脚本）在节点内有独立输入框，
         // 底部输入框不回写它们——回写会把节点里已有的文案清掉。
         const hasLocalPromptField = Boolean(owner && { prompt: 1, script: 1 }[owner.dataset.node]);
-        if (owner && ['image', 'output', 'model'].includes(owner.dataset.node)) {
+        if (owner && ['image', 'output', 'model','audio'].includes(owner.dataset.node)) {
+          if (owner.dataset.node === 'audio' && copy) copy.textContent = promptInput.value;
           if (owner.dataset.mediaPrompt !== promptInput.value) {
             delete owner.dataset.mediaPromptAbsent;
             owner.dataset.mediaPrompt = promptInput.value;
@@ -19926,6 +21677,7 @@ const active=currentWorkspace();
         } else if (owner?.dataset.node === 'script') {
           if (owner.dataset.scriptTheme !== promptInput.value) {
             owner.dataset.scriptTheme = promptInput.value;
+            syncScriptSubmit(owner);
             scheduleSave();
           }
         } else if (owner?.dataset.node === 'prompt') {
@@ -20010,6 +21762,7 @@ const active=currentWorkspace();
       return model ? {model} : {error: '尚未接入原模型「' + profile.model + '」，可点「更改设置」选择本机模型。'};
     }
     function findSourceGenerationModel(profile, models) {
+      if (profile.modelId) return (models || []).find(model => model.id === profile.modelId);
       const normalize = value => String(value ?? '').trim().toLowerCase().replace(/\s+/g, '');
       return (models || []).find(m => [m.name, m.model].some(v => normalize(v) === normalize(profile.model)));
     }
@@ -20053,7 +21806,7 @@ const active=currentWorkspace();
       }
       const settings = image ? target : adapter.normalize(target);
       if (!image && target.duration && Number(settings.duration) !== Number(target.duration)) return unsupported('当前模型不支持原时长 ' + target.duration + 's');
-      return {model, adapter, settings};
+      return {model, adapter, settings, boundMediaSlots:profile.boundMediaSlots || {}};
     }
     function modelOptionById(id) {
       // 视频模型与偏好设置 · 供应商设置注册表保持一致；未接入的旧项目 ID 显示占位而非假模型。
@@ -20109,7 +21862,7 @@ const active=currentWorkspace();
           promptInput.placeholder = imageSettings.mode === 'image-to-image'
             ? '参考图片内容，输入提示词生成新画面，@引用素材'
             : '描述想要生成的画面内容，@引用素材';
-        } else {
+        } else if (['model', 'output'].includes(selectedNode?.dataset.node)) {
           promptInput.placeholder = mode.id === 'text-to-video'
             ? '输入提示词，描述想要生成的视频画面与动作，@引用素材'
             : '参考图片内容，输入提示词生成视频，@引用素材';
@@ -20131,18 +21884,19 @@ const active=currentWorkspace();
         const specParts = [specRatio];
         const bothAuto = settings.aspectRatio === 'adaptive' && specRes.toLowerCase() === 'auto';
         if (!bothAuto) specParts.push(specRes);
-        specParts.push(`${specSeconds}s`, `${specCount}个`);
+        if (settings.duration != null) specParts.push(`${specSeconds}s`);
+        specParts.push(`${specCount}个`);
         specLabel.textContent = specParts.join(' · ');
         const soundIcon = $('#videoSpecSound');
-        if (soundIcon) soundIcon.hidden = settings.generateAudio === false;
+        if (soundIcon) soundIcon.hidden = videoAudioChoices(currentVideoModelEntry())?.includes(true) === false ||
+          ['false','off','no','0'].includes(String(settings.generateAudio).toLowerCase());
       }
 
 
       syncReferenceModeLabel();
       // ★ r830：模式校验（能不能生成 / 要不要提醒）也在这里刷 —— 它同时被连线变化调用。
       syncVideoGenModeState();
-      const cameraMoveLabel = $('#cameraMoveLabel');
-      if (cameraMoveLabel) cameraMoveLabel.textContent = settings.cameraMove && settings.cameraMove !== '无运镜' ? settings.cameraMove : '运镜';
+      updateCameraMoveLabel(settings.cameraMove);
       const systemChip = $('#dockSystemChip');
       if (systemChip) {
         const hasSystem = Boolean(($('#negativePromptInput')?.value || '').trim());
@@ -20210,7 +21964,7 @@ const active=currentWorkspace();
       const isAudioModel = group === 'audioModel';
       const isAudioMode = group === 'audioMode';
       const isPortDrop = group === 'portDropType';
-      const registryOptions = (group => (group === 't2iModel' ? state.t2iModels : group === 'audioModel' ? state.audioModels : group === 'model' ? state.videoModels : []) || [])(group);
+      const registryOptions = (group => (group === 't2iModel' ? state.t2iModels : group === 'audioModel' ? audioModelsForTool(readCurrentAudioFields().voiceDesignMode) : group === 'model' ? state.videoModels : []) || [])(group);
 
       const modelUsageNames = { i2t: '文本', t2i: '图片', video: '视频', tts: '音频' };
       const registryEntries = registryOptions.map(model => {
@@ -20224,11 +21978,11 @@ const active=currentWorkspace();
           logo: (model.provider || model.name || '▦').slice(0, 2).toUpperCase(),
         };
       });
-      if ((isT2i || isModel || isAudioModel) && !registryEntries.length) registryEntries.push({ id: '__none', name: isModel ? '暂无可用视频模型' : isT2i ? '暂无可用生图模型' : isAudioModel ? '暂无可用音频模型' : '暂无可用模型', description: '偏好设置 · 供应商设置中配置后显示', logo: '×' });
+      if ((isT2i || isModel || isAudioModel) && !registryEntries.length) registryEntries.push({ id: '__none', disabled:isAudioModel, name: isModel ? '暂无可用视频模型' : isT2i ? '暂无可用生图模型' : isAudioModel ? '暂无可用音频模型' : '暂无可用模型', description: '偏好设置 · 供应商设置中配置后显示', logo: '×' });
 
 
-      const options = isPortDrop ? PORT_DROP_NODE_OPTIONS : isVideoMode ? VIDEO_MODE_OPTIONS : isModel ? registryEntries : isImageModel ? IMAGE_MODEL_OPTIONS : (isT2i || isAudioModel) ? registryEntries : isAudioMode ? AUDIO_MODES : group === 'audioVoice' ? AUDIO_VOICES : group === 'imageMode' ? IMAGE_MODE_OPTIONS : group === 'imageResolution' ? IMAGE_RESOLUTION_OPTIONS : group === 'aspect' ? ASPECT_OPTIONS : group === 'referenceMode' ? videoGenModeOptions(singleSelectedNode()) : group === 'cameraMove' ? CAMERA_MOVE_OPTIONS : group === 'duration' ? durationOptionsForVideo() : DURATION_OPTIONS;
-      const current = isVideoMode ? state.generationSettings.videoMode : isModel ? state.generationSettings.modelId : isImageModel ? state.imageGenerationSettings.modelId : isT2i ? t2iModelId() : isAudioModel ? audioModelId() : isAudioMode ? audioModeId() : group === 'audioVoice' ? audioVoiceId() : group === 'imageMode' ? (state.imageGenerationSettings.mode || 'text-to-image') : group === 'imageResolution' ? (state.imageGenerationSettings.resolution || '1024x1024') : group === 'aspect' ? state.generationSettings.aspectRatio : group === 'referenceMode' ? normalizeReferenceMode(state.generationSettings.referenceMode) : group === 'cameraMove' ? (state.generationSettings.cameraMove || '无运镜') : state.generationSettings.duration;
+      const options = isPortDrop ? PORT_DROP_NODE_OPTIONS : isVideoMode ? VIDEO_MODE_OPTIONS : isModel ? registryEntries : isImageModel ? IMAGE_MODEL_OPTIONS : (isT2i || isAudioModel) ? registryEntries : isAudioMode ? AUDIO_MODES : group === 'audioVoice' ? AUDIO_VOICES : group === 'imageMode' ? IMAGE_MODE_OPTIONS : group === 'imageResolution' ? IMAGE_RESOLUTION_OPTIONS : group === 'aspect' ? ASPECT_OPTIONS : group === 'referenceMode' ? videoGenModeOptions(singleSelectedNode()) : group === 'cameraMove' ? CAMERA_MOVE_OPTIONS : DURATION_OPTIONS;
+      const current = isVideoMode ? state.generationSettings.videoMode : isModel ? state.generationSettings.modelId : isImageModel ? state.imageGenerationSettings.modelId : isT2i ? t2iModelId() : isAudioModel ? currentAudioModel()?.id : isAudioMode ? audioModeId() : group === 'audioVoice' ? audioVoiceId() : group === 'imageMode' ? (state.imageGenerationSettings.mode || 'text-to-image') : group === 'imageResolution' ? (state.imageGenerationSettings.resolution || '1024x1024') : group === 'aspect' ? state.generationSettings.aspectRatio : group === 'referenceMode' ? normalizeReferenceMode(state.generationSettings.referenceMode) : group === 'cameraMove' ? (state.generationSettings.cameraMove || '无运镜') : state.generationSettings.duration;
       const usesId = isVideoMode || isModel || isImageModel || isT2i || isAudioModel || isAudioMode || group === 'imageMode' || isPortDrop;
       menu.dataset.group = group;
       // ★ r809：落点菜单（拖线到空白松手）改用与端口菜单**完全相同的富项样式** ——
@@ -20294,37 +22048,6 @@ const active=currentWorkspace();
     }
 
 
-    function parseDurationSeconds(value) {
-      const match = /(\d+)/.exec(String(value || ''));
-      return match ? Number(match[1]) : null;
-    }
-    function videoModelParams() {
-      const model = (state.videoModels || []).find(item => item.id === state.generationSettings.modelId);
-      return model?.params?.video || {};
-    }
-    /** 「可用档位」参数（`durationSteps`，逗号串 "4,8,12"）→ 秒数数组。空 = 该模型不限档。 */
-    function parseDurationStepsParam(params) {
-      const raw = String(params?.durationSteps || '');
-      if (!raw.trim()) return [];
-      return raw.split(/[,，\s]+/)
-        .map(token => Number(String(token).replace(/[^\d.]/g, '')))
-        .filter(num => Number.isFinite(num) && num > 0);
-    }
-    // 视频时长候选：被模型的最短/最长时长收窄（没配就返回全部，行为不变）。
-    function durationOptionsForVideo() {
-      const params = videoModelParams();
-      const min = parseDurationSeconds(params.minDuration);
-      const max = parseDurationSeconds(params.maxDuration);
-      if (min === null && max === null) return DURATION_OPTIONS;
-      const kept = DURATION_OPTIONS.filter(option => {
-        const seconds = parseDurationSeconds(option.value);
-        if (seconds === null) return true;
-        if (min !== null && seconds < min) return false;
-        if (max !== null && seconds > max) return false;
-        return true;
-      });
-      return kept.length ? kept : DURATION_OPTIONS;
-    }
     function applyModelDefaults(model, kind) {
       const params = model?.params || {};
       if (kind === 'image') {
@@ -20348,8 +22071,7 @@ const active=currentWorkspace();
         if (video.aspectRatio) settings.aspectRatio = video.aspectRatio;
         if (video.resolution) settings.resolution = video.resolution;
         if (video.duration) settings.duration = video.duration;
-        // 时长夹进模型区间（模型可能只允许 8~10 秒），避免设置里留着一个选不到/不合法的时长。
-        settings.duration = `${videoDurationSeconds(settings.duration)} 秒`;   // videoDurationSeconds 已按模型区间夹过
+        settings.duration = `${videoDurationSeconds(settings.duration)} 秒`;
         scheduleSave();
         syncGenerationControls();
       }
@@ -20373,16 +22095,24 @@ const active=currentWorkspace();
         applyModelDefaults((state.t2iModels || []).find(item => item.id === value), 'image');
       }
       if (group === 'audioModel') {
-        if (value === '__none') return closeChoiceMenu();
+        if (value === '__none' || currentAudioModel()?.id === value) return closeChoiceMenu();
+        closeAudioSpecPanel();
+        closeAudioAdvanced();
         const node = $('.flow-node.selected[data-node="audio"]');
-        if (node?.dataset.roleVoice) { remember(); delete node.dataset.roleVoice; scheduleSave(); }
-        localStorage.setItem('canvasflow-audio-model', value);
+        remember();
+        if (audioModeId() === 'speech' && node?.dataset.roleVoice) delete node.dataset.roleVoice;
+        const wasLyrics = node && audioModeId() === 'music' && audioComposerSettings(node).inputType === 'lyrics';
+        const picked = audioModelsForTool(readCurrentAudioFields().voiceDesignMode).find(model => model.id === value);
+        if (!picked) return closeChoiceMenu();
+        setAudioComposerFields({modelId: value, modelKey: picked.model, voice: '', voiceLabel: '', speakers: [], spec: {}, speed:1, pitch:0, volume:1});
+        if (audioModeId() === 'speech') localStorage.setItem('canvasflow-audio-model', value);
+        if (node && audioModeId() === 'music') switchMusicDraft(node, wasLyrics, audioComposerSettings(node).inputType);
         updateAudioDockLabels();
         closeChoiceMenu();
         return;
       }
       if (group === 'audioMode') {
-        localStorage.setItem('canvasflow-audio-mode', value);
+        switchAudioTool(value);
         updateAudioDockLabels();
         closeChoiceMenu();
         return;
@@ -20456,19 +22186,23 @@ const active=currentWorkspace();
     // 结构标记（@节点引用、{{...}}、<#时间码#>）由服务端保护、原样保留 —— 整段丢给模型会被翻坏。
     async function translatePrompt() {
       promptInput = $('#promptInput') || promptInput;
-      const base = promptInput?.value?.trim();
-      if (!base) return showToast('提示词为空，请输入内容后点击', '⇄');
+      const original = promptInput?.value || '';
+      if (!original.trim()) return showToast('提示词为空，请输入内容后点击', '⇄');
+      const node = $('.flow-node.selected');
+      const context = generationContext(node);
+      const modelId = node?.dataset.node === 'prompt' ? sourceTextModelPlan(node)?.model?.id || textModelId() : '';
       const button = $('#translatePromptBtn');
       if (button?.disabled) return;
       if (button) { button.disabled = true; button.classList.add('is-loading'); }
       try {
         const result = await api('/api/ai/translate', {
           method: 'POST',
-          body: JSON.stringify({ text: promptInput.value }),
+          body: JSON.stringify({ text: original, modelId }),
           throwOnError: true,
         });
         const translated = String(result?.text || '').trim();
         if (!translated) return showToast('未获取到翻译结果，请稍后重试', '×');
+        if (!generationContextActive(context) || node !== $('.flow-node.selected') || promptInput.value !== original) return;
         promptInput.value = translated;
         dispatchPromptInput(true);
         promptInput.focus();
@@ -20597,6 +22331,187 @@ const active=currentWorkspace();
       menu.style.top = `${Math.round(top)}px`;
       requestAnimationFrame(() => menu.classList.add('open'));
     }
+    const filmGuideLabels = {style:'风格', palette:'配色', composition:'构图', rhythm:'节奏'};
+    function filmNode(id) {
+      return id && stage.querySelector(`.flow-node[data-node-id="${CSS.escape(String(id))}"]`);
+    }
+    function filmTargetType(node) {
+      const kind = node?.dataset.node;
+      return kind === 'image' ? 'image' : ['model','output'].includes(kind) ? 'video' : null;
+    }
+    function filmTarget() {
+      const node = singleSelectedNode(), type = filmTargetType(node);
+      return type ? {id:node.dataset.nodeId, type} : null;
+    }
+    function styleFilmSource(node, source) {
+      if (!source?.item?.id || typeof source.item.name !== 'string' || typeof source.item.prompt !== 'string' ||
+          !Object.hasOwn(filmGuideLabels, source.kind)) source = null;
+      node.querySelector('.film-guidance-source-preview')?.remove();
+      node.classList.toggle('film-guidance-source', !!source);
+      if (!source) {
+        delete node.dataset.filmSource;
+        delete node.dataset.filmKind;
+        return;
+      }
+      node.dataset.filmSource = JSON.stringify(source);
+      node.dataset.filmKind = source.kind;
+      if (source.kind === 'palette' && Array.isArray(source.item.colors) && source.item.colors.length) {
+        const strip = document.createElement('div');
+        strip.className = 'film-guidance-source-preview film-guidance-source-swatches';
+        for (const color of source.item.colors) {
+          const swatch = document.createElement('i');
+          swatch.style.backgroundColor = color;
+          strip.append(swatch);
+        }
+        node.querySelector('.node-copy')?.before(strip);
+      } else if (source.item.cover) {
+        const image = document.createElement('img');
+        image.className = 'film-guidance-source-preview';
+        image.alt = '';
+        image.draggable = false;
+        image.loading = 'lazy';
+        image.src = source.item.cover;
+        node.querySelector('.node-copy')?.before(image);
+      }
+    }
+    function filmInputs(id) {
+      return (window.CanvasFlowConnections?.getEdges() || []).filter(edge => edge.target === id)
+        .map(edge => filmNode(edge.source)).filter(node => node?.dataset.filmSource);
+    }
+    const filmSlotKey = kind => kind === 'style' ? 'filmStyle' : kind;
+    function filmMaterialPrompt(kind, item) {
+      return item.linkedPrompt ?? (dockPromptText('filmGuidance', kind + ':' + item.id) || item.prompt);
+    }
+    function filmSelections(id) {
+      const target = filmNode(id);
+      const tone = JSON.parse(target?.dataset.styleTone || '{}');
+      const selections = {};
+      for (const kind of Object.keys(filmGuideLabels)) {
+        if (kind === 'rhythm' && filmTargetType(target) !== 'video') continue;
+        const item = tone[filmSlotKey(kind)];
+        if (item?.id) selections[kind] = item;
+      }
+      // Preserve selections from older canvases while their saved inputs are connected.
+      for (const node of filmInputs(id)) {
+        const {kind,item} = JSON.parse(node.dataset.filmSource);
+        if (kind === 'rhythm' && filmTargetType(target) !== 'video') continue;
+        const linkedText = textNodeText(node);
+        selections[kind] = linkedText.trim() === item.prompt.trim() ? item : {...item, linkedPrompt:linkedText};
+      }
+      return selections;
+    }
+    function changeFilmSelection(target, kind, item) {
+      const id = target.dataset.nodeId;
+      const edges = window.CanvasFlowConnections.getEdges();
+      const matches = filmInputs(id).filter(source => source.dataset.filmKind === kind);
+      // A user may have reused or edited an old guidance node. Detach its input,
+      // but keep the node and any connections to other targets.
+      const previousSources = new Set(matches.map(node => node.dataset.nodeId));
+      if (previousSources.size) setGraphEdges(edges.filter(edge => edge.target !== id || !previousSources.has(edge.source)));
+      const tone = JSON.parse(target.dataset.styleTone || '{}');
+      if (item) tone[filmSlotKey(kind)] = item;
+      else delete tone[filmSlotKey(kind)];
+      if (Object.keys(tone).length) target.dataset.styleTone = JSON.stringify(tone);
+      else delete target.dataset.styleTone;
+      scheduleSave();
+    }
+    function filmGenerationParams(node) {
+      const selections = filmSelections(node.dataset.nodeId);
+      const styleTone = {};
+      for (const [kind,item] of Object.entries(selections)) styleTone[filmSlotKey(kind)] = {id:item.id};
+      const cameraControl = nodeFilmCamera(node);
+      if (!Object.keys(styleTone).length && cameraControl.enabled) styleTone.camera = true;
+      return {
+        ...(Object.keys(styleTone).length ? {styleTone} : {}),
+        ...(cameraControl.enabled ? {cameraControl} : {})
+      };
+    }
+    function nodeFilmCamera(node) {
+      if (node?.dataset.filmCamera) return normalizeCameraControl(JSON.parse(node.dataset.filmCamera));
+      return normalizeCameraControl(null);
+    }
+    function setNodeFilmCamera(id, patch) {
+      const node = filmNode(id);
+      if (!filmTargetType(node)) return false;
+      const camera = normalizeCameraControl({...nodeFilmCamera(node), ...patch});
+      if (node.dataset.filmCamera === JSON.stringify(camera)) return true;
+      remember();
+      node.dataset.filmCamera = JSON.stringify(camera);
+      scheduleSave();
+      window.CanvasFlowFilmGuide?.sync();
+      return true;
+    }
+    window.CanvasFlowFilmBridge = {
+      target:filmTarget, get:filmSelections, projectId:() => state.projectId,
+      positionDock:positionDockToNode,
+      apply(id, kind, item) {
+        const target = filmNode(id), type = filmTargetType(target);
+        if (!type || !Object.hasOwn(filmGuideLabels, kind) || (kind === 'rhythm' && type !== 'video')) return false;
+        if (item !== null && (!item?.id || !item.name || !item.prompt?.trim())) return false;
+        const existing = filmSelections(id)[kind];
+        const hasInput = filmInputs(id).some(source => source.dataset.filmKind === kind);
+        if (!hasInput && ((!item && !existing) || (item && existing?.id === item.id && existing.prompt === item.prompt && existing.linkedPrompt === item.linkedPrompt))) return true;
+        remember();
+        changeFilmSelection(target, kind, item);
+        window.CanvasFlowFilmGuide?.sync();
+        return true;
+      },
+      openState:id => !filmNode(id)?.dataset.filmGuideClosed,
+      setOpen(id, open) {
+        const node = filmNode(id);
+        if (!filmTargetType(node)) return;
+        if (open) delete node.dataset.filmGuideClosed;
+        else node.dataset.filmGuideClosed = '1';
+        scheduleSave();
+      },
+      itemPrompt:filmMaterialPrompt,
+      canEditPrompts:() => isAdminUser(),
+      editPrompts:options => openDockPromptEditor('filmGuidance',options),
+      camera:id => nodeFilmCamera(filmNode(id)), setCamera:setNodeFilmCamera, cameraItems:cameraLibraryItems,
+      async pickImage() {
+        let image = null;
+        await pickRoleStudioReference('library', 1, url => { image = url; });
+        return image;
+      },
+    };
+    function openCanvasPromptLibrary() {
+      const target = stage.querySelector('.flow-node.selected');
+      const inputPort = target?.querySelector('.port-left');
+      if (!inputPort || !state.projectId) return showToast('请先选择要引用提示词的节点', 'ⓘ');
+      const context = generationContext(target);
+      window.CanvasPromptLibrary.open({
+        workspaceKey: promptLibraryWorkspaceKey(),
+        onApply(selection) {
+          if (!generationContextActive(context) || !stage.contains(inputPort)) {
+            showToast('目标节点已更改，请重新打开提示词库', 'ⓘ');
+            return false;
+          }
+          const items = Array.isArray(selection) ? selection : [selection];
+          if (!items.length || items.some(item => !item?.text?.trim())) return false;
+          // Every new source has only one outgoing edge, to the existing target.
+          // Commit all edges together so one undo restores the previous graph.
+          const edges = window.CanvasFlowConnections.getEdges();
+          remember();
+          let top = target.offsetTop;
+          for (const {title, text} of items) {
+            const source = appendNode('prompt', {id: 'prompt-' + crypto.randomUUID(), title, copy: text, top, promptPresetBaseline:{hash:promptPresetHash(text)}});
+            source.dataset.titleCustom = '1';
+            source.style.left = (target.offsetLeft - source.offsetWidth - 60) + 'px';
+            syncPromptNodeTextState(source);
+            nudgeOffOccupiedSpot(source);
+            top = source.offsetTop + source.offsetHeight + 40;
+            edges.push({source: source.dataset.nodeId, target: target.dataset.nodeId});
+          }
+          setGraphEdges(edges);
+          state.nodeCount = stage.querySelectorAll('.flow-node').length;
+          updateNodeCount();
+          scheduleSave();
+          showToast('已添加提示词并连接到「' + nodeLabel(target) + '」', '↗');
+          return true;
+        }
+      });
+    }
+
     function addNodeFromPort(target) {
       const type = target.dataset.portMenuType;
       if (!type || !portMenuNodeId) return;
@@ -20633,11 +22548,7 @@ const active=currentWorkspace();
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Bottom dock tools. 现存的 chip 只有「＋ 参考」（上传参考图）与「◎ 标记」（插入镜头标记）；
-    // 特效 / 运镜 / 搭建工作流三个 chip 已按需求移除。
-    // effect / camera 的条目仍保留在 DOCK_TOOL_LIBRARY 里：老提示词中的 [[特效:xx]] / [[运镜:xx]]
-    // 还要靠它经 resolvePromptTokens 展开成实际描述，删掉会让已有文案失效。
-    // ---------------------------------------------------------------------------------------------
+    // 旧项目中的镜头标记、特效和运镜仍需在生成时展开。
     const DOCK_TOOL_LIBRARY = {
       marker: {
         label: '镜头标记',
@@ -20710,8 +22621,8 @@ const active=currentWorkspace();
 
 
 
-    const LIBTV_ROLE_IMAGE_BASE = 'role-library/web/';
-    const LIBTV_ROLES = [
+    const BUILTIN_ROLE_IMAGE_BASE = 'role-library/web/';
+    const BUILTIN_ROLES = [
       ['024', '甜妹/清新少女', ['女主', '女', '现代', '青年', '温柔']],
       ['003', '甜妹/清新少女', ['女主', '女', '现代', '青年', '温柔']],
       ['001', '霸总/精英大佬', ['男主', '男', '现代', '青年', '精英']],
@@ -20737,38 +22648,38 @@ const active=currentWorkspace();
       ['022', '时尚感欧美男生', ['男', '青年', '现代', '欧美', '时尚']],
       ['023', '时尚感欧美女生B', ['女', '青年', '现代', '欧美', '时尚']],
     ].map(([code, name, tags]) => ({
-      id: `libtv-${code}`,
+      id: `preset-${code}`,
       name,
       tags,
       value: `${name}，详见角色全身图、面部特写、表情九宫格与人物呈现板。`,
-      images: [1, 2, 3, 4].map(slot => `${LIBTV_ROLE_IMAGE_BASE}${code}-${slot}.jpg`),
+      images: [1, 2, 3, 4].map(slot => `${BUILTIN_ROLE_IMAGE_BASE}${code}-${slot}.jpg`),
     }));
-    const officialRoleIds = new Set(LIBTV_ROLES.map(role => role.id));
+    const officialRoleIds = new Set(BUILTIN_ROLES.map(role => role.id));
     const officialSourceIds = new Set();
     for (const entry of window.CanvasFlowOfficialRoleAdditions || []) {
-      const id = 'libtv-' + entry.number;
+      const id = 'preset-' + entry.number;
       if (!entry.sourceId || officialSourceIds.has(entry.sourceId) || officialRoleIds.has(id)) continue;
       officialSourceIds.add(entry.sourceId);
       officialRoleIds.add(id);
-      LIBTV_ROLES.push({id, name:entry.name, tags:entry.tags, value:entry.description, images:entry.images});
+      BUILTIN_ROLES.push({id, name:entry.name, tags:entry.tags, value:entry.description, images:entry.images});
     }
 
 
-    const LIBTV_ROLES_MERGED_KEY = 'canvasflow-libtv-roles-merged';
-    function ensureLibtvRoles(list) {
+    const BUILTIN_ROLES_MERGED_KEY = 'canvasflow-builtin-roles-merged';
+    function ensureBuiltinRoles(list) {
       let alreadyMerged = false;
-      try { alreadyMerged = localStorage.getItem(LIBTV_ROLES_MERGED_KEY) === '1'; } catch { /* private mode */ }
+      try { alreadyMerged = localStorage.getItem(BUILTIN_ROLES_MERGED_KEY) === '1'; } catch { /* private mode */ }
       if (alreadyMerged) return list;
       const ids = new Set(list.map(item => item.id));
       // ★ 被删掉的预置角色**不要重新并回来**（管理员全局删的 / 我自己删的）
-      const additions = LIBTV_ROLES.map(normalizeCharacter)
+      const additions = BUILTIN_ROLES.map(normalizeCharacter)
         .filter(role => role && !ids.has(role.id))
         .filter(role => !isPresetRoleHidden(role.id));
 
       const next = additions.length ? [...additions, ...list] : list;
       try {
         localStorage.setItem('canvasflow-characters', JSON.stringify(next.map(normalizeCharacter).filter(Boolean)));
-        localStorage.setItem(LIBTV_ROLES_MERGED_KEY, '1');
+        localStorage.setItem(BUILTIN_ROLES_MERGED_KEY, '1');
       } catch { /* private mode：读时合并依然生效 */ }
       return next;
     }
@@ -20788,9 +22699,17 @@ const active=currentWorkspace();
     let localHiddenPresetRoles = new Set();   // 本机兜底：未登录 / 离线时我自己删掉的
     try {
       const savedHidden = JSON.parse(localStorage.getItem(HIDDEN_PRESET_ROLES_KEY) || '[]');
-      if (Array.isArray(savedHidden)) localHiddenPresetRoles = new Set(savedHidden.map(String));
+      if (Array.isArray(savedHidden)) localHiddenPresetRoles = new Set(savedHidden.map(id => canonicalPresetRoleId(String(id))));
     } catch { /* private mode */ }
-    const isPresetRoleId = id => String(id || '').startsWith('libtv-');
+    function canonicalPresetRoleId(id) {
+      if (typeof id !== 'string') return id;
+      const match = /^([a-z]{5})-(\d{3})$/.exec(id);
+      if (!match) return id;
+      // Recognize the saved namespace of earlier releases, preserving custom IDs.
+      const namespace = Array.from(match[1]).reduce((value, char) => value * 31 + char.charCodeAt(0), 0);
+      return namespace === 102966215 ? 'preset-' + match[2] : id;
+    }
+    const isPresetRoleId = id => String(canonicalPresetRoleId(id) || '').startsWith('preset-');
     const isPresetRoleHidden = id => presetRolesDeleted.has(String(id)) || localHiddenPresetRoles.has(String(id));
     const isAdminUser = () => document.documentElement.dataset.presetPrompts === 'admin';
     function saveLocalHiddenPresetRoles() {
@@ -20825,7 +22744,7 @@ const active=currentWorkspace();
     const characterStorage = {
       get() {
         const merged = new Map();
-        for (const item of [...LIBTV_ROLES, ...localRoleRecords(), ...presetRolesCustom]) {
+        for (const item of [...BUILTIN_ROLES, ...localRoleRecords(), ...presetRolesCustom]) {
           if (!isPresetRoleHidden(item.id)) {
             merged.set(item.id, normalizeCharacter({ ...item, ...presetRoleOverrides[item.id] }));
           }
@@ -20938,7 +22857,7 @@ const active=currentWorkspace();
         try { path = new URL(url, location.href).pathname; } catch { return ''; }
         if (roleMediaImage.test(path)) return path;
       }
-      const bundled = path.match(/(?:^|\/)(role-library|_libtv_roles)\/web\/(\d{3}-[1-4]\.jpg)$/);
+      const bundled = path.match(/(?:^|\/)(role-library|_[a-z0-9-]+_roles)\/web\/(\d{3}-[1-4]\.jpg)$/);
       return bundled ? 'role-library/web/' + bundled[2] : '';
     }
     function validOutfitImage(url) {
@@ -20948,7 +22867,7 @@ const active=currentWorkspace();
     function normalizeCharacter(item) {
       if (!item || typeof item !== 'object') return null;
       const role = {
-        id: item.id || `char-${crypto.randomUUID()}`,
+        id: canonicalPresetRoleId(item.id) || `char-${crypto.randomUUID()}`,
         name: String(item.name || '').trim().slice(0, 40),
         value: String(item.value ?? item.prompt ?? ''),
         tags: Array.isArray(item.tags) ? item.tags.slice(0, 8) : [],
@@ -21022,7 +22941,7 @@ const active=currentWorkspace();
           || typeof s.version !== 'string' || !Array.isArray(s.images)) continue;
         if (state.roleSnapshots.has(s.ref)) continue;
         const images = Array.from({length:4},(_,i) => roleSourceImage(s.images[i]));
-        state.roleSnapshots.set(s.ref,{ref:s.ref,roleId:s.roleId,version:s.version,name:String(s.name || ''),
+        state.roleSnapshots.set(s.ref,{ref:s.ref,roleId:canonicalPresetRoleId(s.roleId),version:s.version,name:String(s.name || ''),
           stateId:'default',stateName:'默认状态',originalPrompt:String(s.originalPrompt || ''),prompt:s.prompt,
           images,mainReferenceImageUrl:images.find(Boolean) || '',voice:typeof s.voice === 'string' ? s.voice : '',
           ...(/^[a-f\d-]{36}$/i.test(s.derivativeBatchId || '') ? {derivativeBatchId:s.derivativeBatchId} : {})});
@@ -21412,7 +23331,7 @@ const active=currentWorkspace();
     function closeDockToolMenu() {
       $('#dockToolMenu')?.remove();
     }
-    const DOCK_TOKEN_TYPES = { marker: '标记', effect: '特效', character: '角色', camera: '运镜' };
+    const DOCK_TOKEN_TYPES = { effect: '特效', character: '角色', camera: '运镜' };
     const DOCK_TOKEN_TO_TOOL = { '标记': 'marker', '特效': 'effect', '角色': 'character', '运镜': 'camera' };
     function appendDockToken(tool, label, roleId = '') {
       promptInput = $('#promptInput') || promptInput;
@@ -22092,7 +24011,192 @@ const active=currentWorkspace();
       roleEditorState.prompt = modal.querySelector('#rolePromptInput')?.value || '';
     }
 
+    function closeCanvasReferencePicker() {
+      if (!canvasReferencePicker) return;
+      const { controller, trigger, banner, refreshFrame } = canvasReferencePicker;
+      canvasReferencePicker = null;
+      controller.abort();
+      cancelAnimationFrame(refreshFrame);
+      banner.remove();
+      wrap.classList.remove('is-picking-references');
+      $$('.canvas-ref-overlay', stage).forEach(button => button.remove());
+      trigger.setAttribute('aria-pressed', 'false');
+      renderAssetPanel();
+      syncLibraryReferenceCards();
+    }
+
+    function pickReferenceNodes(nodes, deselect) {
+      if (!canvasReferencePicker) return;
+      const { target } = canvasReferencePicker;
+      let applied = 0;
+      let firstReason = '';
+      window.CanvasFlowConnections.batchChanges(() => {
+        for (const node of nodes) {
+          if (node === target) continue;
+          const status = canvasReferenceStatus(target, node);
+          if (status.connected !== deselect) continue;
+          if (status.eligible) {
+            if (toggleCanvasReference(target, node, status)) applied++;
+          } else if (!firstReason) firstReason = status.reason;
+        }
+      });
+      if (firstReason) showToast(applied ? '部分节点不支持或已达上限，已跳过' : firstReason, 'ⓘ');
+      refreshCanvasReferencePicker();
+    }
+
+    function refreshCanvasReferencePicker() {
+      const session = canvasReferencePicker;
+      if (!session) return;
+      if (!generationContextActive(session.context) || state.activeNodeId !== session.target.dataset.nodeId || wrap.classList.contains('view-hidden')) {
+        closeCanvasReferencePicker();
+        return;
+      }
+      const context = canvasReferenceContext(session.target);
+      function overlay(host, state, label, reason) {
+        let button = host.querySelector(':scope > .canvas-ref-overlay');
+        if (!button) {
+          button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'canvas-ref-overlay';
+          host.appendChild(button);
+        }
+        button.dataset.pickState = state;
+        button.setAttribute('aria-label', label);
+        button.setAttribute('aria-disabled', String(state === 'blocked'));
+        button.setAttribute('aria-pressed', String(state === 'connected'));
+        button.title = reason || label;
+      }
+      const stats = new Map();
+      for (const node of $$('.flow-node', stage)) {
+        if (node === session.target) continue;
+        const status = canvasReferenceStatus(session.target, node, context);
+        const title = nodeLabel(node);
+        const visual = status.connected ? 'connected' : status.eligible ? 'available' : 'blocked';
+        overlay(node, visual, (status.connected ? '取消选择 ' : '选择 ') + title, status.reason);
+        const id = node.dataset.groupId;
+        if (!id) continue;
+        const group = stats.get(id) || { connected:0, available:0 };
+        if (status.connected) group.connected++;
+        else if (status.eligible) group.available++;
+        stats.set(id, group);
+      }
+      for (const frame of $$('.group-frame', stage)) {
+        const group = stats.get(frame.dataset.groupId);
+        const visual = group?.available ? 'available' : group?.connected ? 'connected' : 'blocked';
+        const name = frame.querySelector('.group-frame-name')?.textContent || '分组';
+        overlay(frame, visual, (visual === 'connected' ? '取消整组选择 ' : '选择整组 ') + name,
+          visual === 'blocked' ? '当前模型不支持所选节点' : '');
+      }
+      renderAssetPanel();
+      syncLibraryReferenceCards(context);
+    }
+
+    async function attachAudioComposerRecording(target, file) {
+      const context = generationContext(target);
+      const check = () => {
+        if (!generationContextActive(context)) throw new Error('原音频节点已关闭');
+        const status = canvasReferenceMediaStatus(canvasReferenceContext(target),'audio','');
+        if (!status.eligible) throw new Error(status.reason);
+      };
+      check();
+      await window.CanvasFlowFileFormats.validate(file,'music');
+      const media = await uploadMediaFile(file,{throwOnError:true});
+      check();
+      if (!media?.url) throw new Error('音频上传失败');
+      const source = addCanvasReferenceAsset(target,{name:file.name,kind:'audio'},media.url);
+      if (!source) throw new Error('未能连接音频参考');
+      return source;
+    }
+    function chooseAudioComposerReference(target) {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'audio/*';
+      input.addEventListener('change', () => {
+        if (input.files[0]) attachAudioComposerRecording(target,input.files[0]).catch(error => showToast(error.message,'×'));
+      }, {once:true});
+      input.click();
+    }
+
+    function openCanvasReferencePicker(target, trigger) {
+      if (!target || !['prompt','image','model','output','audio','script'].includes(target.dataset.node)) return;
+      activeCanvasToolPicker?.abort();
+      if (isDockExpanded()) setDockExpanded(false);
+      closeDockToolMenu();
+      closeChoiceMenu();
+      const controller = new AbortController();
+      const banner = document.createElement('div');
+      banner.className = 'canvas-ref-banner';
+      banner.setAttribute('aria-label', '画布参考');
+      banner.innerHTML = '<span class="canvas-ref-crosshair" aria-hidden="true">⌖</span><strong>从画布或资产管理选择参考</strong><button type="button" data-ref-return>返回节点</button><button type="button" aria-label="退出" title="退出（Esc）">×</button>';
+      const session = { target, trigger, banner, controller, context:generationContext(target), refreshFrame:0 };
+      canvasReferencePicker = session;
+      const on = { capture:true, signal:controller.signal };
+      const schedule = () => {
+        if (session.refreshFrame) return;
+        session.refreshFrame = requestAnimationFrame(() => {
+          session.refreshFrame = 0;
+          if (canvasReferencePicker === session) refreshCanvasReferencePicker();
+        });
+      };
+      banner.addEventListener('click', event => {
+        const button = event.target.closest('button');
+        if (!button) return;
+        closeCanvasReferencePicker();
+        if (button.hasAttribute('data-ref-return')) {
+          animateViewport(state.zoom, wrap.clientWidth / 2 - (target.offsetLeft + target.offsetWidth / 2) * state.zoom,
+            wrap.clientHeight / 2 - (target.offsetTop + target.offsetHeight / 2) * state.zoom, {duration:400});
+        }
+        trigger.focus({preventScroll:true});
+      });
+      function hit(event) {
+        return event.target.closest('.canvas-ref-overlay');
+      }
+      wrap.addEventListener('pointerdown', event => {
+        if (hit(event) && !state.spaceHeld) event.stopImmediatePropagation();
+      }, on);
+      wrap.addEventListener('dblclick', event => {
+        if (hit(event)) { event.preventDefault(); event.stopImmediatePropagation(); }
+      }, on);
+      wrap.addEventListener('click', event => {
+        const button = hit(event);
+        if (!button) return;
+        event.preventDefault(); event.stopImmediatePropagation();
+        if (state.spaceHeld) return;
+        if (button.dataset.pickState === 'blocked') return showToast(button.title, 'ⓘ');
+        const host = button.parentElement;
+        const nodes = host.matches('.group-frame') ? groupMembers(host.dataset.groupId) : [host];
+        pickReferenceNodes(nodes, button.dataset.pickState === 'connected');
+      }, on);
+      window.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || event.isComposing || document.querySelector('dialog[open], #libraryManager:not([hidden]), #helpBackdrop.open, #shortcutsBackdrop.open')) return;
+        event.preventDefault(); event.stopImmediatePropagation();
+        closeCanvasReferencePicker();
+        trigger.focus({preventScroll:true});
+      }, on);
+      document.addEventListener('canvasflow:connections-change', schedule, {signal:controller.signal});
+      inspector.addEventListener('change', schedule, {signal:controller.signal});
+      document.addEventListener('click', event => {
+        if (event.target.closest('#choiceMenu, [data-choice-value], [data-image-model], [data-reference-mode]')) schedule();
+      }, on);
+      const watch = new MutationObserver(changes => {
+        if (changes.some(change => change.target === stage || change.target === wrap ||
+            (change.type === 'attributes' && change.target.matches('.flow-node')))) schedule();
+      });
+      watch.observe(stage, {childList:true, subtree:true, attributes:true, attributeFilter:[
+        'data-video-url','data-preview-data','data-preview-media','data-preview-asset','data-audio-url','data-generation-profile','data-group-id'
+      ]});
+      watch.observe(wrap, {attributes:true, attributeFilter:['class']});
+      controller.signal.addEventListener('abort', () => watch.disconnect(), {once:true});
+      wrap.appendChild(banner);
+      wrap.classList.add('is-picking-references');
+      trigger.setAttribute('aria-pressed', 'true');
+      refreshCanvasReferencePicker();
+    }
+
     function dockToolMenuHtml(tool) {
+      if (tool === 'script-reference') {
+        return '<div class="dock-tool-list"><button type="button" class="dock-tool-option" data-script-reference="canvas">在当前画布中添加参考</button><button type="button" class="dock-tool-option" data-script-reference="upload">本地上传</button><button type="button" class="dock-tool-option" data-script-reference="library">个人资产库</button></div>';
+      }
       if (tool === 'character') {
         const list = characterStorage.get();
         const rows = list.length
@@ -22148,6 +24252,121 @@ const active=currentWorkspace();
 
 
 
+    function canvasReferenceContext(target) {
+      const edges = window.CanvasFlowConnections.getEdges().filter(edge => edge.target === target.dataset.nodeId);
+      if (target.dataset.node === 'audio') {
+        const prefs = audioComposerSettings(target);
+        const limit = audioComposerReferenceLimit(currentAudioModel(),audioModeId(target),prefs.voiceDesignMode);
+        const count = upstreamLinkedRefs(target).filter(ref => ref.audio).length;
+        return {edges, audioTarget:true, counts:{image:0,video:0,audio:count}, modes:[{caps:{image:0,video:0,audio:limit}}]};
+      }
+      const inputs = videoReferenceInputs(target);
+      const manualImages = (state.references || []).filter(ref => ref?.data && !ref.linked && !ref.video && !ref.audio && !ref.text &&
+        (!ref.ownerNodeId || ref.ownerNodeId === target.dataset.nodeId));
+      const counts = {image:inputs.images + manualImages.length, video:inputs.videos, audio:inputs.audios};
+      if (target.dataset.node === 'script') return {edges, counts, scriptTarget:true, imageTarget:true, imageLimit:Infinity};
+      if (target.dataset.node === 'prompt') {
+        const modelId = sourceTextModelPlan(target)?.model?.id || textModelId();
+        const imageLimit = modelId && state.visionTextModelIds && !state.visionTextModelIds.has(modelId) ? 0 : 16;
+        return {edges, counts, textTarget:true, imageLimit};
+      }
+      const imageTarget = target.dataset.node === 'image';
+      const plan = target.dataset.generationProfile && sourceGenerationPlan(target, imageTarget);
+      const imageModels = state.t2iModels || [];
+      const model = plan?.model || (imageTarget ? imageModels.find(item => item.id === t2iModelId()) || imageModels[0] : currentVideoModelEntry());
+      const context = {edges, imageTarget, counts, error:plan?.error, modes:[]};
+      if (imageTarget) {
+        context.imageLimit = model?.imageReferences?.max ?? Infinity;
+        return context;
+      }
+      const settings = plan?.settings || state.generationSettings;
+      context.mode = normalizeReferenceMode(settings?.referenceMode);
+      // A restored first/last-frame node with only its first frame currently runs as single-frame.
+      // The second slot still belongs to the original profile.
+      if (plan && nodeGenerationProfile(target)?.mode === '首尾帧') context.mode = 'frames2video';
+      const doc = currentModelContract(model);
+      const provider = doc?.providerContract || model?.providerContract;
+      const adapter = plan?.adapter || (model && (doc?.params?.length || provider) ? createStudioVideoAdapter(model) : null);
+      const configuredModes = model?.params?.video?.modes || model?.modelParams?.video?.modes ||
+        model?.params?.video?.modeTypes || model?.modelParams?.video?.modeTypes;
+      let modes = adapter ? (adapter.fields.find(field => field.key === 'referenceMode')?.options || []).map(option => option.value) :
+        VIDEO_GEN_MODES.map(item => item.key);
+      if (configuredModes?.length) modes = modes.filter(mode => configuredModes.includes(mode));
+      // Keep an explicit reference mode. A text-only workspace node can acquire its first media reference
+      // in another mode offered by the same model, without replacing that model or an imported profile.
+      if (context.mode !== 'text2video' || plan) modes = [context.mode].filter(mode => modes.includes(mode));
+      else modes = ['mixed2video','singleImage2video','image2video','frames2video','video2video','audio2video',
+        'videoEdit2video','videoExtend2video','longVideo2video'].filter(mode => modes.includes(mode));
+      context.modes = modes.map(mode => {
+        const caps = {image:0, video:0, audio:0};
+        if (adapter) {
+          for (const slot of adapter.references({...settings, referenceMode:mode})) {
+            for (const kind of slot.kinds) caps[kind] += slot.max;
+          }
+        } else {
+          const listKey = VIDEO_GEN_MODE_BY_KEY.get(mode)?.listKey;
+          const all = ['mixed2video','longVideo2video'].includes(mode);
+          const limits = doc?.referenceLimits || {};
+          if (all || listKey === 'imageList') caps.image = mode === 'singleImage2video' ? 1 : Math.min(limits.image ?? 2, mode === 'frames2video' ? 2 : Infinity);
+          if (all || listKey === 'videoList' || mode === 'videoExtend2video') caps.video = limits.video ?? 1;
+          if (all || listKey === 'audioList') caps.audio = limits.audio ?? 1;
+        }
+        return {mode,caps};
+      });
+      return context;
+    }
+    function canvasReferenceMediaStatus(context, kind, value) {
+      const rejected = (reason, code = 'unsupported') => ({eligible:false, reason, code});
+      if (context.error) return rejected(context.error);
+      if (context.scriptTarget && kind !== 'image') return rejected('请选择图片节点');
+      if (kind === 'text') return {eligible:true, reason:''};
+      if (!['image','video','audio'].includes(kind)) return rejected('此类节点不能用作参考');
+      const name = {image:'图片', video:'视频', audio:'音频'}[kind];
+      const imagesOnly = context.imageTarget || context.textTarget;
+      if (imagesOnly && kind !== 'image') return rejected(context.textTarget ? '文本生成支持文本和图片参考' : '图片生成支持图片和文本参考');
+      if (context.textTarget && !context.imageLimit) return rejected('当前文本模型无法读取参考图，请选择支持多模态的文本模型');
+      const options = imagesOnly ? [{caps:{image:context.imageLimit}}] : context.modes;
+      const match = options.find(option => option.caps[kind] > context.counts[kind]
+        && (imagesOnly || Object.keys(option.caps).every(type => option.caps[type] >= context.counts[type])));
+      if (!match) {
+        const max = Math.max(0, ...options.map(option => option.caps[kind] || 0));
+        if (max && context.counts[kind] >= max) return rejected('最多可引用 ' + max + ' 个' + name, 'limit');
+        return rejected('当前模型或生成方式不支持此' + name + '参考');
+      }
+      if (kind === 'video' && value && !canvasReferenceVideoUrl(value)) {
+        return rejected('这段视频没有可用的素材地址');
+      }
+      return {eligible:true, reason:'', mode:match.mode};
+    }
+    function canvasReferenceStatus(target, source, context = canvasReferenceContext(target)) {
+      const kind = ({prompt:'text',image:'image',model:'video',output:'video',audio:'audio'})[source?.dataset.node];
+      const status = {kind, connected:false, eligible:false, reason:'此节点不能用作参考'};
+      if (!kind || target === source || !source.isConnected || source.dataset.filmSource) return status;
+      const edge = context.edges.find(edge => edge.source === source.dataset.nodeId);
+      if (edge) return {...status, connected:true, eligible:true, reason:'', edge};
+      const from = source.querySelector('.port-right'), to = target.querySelector('.port-left');
+      if (!window.CanvasFlowConnections.canConnect(from,to)) return {...status, reason:'不能形成循环连线'};
+      let content;
+      if (kind === 'image') content = nodeHasUsableImage(source);
+      if (kind === 'video') content = shotVideoSource(source)?.url;
+      if (kind === 'audio') content = canvasAudioReference(source);
+      if (kind === 'text') content = sanitizePromptSource(textNodeText(source));
+      if (!content) return {...status, reason:'此节点尚无可用内容'};
+      return {...status, ...canvasReferenceMediaStatus(context,kind,content)};
+    }
+    function toggleCanvasReference(target, source, status = canvasReferenceStatus(target,source)) {
+      if (!status.eligible) return false;
+      const connections = window.CanvasFlowConnections;
+      if (status.connected) return connections.removeEdge(status.edge.id, {silent:true});
+      const added = connections.connect(source.querySelector('.port-right'), target.querySelector('.port-left'));
+      const profile = nodeGenerationProfile(target);
+      if (added && status.mode && state.generationSettings.referenceMode !== status.mode && (!profile || profile.useWorkspace)) {
+        state.generationSettings.referenceMode = status.mode;
+        syncGenerationControls();
+        scheduleSave();
+      }
+      return added;
+    }
     function upstreamLinkedRefs(node = $('.flow-node.selected')) {
       if (!node) return [];
       const edges = window.CanvasFlowConnections?.getEdges?.() || [];
@@ -22162,7 +24381,7 @@ const active=currentWorkspace();
           //   直链本身就能当 `<img src>`（renderDockRefs 直接塞进 src），不用转 data URI。
           const handles = nodeImageHandles(src);
           const data = handles.previewData || handles.previewMedia;
-          if (!data) return;
+          if (!data && !handles.previewAsset) return;
           refs.push({ id: `linked-${src.dataset.nodeId}`, linked: true, sourceNodeId: src.dataset.nodeId, name: src.dataset.previewName || nodeLabel(src) || '上游图片', data });
         } else if (src.dataset.node === 'prompt') {
           // 上游文本节点：引用它的正文。带 text 标记，生成链路只把它当提示词，不会误当参考图。
@@ -22170,9 +24389,13 @@ const active=currentWorkspace();
           const copy = sanitizePromptSource(textNodeText(src));
           if (!copy) return;
           refs.push({ id: `linked-${src.dataset.nodeId}`, linked: true, text: true, sourceNodeId: src.dataset.nodeId, name: nodeLabel(src) || '上游文本', data: copy });
+        } else if (src.dataset.node === 'audio') {
+          const data = canvasAudioReference(src);
+          if (data) refs.push({id:'linked-' + src.dataset.nodeId, linked:true, audio:true, sourceNodeId:src.dataset.nodeId,
+            name:src.dataset.audioName || nodeLabel(src) || '上游音频', data});
         } else if (src.dataset.node === 'output' || src.dataset.node === 'model') {
           const preview = src.querySelector('.output-preview');
-          const url = src.dataset.videoUrl || preview?.dataset.videoUrl || '';
+          const url = src.dataset.videoUrl || preview?.dataset.videoUrl || nodeVideoElement(src)?.getAttribute('src') || '';
           const generated = src.dataset.generated === 'true' || preview?.classList.contains('generated');
           if (!url && !generated) return;
           refs.push({ id: `linked-${src.dataset.nodeId}`, linked: true, video: true, sourceNodeId: src.dataset.nodeId, name: nodeLabel(src) || '上游视频', data: url });
@@ -22193,11 +24416,14 @@ const active=currentWorkspace();
     function syncLinkedReferences() {
       const next = upstreamLinkedRefs();
       const prev = state.linkedRefs || [];
-      const same = next.length === prev.length && next.every((ref, index) => ref.id === prev[index].id && ref.data === prev[index].data);
+      const same = next.length === prev.length && next.every((ref, index) =>
+        ref.id === prev[index].id && ref.data === prev[index].data && ref.name === prev[index].name);
       if (!same) state.linkedRefs = next;
       // ★ 即使连线参考没变也**必须重渲染**：手动参考里带 `ownerNodeId` 的那部分是跟着
       //   选中节点显示的，切换节点时"可见集合"会变 —— 早退不渲染会让旧参考留在引用条上。
       renderDockRefs();
+      syncAudioGenerateButton();
+      syncScriptSubmit();
       return !same;
     }
     // 文本引用的占位图标（三条横线，和文本节点的图标同一套视觉）。
@@ -22209,18 +24435,18 @@ const active=currentWorkspace();
       box.hidden = !refs.length;
       box.innerHTML = refs.map((ref, index) => {
 
-        const thumb = ref.text
+        const thumb = ref.audio ? '<span class="dock-ref-video" aria-label="音频">♫</span>' : ref.text
           ? `<span class="dock-ref-text" aria-hidden="true">${DOCK_REF_TEXT_ICON}</span>`
           : ref.video
             ? (ref.data ? `<video src="${escapeHtml(ref.data)}" muted playsinline preload="metadata"></video>` : '<span class="dock-ref-video">▶</span>')
-            : `<img src="${escapeHtml(ref.data)}" alt="${escapeHtml(ref.name || '参考图')}" />`;
+            : ref.data ? `<img src="${escapeHtml(ref.data)}" alt="${escapeHtml(ref.name || '参考图')}" />` : '<span class="dock-ref-text" aria-label="图片">▧</span>';
         const title = ref.text
           ? `引用上游「${escapeHtml(ref.name || '文本节点')}」的正文，断开连线即取消引用：${escapeHtml(String(ref.data || '').slice(0, 200))}`
           : ref.linked ? `来自上游「${escapeHtml(ref.name || '节点')}」连线，断开连线即取消引用` : '';
         const corner = ref.linked
           ? `<i class="dock-ref-link${ref.text ? ' is-text' : ''}" title="${ref.text ? '由上游文本节点自动引用' : '由连线自动引用'}">${ref.text ? '@' : '⌁'}</i>`
           : `<button type="button" class="dock-ref-remove" data-dock-ref-remove="${escapeHtml(ref.id)}" title="移除这张参考图">×</button>`;
-        return `<span class="dock-ref${ref.linked ? ' is-linked' : ''}${ref.text ? ' is-text' : ''}"${title ? ` title="${title}"` : ''}>${thumb}<b>${index + 1}</b>${corner}</span>`;
+        return `<span class="dock-ref${ref.audio ? ' is-audio' : ''}${ref.linked ? ' is-linked' : ''}${ref.text ? ' is-text' : ''}"${title ? ` title="${title}"` : ''}>${thumb}<b>${index + 1}</b>${corner}</span>`;
       }).join('');
     }
     function addReference(ref) {
@@ -22242,11 +24468,11 @@ const active=currentWorkspace();
       if (!file) return '';
       const media = await uploadMediaFile(file);
       if (!media?.mediaId) return '';
-      if (!document.contains(node)) return '';        // 上传期间节点被删了就别再写
+      const preview = node.querySelector('.media-preview');
+      if (!document.contains(node) || preview?.dataset.previewData !== dataUrl) return '';
       const url = media.url || `/media/${media.mediaId}`;
       node.dataset.previewMedia = url;
-      const preview = node.querySelector('.media-preview');
-      if (preview) preview.dataset.previewMedia = url;
+      preview.dataset.previewMedia = url;
       node.dataset.mediaId = media.mediaId;
       return media.mediaId;
     }
@@ -22297,6 +24523,10 @@ const active=currentWorkspace();
       if (!preview) return;
       preview.classList.add('has-image');
       preview.dataset.previewData = data;
+      if (node.dataset.imageResults) {
+        delete node.dataset.imageResults;
+        renderImageResultStack(node);
+      }
       delete preview.dataset.previewMedia;
       delete node.dataset.previewMedia;
       delete node.dataset.previewData;
@@ -22345,6 +24575,10 @@ const active=currentWorkspace();
       preview.classList.add('has-image');
       preview.dataset.previewMedia = url;
       node.dataset.previewMedia = url;
+      if (node.dataset.imageResults && !readImageResults(node).some(entry => entry.url === url)) {
+        delete node.dataset.imageResults;
+        renderImageResultStack(node);
+      }
       delete preview.dataset.previewData;
       delete node.dataset.previewData;
       node.dataset.previewAsset = fallbackAssetId || '';
@@ -22368,6 +24602,8 @@ const active=currentWorkspace();
         const ratio = probe.naturalHeight / probe.naturalWidth;
         if (!Number.isFinite(ratio) || ratio <= 0) return;
         node.dataset.mediaRatio = String(ratio);
+        const dimension = node.querySelector('.media-dimension');
+        if (dimension) dimension.textContent = `${probe.naturalWidth} × ${probe.naturalHeight}`;
         preview.style.aspectRatio = 'auto';
         applyNodeAspectSizing(node);
       };
@@ -22557,7 +24793,9 @@ const active=currentWorkspace();
       if (!source) throw new Error(fallbackMessage);
       const response = await fetch(source);
       if (!response.ok) throw new Error(fallbackMessage);
-      startBrowserDownload(await response.blob(), filename);
+      const blob = await response.blob();
+      const extension = MEDIA_EXT_BY_MIME[blob.type.split(';')[0]];
+      startBrowserDownload(blob, extension ? filename.replace(/\.[a-z\d]+$/i, extension) : filename);
     }
     async function downloadJobVideo(jobId) {
       if (!jobId) return;
@@ -22577,14 +24815,15 @@ const active=currentWorkspace();
       if (jobId) return downloadJobVideo(jobId);
       const videoUrl = node.dataset.videoUrl || node.querySelector('.output-preview')?.dataset.videoUrl || '';
       if (!videoUrl) return showToast('这个视频还没有可下载的地址', '×');
+      const extension = /^\/media\/[\w.-]+\.(mp4|webm|mov|m4v|ogv|mkv|avi)$/i.exec(videoUrl)?.[1].toLowerCase() || 'mp4';
       try {
-        await downloadMediaSource(videoUrl, `canvasflow-${String(node.dataset.nodeId || 'video').replace(/[^a-z0-9_-]/gi, '').slice(-16) || 'video'}.mp4`, '视频地址暂时不能下载');
+        await downloadMediaSource(videoUrl, `canvasflow-${String(node.dataset.nodeId || 'video').replace(/[^a-z0-9_-]/gi, '').slice(-16) || 'video'}.${extension}`, '视频地址暂时不能下载');
         showToast('视频下载已开始', '↓');
       } catch (error) {
         // Cross-origin providers may reject a browser fetch; retain a useful direct-download fallback.
         const anchor = document.createElement('a');
         anchor.href = videoUrl;
-        anchor.download = 'canvasflow-video.mp4';
+        anchor.download = 'canvasflow-video.' + extension;
         anchor.target = '_blank';
         anchor.rel = 'noopener';
         document.body.appendChild(anchor);
@@ -22593,15 +24832,15 @@ const active=currentWorkspace();
         showToast('已尝试打开视频下载', '↓');
       }
     }
-    async function downloadImageNode(node) {
+    async function downloadImageNode(node, result = null) {
       if (!node?.matches?.('.image-node')) return;
       const handles = nodeImageHandles(node);
-      let source = node.querySelector('.image-media-preview')?.dataset.previewData || handles.previewData;
+      let source = result?.url || node.querySelector('.image-media-preview')?.dataset.previewData || handles.previewData;
       if (!source && handles.previewAsset) source = await fetchAssetData(handles.previewAsset);
       // 只剩落盘直链的节点（Agent 生图）直接用直链 —— 下面本来就是 fetch(source)，URL 照样能下。
       if (!source && handles.previewMedia) source = handles.previewMedia;
       if (!source) return showToast('先上传或生成图片，再下载', '×');
-      const rawName = node.dataset.previewName || node.querySelector('.node-title')?.textContent?.trim() || 'image';
+      const rawName = result?.name || node.dataset.previewName || node.querySelector('.node-title')?.textContent?.trim() || 'image';
       const safeName = rawName.replace(/[^a-z0-9\u4e00-\u9fff_-]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'image';
       try {
         const response = await fetch(source);
@@ -22732,6 +24971,9 @@ const active=currentWorkspace();
         if (!owner) return;
         if (mediaAction.dataset.mediaAction === 'director-open') return window.CanvasFlowDirector?.open?.(owner);
         if (mediaAction.dataset.mediaAction === 'script-open') return openScriptPanel(owner);
+        if (['script-story', 'script-characters', 'script-manual'].includes(mediaAction.dataset.mediaAction)) {
+          return void startScriptExample(owner, mediaAction.dataset.mediaAction);
+        }
         // ★ r830：空视频节点引导区的一键建图预设（首帧 / 首尾帧）。
         if (mediaAction.dataset.mediaAction === 'preset-frame') return createFramePresetNodes(owner, mediaAction.dataset.presetKind === 'firstlast' ? 'firstLastFrame' : 'firstFrame');
         if (mediaAction.dataset.mediaAction === 'preview-image') return openImageNodePreview(owner);
@@ -22776,8 +25018,10 @@ const active=currentWorkspace();
       const dockTool = target.dataset.dockTool;
       if (dockTool) {
         event.preventDefault();
+        if (dockTool === 'canvas-reference') return canvasReferencePicker ? closeCanvasReferencePicker() : openCanvasReferencePicker(singleSelectedNode(), target);
+        if (dockTool === 'reference' && singleSelectedNode()?.dataset.node === 'audio') return chooseAudioComposerReference(singleSelectedNode());
         if (dockTool === 'reference') { pendingUploadMode = 'reference'; $('#fileInput')?.click(); return; }
-        return openDockToolMenu(dockTool, target);
+        if (dockTool === 'character') return openDockToolMenu(dockTool, target);
       }
 
       if (target.matches('[data-role-close]') || event.target?.id === 'roleLibraryModal') return closeRoleLibrary();
@@ -22898,17 +25142,8 @@ const active=currentWorkspace();
       if (id === 'assetViewBtn') return toggleAssetView();
       if (target.matches('[data-asset-rating]')) return chooseAssetRating(target);
       if (id === 't2iModelSelectBtn') { loadI2tModels().then(() => openChoiceMenu('t2iModel', target)); return; }
-      // 底部齿轮与 dockExpandBtn 共用「展开 / 收起底部更多设置」；偏好设置入口改到画布工具栏的齿轮上。
-      if (id === 'dockExpandBtn' || id === 'dockSettingsBtn') return toggleInspector();
-      if (id === 'dockExpandEditBtn') return setDockExpanded(!isDockExpanded());
-      if (id === 'advancedToggle') {
-        const panel = $('#advancedSettingsPanel');
-        const open = !panel?.hidden;
-        if (panel) panel.hidden = open;
-        target.classList.toggle('on', !open);
-        target.setAttribute('aria-expanded', String(!open));
-        return showToast(!open ? '高级设置已展开' : '高级设置已收起', '⚙');
-      }
+      if (id === 'dockSettingsBtn') return toggleInspector();
+      if (id === 'dockExpandEditBtn') return setDockExpanded(!isDockExpanded(), true);
       if (id === 'generateBtn') return generateVideo();
        if (id === 'generateImageBtn') return generateImage();
       if (id === 'undoBtn') return undo();
@@ -23109,11 +25344,22 @@ const active=currentWorkspace();
       }
       if (id === 'translatePromptBtn') return translatePrompt();
       if (id === 'generateTextBtn') return generateTextIntoNode();
+      if (id === 'generateScriptBtn') return void scriptRegenerate(singleSelectedNode());
+      if (id === 'scriptReferenceBtn') return openDockToolMenu('script-reference', target);
+      if (target.dataset.scriptReference) {
+        const node = singleSelectedNode();
+        if (node?.dataset.node !== 'script') return;
+        closeDockToolMenu();
+        if (target.dataset.scriptReference === 'canvas') return openCanvasReferencePicker(node, $('#scriptReferenceBtn'));
+        if (target.dataset.scriptReference === 'upload') return pickScriptReferenceFiles(node);
+        return void openScriptReferenceLibrary(node);
+      }
       // 用 closest 取触发按钮：点按钮内的文字/图标也能正常开关，并保证弹层拿到真正的锚点元素。
       // 画质 / 清晰度 / 比例 / 生成数量四段共用这一个入口。
       const imageSettingsTrigger = target.closest('#imageAspectSelectBtn');
       if (imageSettingsTrigger) return openImageSettingsPopover(imageSettingsTrigger);
       if (id === 'emotionBtn') return openEmotionEditor();
+      if (id === 'promptLibraryBtn') return openCanvasPromptLibrary();
       if (id === 'promptPresetBtn') {
         // 文本 / 音频 / 图片节点各进各的预设。
         const presetOwner = $('.flow-node.selected');
@@ -23126,7 +25372,6 @@ const active=currentWorkspace();
       if (id === 'modelSelectBtn') return openChoiceMenu('model', target);
       if (id === 'imageModelSelectBtn') return openChoiceMenu('imageModel', target);
       if (id === 'videoSpecSelectBtn') return openVideoSpecDialog(target);
-      if (id === 'cameraControlBtn') return openCameraPanel(target);
       if (id === 'referenceModeSelectBtn') return openChoiceMenu('referenceMode', target);
       if (id === 'cameraMoveSelectBtn') return openCameraMotionGallery();
       if (id === 'audioModelSelectBtn') { loadI2tModels().then(() => openChoiceMenu('audioModel', target)); return; }
@@ -23207,7 +25452,7 @@ const active=currentWorkspace();
     document.addEventListener('canvasflow:port-menu', event => openPortMenu(event.detail || {}));
     document.addEventListener('canvasflow:port-menu-close', () => closePortMenu());
 
-    document.addEventListener('canvasflow:connections-will-change', () => { if (!state.isRestoring) remember(); });
+    document.addEventListener('canvasflow:connections-will-change', () => { if (!state.isRestoring) remember(libraryReferenceUndo); });
     // 拖动连线到画布空白处松手：在落点弹出节点类型菜单，创建后自动与来源端口连线。
     function createNodeFromPortDrop(type, context) {
       if (!context) return;
@@ -23302,7 +25547,10 @@ const active=currentWorkspace();
         openChoiceMenu('portDropType', { getBoundingClientRect: () => ({ left: detail.clientX, right: detail.clientX, top: detail.clientY, bottom: detail.clientY, width: 260, height: 30 }), offsetWidth: 260 });
       }, 0);
     });
-    document.addEventListener('canvasflow:connections-change', () => { if (!state.isRestoring) { scheduleSave(); updateOutputInputsSummary(); syncLinkedReferences(); syncReferenceModeLabel(); syncVideoGenModeState(); } });
+    document.addEventListener('canvasflow:connections-change', () => { if (!state.isRestoring) { scheduleSave(); updateOutputInputsSummary(); syncLinkedReferences(); syncReferenceModeLabel(); syncVideoGenModeState(); window.CanvasFlowFilmGuide?.sync(); } });
+    document.addEventListener('canvasflow:connections-change', () => {
+      if (!state.isRestoring) $$('.script-node', stage).forEach(renderScriptSteps);
+    });
     // 导演台工程写回节点 dataset 后，随画布一起持久化。
     document.addEventListener('director-project-change', () => { if (!state.isRestoring) scheduleSave(); });
     window.CanvasFlowDirectorRenameProject = name => {
@@ -23313,25 +25561,26 @@ const active=currentWorkspace();
     // Save actual encoded media before adding an output node. A failed upload never creates a fake result.
     window.CanvasFlowDirectorGetImageHistory = async () => {
       const currentProjectId = state.projectId;
-      const readJobs = async () => {
-        const jobs=[];
-        for (;;) {
-          const page=await api(`/api/jobs?kind=image&status=completed&limit=200&offset=${jobs.length}`,{throwOnError:true});
-          if(state.projectId!==currentProjectId)throw new Error('画布已切换，请重新打开历史记录');
-          jobs.push(...(page?.jobs||[]));
-          if(!page?.jobs?.length||jobs.length>=page.total)return jobs;
-        }
-      };
       const results = await Promise.all([
         api('/api/projects', {throwOnError:true}),
         api('/api/assets', {throwOnError:true}),
-        readJobs(),
+        readCompletedMediaJobs('image', currentProjectId),
       ]);
       if (state.projectId !== currentProjectId) throw new Error('画布已切换，请重新打开历史记录');
       const [projects, assets, jobs] = results;
       const workspaceAssets = (assets?.assets || []).filter(a => !a.workspaceId || a.workspaceId === assets.workspaceId);
       return {currentProjectId,items:window.DirectorHistory.collect({projects:projects?.projects||[],assets:workspaceAssets,jobs:jobs||[],currentProjectId,currentNodes:nodeSnapshot()})};
     };
+    async function readCompletedMediaJobs(kind, projectId, headers) {
+      const jobs = [];
+      for (;;) {
+        const page = await api(`/api/jobs?kind=${kind}&status=completed&view=media-results&limit=200&offset=${jobs.length}`,{headers,throwOnError:true});
+        if (state.projectId !== projectId) throw new Error('画布已切换，请重新打开历史记录');
+        const rows = page?.jobs || [];
+        jobs.push(...rows);
+        if (!rows.length || (page.total == null ? rows.length < 200 : jobs.length >= page.total)) return jobs;
+      }
+    }
     window.CanvasFlowDirectorUploadPanorama = async (file) => {
       const media = await uploadMediaFile(file);
       if (!media?.url) throw new Error('全景图文件保存失败，请重试');
@@ -23409,7 +25658,9 @@ const active=currentWorkspace();
       if(state.projectId!==projectId)throw Error('画布已切换，截图没有插入其他项目');
       const output=addNode('image',{near:{left:(parseFloat(node?.style.left)||0)+(node?.offsetWidth||320)+80,top:parseFloat(node?.style.top)||0},title:'导演台截图',silent:true});
       if(!output)throw Error('无法创建截图节点');
-      setMediaNodeImage(output,dataUrl,'导演台截图','','截图');output.dataset.imageUrl=media.url;output.dataset.sourceDirectorId=node?.dataset.nodeId||'';output.dataset.aspectRatio=width+':'+height;
+      setMediaNodeImageUrl(output,media.url,'导演台截图','','截图');
+      output.dataset.sourceDirectorId=node?.dataset.nodeId||'';
+      output.dataset.aspectRatio=width+':'+height;
       scheduleSave();return {url:media.url,nodeId:output.dataset.nodeId};
     };
     function directorShareContext(node){if(state.projectLoadPending)throw Error('项目尚未加载完成');const nodeId=node?.dataset.nodeId;if(!nodeId)throw Error('请从项目画布打开预演台');return {projectId:state.projectId,nodeId};}
@@ -23546,9 +25797,16 @@ const active=currentWorkspace();
       const texts = [];
       const labels = [];
       const inputs = [];
+      let linkedGuide = false;
       edges.filter(edge => edge.target === output?.dataset.nodeId).forEach(edge => {
         const node = byId.get(edge.source);
         if (!node) return;
+        if (node.dataset.filmSource && filmTargetType(output)) {
+          linkedGuide = true;
+          labels.push(filmGuideLabels[node.dataset.filmKind]);
+          inputs.push(nodeLabel(node));
+          return;
+        }
         if (node.dataset.node === 'prompt') {
           // ★ 过统一清洗：上游文本节点的正文一般不会被污染，但「引用该节点生成」会把源节点的
           //   copy（可能正是结果命名）抄进新节点正文 —— 这里兜一道，别让污染顺着连线传下去。
@@ -23576,10 +25834,23 @@ const active=currentWorkspace();
       // （`syncInspectorToNode`），那不是"用户这次写的提示词"——混进来会把上游正文顶掉。
       const ownPrompt = output?.dataset.mediaPromptAbsent ? '' : output?.dataset.mediaPrompt ?? (output && output.dataset.nodeId !== state.activeNodeId
         ? state.modelPrompt : promptInput?.value);
-      const inspectorText = options.includeDock === false || !ownPrompt?.trim() ? '' : resolvePromptTokens(ownPrompt);
+      const inspectorText = options.includeDock === false || !ownPrompt?.trim() ? '' : resolvePromptTokens(output?.dataset.mediaPromptMentions ? promptWithMediaReferences(output,ownPrompt,false,options.slots) : ownPrompt);
       // The dock textarea is the prompt itself, not an upstream card: it feeds generation but is
       // never listed in the card's input summary (only wired cards are).
       if (inspectorText && !texts.some(text => text === inspectorText)) texts.unshift(inspectorText);
+      if (linkedGuide || output?.dataset.styleTone) {
+        // CanvasFlow's image/video providers accept semantic prompts. The local
+        // generation request also carries the corresponding structured asset IDs.
+        for (const [kind,item] of Object.entries(filmSelections(output.dataset.nodeId))) {
+          const prompt = filmMaterialPrompt(kind,item);
+          const semantic = resolvePromptTokens(prompt).trim();
+          if (semantic && !texts.includes(semantic)) texts.push(semantic);
+        }
+      }
+      if (output?.dataset.filmCamera && ['model','output'].includes(output.dataset.node)) {
+        const camera = cameraControlPromptText(nodeFilmCamera(output));
+        if (camera && !texts.includes(camera)) texts.push(camera);
+      }
       return { prompt: texts.join(' / '), labels, inputs };
     }
     function updateOutputInputsSummary(output = null) {
@@ -23619,7 +25890,7 @@ const active=currentWorkspace();
           for (const binding of bindings) {
             if (binding.done || Date.now() < (binding.nextPollAt || 0)) continue;
             const output = document.querySelector(`[data-node-id="${CSS.escape(binding.outputId)}"]`);
-            if (!output || (output.dataset.node !== 'output' && output.dataset.node !== 'model')) { binding.done = true; continue; }
+            if (!output || output.dataset.mediaReplaced === 'true' || (output.dataset.node !== 'output' && output.dataset.node !== 'model')) { binding.done = true; continue; }
             let job;
             try {
               const poll = await api(`/api/jobs/${encodeURIComponent(binding.jobId)}`, { headers: context.headers, throwOnError:true });
@@ -23778,7 +26049,6 @@ const active=currentWorkspace();
       return false;
     }
 
-    // The dock send button is a 34px circle, so state changes swap the glyph/title, never a text label.
     function setSendButtonState(button, mode) {
       if (!button) return;
       if (mode === 'busy') {
@@ -23787,7 +26057,7 @@ const active=currentWorkspace();
         button.setAttribute('aria-label', '正在生成');
         return;
       }
-      button.innerHTML = '✦';
+      button.textContent = '↑';
       button.title = mode === 'done' ? '再次生成（⌘/Ctrl + Enter）' : '生成视频（⌘/Ctrl + Enter）';
       button.setAttribute('aria-label', mode === 'done' ? '再次生成' : '生成视频');
     }
@@ -23920,9 +26190,101 @@ const active=currentWorkspace();
 
 
 
+    function audioLibraryEntries(kind, modelKey) {
+      const source = window.CanvasFlowAudioCatalog?.[kind];
+      const entries = Array.isArray(source) ? source : source?.[modelKey] || [];
+      return entries.filter(item => !Array.isArray(item.supportedModels) || item.supportedModels.includes(modelKey));
+    }
+
+    function openMusicVoiceLibrary(node, modelKey) {
+      const model = currentAudioModel(), fields = readCurrentAudioFields(node);
+      const normalize = item => ({
+        id:String(item.voiceId || item.id || ''), name:item.name || item.voiceId || item.id,
+        description:item.description || '', image:item.avatar_url || item.coverUrl || '',
+        preview:item.previewUrl || item.voiceUrl || item.demo || '',
+      });
+      const catalog = audioLibraryEntries('voices',modelKey).map(normalize);
+      const saved = fields.voice ? [catalog.find(item => item.id === fields.voice) ||
+        {id:fields.voice,name:fields.voiceLabel || fields.voice}] : [];
+      let dialog;
+      dialog = window.openCanvasFlowAudioLibrary({
+        kind:'voice',library:catalog,selected:saved,multiple:false,icons:AUDIO_VOICE_ICONS,
+        loadLibrary:catalog.length || !model || isStandaloneFile() ? null : async () => {
+          const result = await api('/api/ai/voices?modelId='+encodeURIComponent(model.id));
+          return (result?.voices || []).map(normalize).filter(item => item.id);
+        },
+        loadMine:async () => {
+          const assets = await window.createRoleVoiceService(() => !!dialog?.open).mine();
+          return assets.filter(item => model && item.profile?.modelId === model.id && item.profile.voice)
+            .map(item => normalize({...item,voiceId:item.profile.voice,voiceUrl:item.url}));
+        },
+        confirm:items => {
+          if (node !== selectedAudioNode() || audioModeId(node) !== 'music' || model?.id !== currentAudioModel()?.id) return;
+          const choice = items[0];
+          remember();
+          setAudioComposerFields({voice:choice?.id || '', voiceLabel:choice?.name || ''},node);
+          updateAudioDockLabels();
+        },
+      });
+      return dialog;
+    }
+
+    function openAudioSpeakerLibrary(node, roleVoices, config) {
+      const model = currentAudioModel(), fields = readCurrentAudioFields(node);
+      const normalize = item => {
+        const url = item.voiceUrl || item.demo || item.url || '';
+        return {
+          id:String(item.voiceId || item.id || item.value || ''), name:item.name || item.label || '',
+          description:item.description || '', image:item.avatar_url || item.coverUrl || '',
+          preview:item.previewUrl || url, voiceUrl:url,
+        };
+      };
+      const saved = (fields.speakers || []).map(normalize);
+      const official = audioLibraryEntries('voices',config.filterModelKey || model.model).map(normalize);
+      const fallback = audioVoiceCatalog().items.map(normalize);
+      const library = official.length ? official.map(item => {
+        // Existing prompt tokens keep their saved speaker IDs when the library is reopened.
+        const savedVoice = saved.find(voice => voice.id === item.id ||
+          (item.id.startsWith('catalog_v_seed15_original_') && voice.id.endsWith(item.id.slice(7)) && voice.name === item.name));
+        return savedVoice ? {...item, id:savedVoice.id} : item;
+      }) : fallback;
+      const catalog = array => [...new Map(array.filter(item => item.id && item.voiceUrl).map(item => [item.id,item])).values()];
+      const mine = roleVoices.map(item => normalize({...item,id:item.value}));
+      let dialog;
+      dialog = window.openCanvasFlowAudioLibrary({
+        kind:'voice', library:catalog(library), mine:catalog(mine), selected:saved,
+        limit:config.maxReferenceAudios, icons:AUDIO_VOICE_ICONS,
+        loadMine:async () => {
+          const assets = await window.createRoleVoiceService(() => !!dialog?.open).mine();
+          return catalog([...mine,...assets.map(item => normalize({...item,id:'asset:'+item.id}))]);
+        },
+        loadLibrary:official.length || !model || isStandaloneFile() ? null : async () => {
+          const result = await api('/api/ai/voices?modelId='+encodeURIComponent(model.id));
+          return catalog((result?.voices || []).map(normalize));
+        },
+        confirm:picks => {
+          if (node !== selectedAudioNode() || model?.id !== currentAudioModel()?.id || audioModeId() !== 'speech') return;
+          const previous = fields.speakers || [], slots = new Map(previous.map(item => [item.id,item.slot]));
+          let last = Math.max(0,fields.lastSpeakerSlot || 0,...slots.values());
+          const speakers = picks.map(item => ({
+            id:item.id,name:item.name,voiceUrl:item.voiceUrl,slot:slots.get(item.id) || ++last,
+          }));
+          remember(); delete node.dataset.roleVoice;
+          setAudioComposerFields({voice:'',voiceLabel:'',speakers,lastSpeakerSlot:last},node);
+          updateAudioDockLabels();
+        },
+      });
+      return dialog;
+    }
+
     function openAudioVoiceDialog() {
       $('.audio-voice-layer')?.remove();
       const audioNode = $('.flow-node.selected[data-node="audio"]');
+      const model = currentAudioModel();
+      const musicVoiceModel = model ? model.audioWorkflow?.music?.voiceFilterModel : 'mureka-8';
+      if (audioNode && audioModeId(audioNode) === 'music' && musicVoiceModel) {
+        return openMusicVoiceLibrary(audioNode,musicVoiceModel);
+      }
       const pinnedVoices = audioNode ? usedCanvasRoles().flatMap(s => {
         const voice = readRoleVoice(s.voice);
         return voice ? [{value:'snapshot:' + s.ref,name:s.name,description:voice.name,meta:['画布角色版本'],
@@ -23935,6 +26297,10 @@ const active=currentWorkspace();
       })] : [];
       const catalog = audioVoiceCatalog();
       const voiceRow = audioVoiceRow();
+      const voiceProperty = speechVoiceProperty();
+      if (voiceProperty?.voiceConfig?.submitMode === 'speakers') {
+        return openAudioSpeakerLibrary(audioNode, roleVoices, voiceProperty.voiceConfig);
+      }
       const builtinOnly = catalog.source === 'builtin';
       let tab = 'library';
       let query = '';
@@ -23966,8 +26332,8 @@ const active=currentWorkspace();
       const saveFreeform = value => {
         const text = String(value || '').trim();
         if (audioNode?.dataset.roleVoice) { remember(); delete audioNode.dataset.roleVoice; scheduleSave(); }
+        setAudioComposerFields({voice:text, voiceLabel:audioVoiceDisplayName(text)});
         if (voiceRow) setAudioSpecValue(voiceRow.key, text);
-        else localStorage.setItem('canvasflow-audio-voice', text);
         updateAudioDockLabels();
         showToast(text ? `已设置音色：${text}` : '已清空音色（改用模型默认）', '♪');
         close();
@@ -23987,11 +26353,11 @@ const active=currentWorkspace();
         }
         return catalog.items.map(item => ({
           value: String(item.value),
-          name: String(item.value),
+          name: item.name || item.description || String(item.value),
           description: String(item.description || ''),
           meta: [],
           // 内置库的试听样本是 OpenAI 的 CDN 直链；登记表来源没有样本 → 不给试听按钮。
-          demo: builtinOnly ? AUDIO_VOICE_PREVIEW_URL(item.value) : '',
+          demo: item.demo || (builtinOnly ? AUDIO_VOICE_PREVIEW_URL(item.value) : ''),
           raw: null,
         }));
       };
@@ -24036,8 +26402,8 @@ const active=currentWorkspace();
           return close();
         }
         if (audioNode?.dataset.roleVoice) { remember(); delete audioNode.dataset.roleVoice; scheduleSave(); }
+        setAudioComposerFields({voice:text, voiceLabel:audioVoiceDisplayName(text)});
         if (voiceRow) setAudioSpecValue(voiceRow.key, text);
-        else localStorage.setItem('canvasflow-audio-voice', text);
         rememberAudioVoice(text);
         recents = readAudioVoiceRecents();
         updateAudioDockLabels();
@@ -24055,7 +26421,8 @@ const active=currentWorkspace();
       };
       const rowHtml = item => {
         const chosenRole = readRoleVoice(audioNode?.dataset.roleVoice);
-        const isCurrent = chosenRole ? item.value === 'role:' + chosenRole.roleId : item.value === audioVoiceId();
+        const isCurrent = chosenRole ?
+          item.value === 'role:' + chosenRole.roleId : item.value === (audioComposerSettings().voice || audioVoiceId());
         const isFav = favorites.includes(item.value);
         const playing = previewing === item.value;
         return `<div class="audio-voice-row${isCurrent ? ' is-selected' : ''}">
@@ -24064,7 +26431,7 @@ const active=currentWorkspace();
             : '<span class="audio-voice-row__icon is-empty" aria-hidden="true"></span>'}
           <span class="audio-voice-row__name"><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(item.description || item.value)}</small></span>
           <span class="audio-voice-row__meta">${item.meta.map(text => `<i>${escapeHtml(text)}</i>`).join('')}</span>
-          <button type="button" class="audio-voice-row__select" ${isCurrent ? 'disabled' : ''} data-voice-select="${escapeHtml(item.value)}">${isCurrent ? `${AUDIO_VOICE_ICONS.check} 已选` : '选择'}</button>
+          <button type="button" class="audio-voice-row__select" ${isCurrent ? 'disabled' : ''} aria-pressed="${isCurrent}" data-voice-select="${escapeHtml(item.value)}">${isCurrent ? `${AUDIO_VOICE_ICONS.check} 已选` : '选择'}</button>
           <button type="button" class="audio-voice-row__favorite${isFav ? ' is-favorite' : ''}" title="${isFav ? '取消收藏' : '收藏音色'}" aria-label="${isFav ? '取消收藏' : '收藏'} ${escapeHtml(item.name)}" aria-pressed="${isFav}" data-voice-favorite="${escapeHtml(item.value)}">${isFav ? AUDIO_VOICE_ICONS.starFilled : AUDIO_VOICE_ICONS.star}</button>
           <button type="button" class="audio-voice-row__more" title="更多" aria-label="更多操作" aria-expanded="${moreMenu === item.value}" data-voice-more="${escapeHtml(item.value)}">${AUDIO_VOICE_ICONS.more}</button>
         </div>`;
@@ -24152,7 +26519,8 @@ const active=currentWorkspace();
             <label class="audio-voice-search">${AUDIO_VOICE_ICONS.search}<input type="search" placeholder="搜索音色库" value="${escapeHtml(query)}" /></label>
             ${hasChips ? `<button type="button" class="audio-voice-filter${activeFilterCount() ? ' is-active' : ''}" data-voice-filter-toggle aria-haspopup="dialog" aria-expanded="${filterOpen}">${AUDIO_VOICE_ICONS.filter}<span>筛选</span>${activeFilterCount() ? `<i>${activeFilterCount()}</i>` : ''}</button>` : ''}
           </div>
-          <div class="audio-voice-list">${rows.length ? rows.map(rowHtml).join('') : `<div class="audio-voice-empty">${emptyText()}</div>`}</div>
+          <div class="audio-voice-list">
+            ${rows.length ? rows.map(rowHtml).join('') : `<div class="audio-voice-empty">${emptyText()}</div>`}</div>
           <footer class="audio-voice-pagination">
             <nav class="audio-voice-pager" aria-label="音色分页">
               <button type="button" aria-label="上一页" ${page === 1 ? 'disabled' : ''} data-voice-page="prev">${AUDIO_VOICE_ICONS.prev}</button>
@@ -24289,23 +26657,677 @@ const active=currentWorkspace();
     }
 
     const AUDIO_MODES = [
-      { id: 'speech', name: '语音', description: '文本转语音朗读', logo: '♪' },
-      { id: 'music', name: '音乐', description: '按描述生成音乐', logo: '♫' },
-      { id: 'sound-effect', name: '音效', description: '按描述生成音效', logo: '✦' },
+      {id:'speech', name:'配音旁白', icon:'speech'},
+      {id:'music', name:'音乐配乐', icon:'music'},
+      {id:'sound-effect', name:'音效', icon:'sound'},
+      {id:'voice-design', name:'音色生成', icon:'voice'},
     ];
-    const AUDIO_MODE_PLACEHOLDERS = {
-      speech: '输入要朗读的文本…',
-      music: '描述音乐风格、情绪与结构…',
-      'sound-effect': '描述需要生成的音效…',
-    };
-    function audioModelId() { return localStorage.getItem('canvasflow-audio-model') || ''; }
+
+    function selectedAudioNode() { return $('.flow-node.selected[data-node="audio"]'); }
+
+    function readAudioComposer(node = selectedAudioNode()) {
+      try {
+        const data = JSON.parse(node?.dataset.audioComposer || '{}');
+        if (data && typeof data === 'object') return data;
+      } catch { /* Older nodes have only a prompt and an optional voice. */ }
+      return {};
+    }
+
+    function audioModeId(node = selectedAudioNode()) {
+      const mode = readAudioComposer(node).mode;
+      return AUDIO_MODES.some(item => item.id === mode) ? mode : 'speech';
+    }
+
+    function readCurrentAudioFields(node = selectedAudioNode()) {
+      return readAudioComposer(node).byMode?.[audioModeId(node)] || {};
+    }
+
+    function setAudioComposerFields(fields, node = selectedAudioNode()) {
+      if (!node) return;
+      const record = readAudioComposer(node);
+      const mode = audioModeId(node);
+      record.byMode ||= {};
+      record.byMode[mode] = {...record.byMode[mode], ...fields};
+      node.dataset.audioComposer = JSON.stringify(record);
+      scheduleSave();
+    }
+
+    function audioModelId() {
+      return readCurrentAudioFields().modelId || (audioModeId() === 'speech' ? localStorage.getItem('canvasflow-audio-model') : '') || '';
+    }
+
+    function audioModelsForTool(designMethod = '') {
+      const mode = audioModeId();
+      const matches = model => audioModesForModel(model).includes(mode) &&
+        (mode !== 'voice-design' || !designMethod || model.audioWorkflow?.designModes?.includes(designMethod));
+      return (state.audioModels || []).filter(matches);
+    }
+
+    function speechVoiceProperty() {
+      if (audioModeId() !== 'speech') return null;
+      // These catalog keys select bundled preview recordings, never a provider model.
+      if (!currentAudioModel()) return {voiceConfig:{filterModelKey:'seed-audio-1.0', maxReferenceAudios:3, submitMode:'speakers'}};
+      const properties = officialAudioSchema()?.properties;
+      return properties?.voiceCard || properties?.voice || null;
+    }
+
+    function audioComposerSettings(node = selectedAudioNode()) {
+      const fields = readCurrentAudioFields(node);
+      const mode = audioModeId(node);
+      const model = currentAudioModel();
+      const methods = model ? model.audioWorkflow?.designModes || [] : ['text','clone'];
+      const spec = normalizeAudioSpec();
+      const music = mode === 'music' ? audioMusicCapabilities() : null;
+      const speechVoice = mode === 'speech' ? speechVoiceProperty() : null;
+      const multiple = speechVoice?.voiceConfig?.submitMode === 'speakers';
+      const property = field => {
+        const row = audioComposerSpecRow(field);
+        return row?.options?.length ? spec[row.key] : '';
+      };
+      return {
+        mode, modelId: model?.id || '',
+        expression: property('expression'), language: property('language'),
+        voice: multiple || (music && (!music.voice || (!music.lyricsOnly && music.instrumental && fields.inputType !== 'lyrics'))) ? '' :
+          fields.voice || speechVoice?.default?.voiceId || (!speechVoice && mode === 'speech' ? (fields.voice ?? localStorage.getItem('canvasflow-audio-voice') ?? '') : ''),
+        ...(multiple && Array.isArray(fields.speakers) ? {speakers:fields.speakers} : {}),
+        styleTags: music?.styles && Array.isArray(fields.styleTags) ? fields.styleTags : [],
+        ...(music?.styles && Array.isArray(fields.styleTags) ? {styleSelectionExplicit:true} : {}),
+        inputType: music ? (music.lyricsOnly || (music.lyrics && fields.inputType === 'lyrics') ? 'lyrics' : music.instrumental ? 'instrumental' : 'description') : fields.inputType || 'instrumental',
+        voiceDesignMode: methods.includes(fields.voiceDesignMode) ? fields.voiceDesignMode : methods[0] || 'text',
+      };
+    }
+
+    function audioComposerSpecRow(key) {
+      const aliases = key === 'language' ? ['language','language_code','language_boost']
+        : key === 'expression' ? ['expression','emotion','emotion_type'] : [key];
+      return audioSpecSchema().find(row => aliases.includes(row.key) || aliases.includes(row.field));
+    }
+
+    function switchAudioTool(mode) {
+      const node = selectedAudioNode();
+      if (!node || mode === audioModeId(node) || !AUDIO_MODES.some(item => item.id === mode)) return;
+      remember();
+      const record = readAudioComposer(node);
+      const previous = audioModeId(node);
+      record.byMode ||= {};
+      record.byMode[previous] = {...record.byMode[previous], draft: promptInput.value, mentions: node.dataset.mediaPromptMentions || ''};
+      record.mode = mode;
+      node.dataset.audioComposer = JSON.stringify(record);
+      restoreAudioDraft(node, record.byMode[mode]?.draft, record.byMode[mode]?.mentions);
+      closeAudioParameterMenu();
+      closeAudioAdvanced();
+      closeAudioSpecPanel();
+      updateAudioDockLabels();
+      syncLinkedReferences();
+      scheduleSave();
+    }
+
+    function restoreAudioDraft(node, draft, mentions) {
+      if (mentions) node.dataset.mediaPromptMentions = mentions;
+      else delete node.dataset.mediaPromptMentions;
+      promptInput.value = draft || '';
+      node.dataset.mediaPrompt = promptInput.value;
+      dispatchPromptInput();
+    }
+
+    function audioToolIcon(name) {
+      const paths = {
+        speech:'<circle cx="10" cy="7" r="3.5"/><path d="M3 20v-2a6 6 0 0 1 8-5m3 2v4m3-7v10m3-8v6"/>',
+        music:'<path d="M3 6h13M3 10h10M3 14h6m9-8v11"/><ellipse cx="15.5" cy="18" rx="2.5" ry="2"/>',
+        sound:'<path d="m12 3 2.6 5.6 6.1.8-4.4 4.4 1.2 6.2-5.5-3-5.5 3 1.1-6.2-4.4-4.4 6.2-.8Z"/>',
+        voice:'<path d="M3 11v2m4-6v10m4-14v18m4-15v12m4-8v4m3-3v2"/>',
+        expression:'<path d="m9 3 1.8 5.2L16 10l-5.2 1.8L9 17l-1.8-5.2L2 10l5.2-1.8ZM18 13l1.1 3L22 17l-2.9 1.1L18 21l-1-2.9-3-1.1 3-1Z"/>',
+        language:'<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
+        styleTags:'<circle cx="12" cy="12" r="8.8"/><path d="M5 14c2-4 4 3 7-2s5 0 7-2M5 8l14 8"/>',
+        inputType:'<path d="m6 17 9-9 3 3-9 9H6Zm8-11 1-3m3 4 3-1m-3 5 3 1"/>',
+        text:'<path d="M6 3h8l4 4v14H6Zm8 0v5h4M9 12h6m-6 4h5"/>',
+        clone:'<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-4 0h8"/>',
+      };
+      return '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' + paths[name] + '</svg>';
+    }
+
+    function audioMusicCapabilities() {
+      const model = currentAudioModel(), caps = model?.audioWorkflow?.music || {};
+      const rows = audioSpecSchema();
+      const has = (...names) => rows.some(row => [row.field,row.key].some(key => names.includes(key)));
+      const styleRow = rows.find(row => [row.field,row.key].some(key => /^(genre|style|style_tags|styleTags|tags|styles|musicStyle)$/.test(key)));
+      const officialStyle = officialAudioSchema(model)?.properties?.musicStyle;
+      const catalog = [model?.audioWorkflow?.styles, styleRow?.options, officialStyle?.enum].find(items => Array.isArray(items) && items.length) || [];
+      return {
+        instrumental: caps.instrumental ?? (!model || has('make_instrumental','is_instrumental','force_instrumental')),
+        lyrics: caps.lyrics ?? (!model || has('lyrics')),
+        lyricsOnly: caps.lyricsOnly === true,
+        voice: caps.singingVoice ?? (!model || !!audioVoiceRow()),
+        styles: !model || !!(caps.styleTags || styleRow || catalog.length),
+        catalog,
+        maxStyles: styleRow?.maxSelected || caps.maxSelected || officialStyle?.maxSelected || 0,
+      };
+    }
+
+    function audioParameterOptions(key) {
+      const pairs = entries => entries.map(([value,label]) => ({value,label}));
+      if (key === 'inputType') {
+        const music = audioMusicCapabilities();
+        const options = music.lyricsOnly ? [] : [music.instrumental ? ['instrumental','纯乐器'] : ['description','描述生成']];
+        if (music.lyrics) options.push(['lyrics','歌词创作']);
+        return pairs(options);
+      }
+      const row = audioComposerSpecRow(key);
+      if (key !== 'voiceDesignMode' && row?.options?.length) return row.options.map(item => ({value:String(item.value), label:item.label || String(item.value)}));
+      switch (key) {
+        case 'filler': return pairs([
+          ['laughs','笑声'],['chuckle','轻笑'],['coughs','咳嗽'],['clear-throat','清嗓子'],['groans','呻吟'],
+          ['breath','正常换气'],['pant','喘气'],['inhale','吸气'],['exhale','呼气'],['gasps','倒吸气'],['sniffs','吸鼻子'],
+          ['sighs','叹气'],['snorts','喷鼻息'],['burps','打嗝'],['lip-smacking','咂嘴'],['humming','哼唱'],
+          ['hissing','嘶嘶声'],['emm','嗯'],['whistles','口哨'],['sneezes','喷嚏'],['crying','抽泣'],['applause','鼓掌'],
+        ]);
+        case 'voiceDesignMode': {
+          return pairs([['text','文本生成音色'], ['clone','克隆音色']]).map(option => ({...option, disabled: audioModelsForTool().length > 0 && !audioModelsForTool(option.value).length}));
+        }
+        default: return [];
+      }
+    }
+
+    function syncAudioComposerShell(node) {
+      const dock = $('#promptDock'), rail = $('#audioModeRail'), parameters = $('#audioParameters');
+      if (!dock || !rail || !parameters) return;
+      dock.classList.toggle('audio-composer', !!node);
+      rail.hidden = !node;
+      const effects = $('#audioSfxChips');
+      effects.hidden = !node || audioModeId(node) !== 'sound-effect';
+      $('#audioSpeechTags').hidden = !node || audioModeId(node) !== 'speech' || !/^speech-2\.8-(hd|turbo)$/i.test(currentAudioModel()?.model || '');
+
+      if (!node) {
+        parameters.hidden = true;
+        $('#audioVoiceReferences').hidden = true;
+        $('#audioDesignMethod').hidden = true;
+        $('#audioCloneRecorder').hidden = true;
+        delete $('#audioCloneRecorder').dataset.context;
+        closeAudioParameterMenu();
+        disposeAudioRecording();
+        return;
+      }
+      const values = audioComposerSettings(node);
+      const {mode, inputType, voiceDesignMode} = values;
+      if (dock.dataset.audioNode !== node.dataset.nodeId || dock.dataset.audioMode !== mode) closeAudioParameterMenu();
+      dock.dataset.audioNode = node.dataset.nodeId;
+      dock.dataset.audioMode = mode;
+      dock.dataset.audioInput = inputType;
+      const cloning = mode === 'voice-design' && voiceDesignMode === 'clone';
+      dock.classList.toggle('audio-cloning', cloning);
+      if (cloning && isDockExpanded()) setDockExpanded(false);
+      const recorder = $('#audioCloneRecorder');
+      const cloneContext = cloning ? JSON.stringify([node.dataset.nodeId, currentAudioModel()?.id]) : '';
+      if (recorder.dataset.context !== cloneContext) {
+        disposeAudioRecording();
+        recorder.dataset.context = cloneContext;
+        delete recorder.dataset.stage;
+        delete recorder.dataset.denoise;
+      }
+      recorder.hidden = !cloning;
+      if (cloning) renderAudioRecorder();
+      rail.setAttribute('role','tablist');
+      if (!rail.children.length) rail.innerHTML = AUDIO_MODES.map(item => '<button type="button" role="tab" data-audio-tool="' + item.id + '">' + audioToolIcon(item.icon) + '<span>' + item.name + '</span></button>').join('');
+      [...rail.children].forEach(button => button.setAttribute('aria-selected', String(button.dataset.audioTool === mode)));
+      const optionLabel = key => audioParameterOptions(key).find(item => item.value === String(values[key]))?.label || values[key];
+      const voice = readCurrentAudioFields(node).voiceLabel;
+      const roleVoice = mode === 'speech' && readRoleVoice(node.dataset.roleVoice);
+      const speechVoice = speechVoiceProperty();
+      const speakerNames = values.speakers?.map(item => item.name).filter(Boolean) || [];
+      const references = $('#audioVoiceReferences');
+      references.hidden = !speakerNames.length;
+      const referencesMarkup = (values.speakers || []).map(item => '<button type="button" data-audio-param="speakerTag" data-slot="' + Number(item.slot) +
+        '" title="在光标位置引用音色">' + escapeHtml(item.name) + '</button>').join('');
+      if (references.innerHTML !== referencesMarkup) references.innerHTML = referencesMarkup;
+      const voiceName = roleVoice?.name || (speakerNames.length ? speakerNames[0] + (speakerNames.length > 1 ? ' +' + (speakerNames.length - 1) : '') : '') ||
+        voice || (speechVoice?.default && speechVoice.default.voiceId === values.voice && speechVoice.default.name) ||
+        (values.voice && audioVoiceDisplayName(values.voice)) || '自动';
+      const styleLabels = readCurrentAudioFields(node).styleLabels || {};
+      const music = mode === 'music' ? audioMusicCapabilities() : null;
+      const styleNames = values.styleTags.map(value => styleLabels[value] || value);
+      const cards = mode === 'speech'
+        ? [
+          ...(speechVoice || audioVoiceSupported() ? [['voice','音色',voiceName]] : []),
+          ...[['expression','表现力'], ['language','语言']].map(([key, title]) => [
+            key, title, optionLabel(key) || '自动', !audioParameterOptions(key).length
+          ])
+        ]
+        : mode === 'music'
+        ? [['styleTags','音乐风格',music.styles ? (styleNames.slice(0,2).join('、') + (styleNames.length > 2 ? ' +' + (styleNames.length-2) : '') || '自动') : '暂不支持', !music.styles,styleNames.join('、')],
+          ['inputType','输入形态',optionLabel('inputType'),!music.lyrics || music.lyricsOnly],
+          ...(music.voice ? [['voice','音色',inputType === 'instrumental' ? '纯乐器不可使用音色' : voiceName,inputType === 'instrumental']] : [])]
+        : [];
+      parameters.hidden = !cards.length;
+      const markup = cards.map(([key,title,value,disabled,tooltip]) => '<button type="button" data-audio-param="' + key + '" aria-haspopup="' + (key === 'voice' || key === 'styleTags' ? 'dialog' : 'listbox') + '" aria-label="选择' + title + '" title="' + escapeHtml(tooltip || value) + '"' + (disabled ? ' disabled' : '') + '><span class="audio-parameter-orb">' + audioToolIcon(key) + '</span><span class="audio-parameter-label"><small>' + title + '</small><strong>' + escapeHtml(value) + '</strong></span></button>').join('');
+      if (markup !== parameters.dataset.rendered) { parameters.innerHTML = markup; parameters.dataset.rendered = markup; }
+      const method = $('#audioDesignMethod');
+      method.hidden = mode !== 'voice-design';
+      method.innerHTML = audioToolIcon(voiceDesignMode === 'clone' ? 'clone' : 'text') + '<span>' + escapeHtml(optionLabel('voiceDesignMode') || '文本生成音色') + '</span> ﹀';
+      dock.classList.toggle('audio-has-spec', mode !== 'voice-design' && !!audioSpecSummary());
+      syncAudioGenerateButton();
+    }
+
+    function syncAudioGenerateButton() {
+      const node = selectedAudioNode(), button = $('#generateAudioBtn');
+      if (!node || !button || button.textContent === '…') return;
+      const {mode,voiceDesignMode,inputType} = audioComposerSettings(node);
+      const clone = mode === 'voice-design' && voiceDesignMode === 'clone';
+      button.textContent = clone ? '生成音色' : '↑';
+      button.setAttribute('aria-label', clone ? '生成音色' : '生成音频');
+      const count = promptInput?.value.length || 0;
+      const limit = audioPromptLimit();
+      const warning = $('#audioLengthWarning');
+      if (warning) {
+        warning.hidden = clone || count <= limit;
+        warning.textContent = warning.hidden ? '' : count + '/' + limit;
+      }
+      let reason = '';
+      const model = currentAudioModel();
+      if (!model) reason = '请先在偏好设置 · 供应商设置中接入当前创作方式的音频模型';
+      else if (clone) {
+        if (audioRecording?.node === node) {
+          if (!['paused','playing'].includes(audioRecording.status) || audioRecording.frames < audioRecording.context?.sampleRate * audioRecording.minSeconds) reason = '至少录制 ' + audioRecording.minSeconds + ' 秒并暂停后才能生成';
+        } else if (!(state.linkedRefs || []).some(ref => ref.audio)) {
+          const {minSeconds,maxSeconds} = audioCloneRecordingLimits();
+          reason = '录制 ' + minSeconds + '–' + maxSeconds + ' 秒后可生成，或连接一段参考音频';
+        }
+      } else {
+        const lyrics = mode === 'music' && inputType === 'lyrics';
+        const text = promptInput?.value.trim() || (lyrics ? '' : collectGenerationPrompt(node));
+        const characters = Array.from(text).length;
+        if (!text) reason = lyrics ? '请输入歌词' : '请输入提示词';
+        else if (mode === 'voice-design' && (characters < 20 || characters > limit)) reason = '音色描述需要 20～1000 字';
+        else if (officialAudioSchema() && characters > limit) reason = '当前模型最多支持 ' + limit + ' 字';
+      }
+      button.disabled = !!reason || !!node.querySelector('.audio-media-preview.generating');
+      button.title = reason || '生成音频';
+    }
+
+    function closeAudioParameterMenu() {
+      const menu = document.getElementById('audioParameterMenu');
+      if (!menu) return;
+      document.querySelector('[data-audio-param][aria-expanded="true"]')?.setAttribute('aria-expanded','false');
+      menu.remove();
+    }
+
+    function switchMusicDraft(node, wasLyrics, inputType) {
+      const lyrics = inputType === 'lyrics';
+      if (wasLyrics === lyrics) return;
+      const fields = readCurrentAudioFields(node);
+      const leaving = wasLyrics ? 'lyrics' : 'description', entering = lyrics ? 'lyrics' : 'description';
+      setAudioComposerFields({[leaving+'Draft']:promptInput.value,[leaving+'Mentions']:node.dataset.mediaPromptMentions || '',inputType},node);
+      restoreAudioDraft(node,fields[entering+'Draft'],fields[entering+'Mentions']);
+    }
+
+    function changeAudioParameter(key, value) {
+      const node = selectedAudioNode();
+      if (!node) return;
+      remember();
+      if (key === 'inputType') switchMusicDraft(node,audioComposerSettings(node).inputType === 'lyrics',value);
+      else if (key === 'voiceDesignMode') {
+        const models = audioModelsForTool(value);
+        const current = currentAudioModel();
+        const picked = models.find(model => model.id === current?.id) || models[0];
+        setAudioComposerFields({voiceDesignMode:value, ...(picked ? {modelId:picked.id,modelKey:picked.model} : {})},node);
+      } else setAudioComposerFields({[key]:value},node);
+      const row = audioComposerSpecRow(key);
+      if (row) setAudioSpecValue(row.key,value);
+      closeAudioParameterMenu();
+      updateAudioDockLabels();
+      syncLinkedReferences();
+    }
+
+    function openAudioParameterMenu(anchor, key) {
+      const same = document.getElementById('audioParameterMenu')?.dataset.param === key;
+      closeAudioParameterMenu();
+      if (same) return;
+      const panel = document.createElement('div');
+      panel.id = 'audioParameterMenu';
+      panel.className = 'audio-parameter-menu';
+      panel.dataset.param = key;
+      const title = anchor.getAttribute('aria-label')?.replace(/^选择/,'') || '';
+      const heading = key === 'voiceDesignMode' ? '<div class="audio-design-heading">' + title + '</div>' : '<input type="search" aria-label="搜索' + title + '" placeholder="搜索">';
+      panel.innerHTML = heading + '<div role="listbox" aria-label="' + title + '"></div>';
+      const options = audioParameterOptions(key);
+      const value = String(audioComposerSettings()[key]);
+      const search = panel.querySelector('input'), list = panel.querySelector('[role=listbox]');
+      function render() {
+        list.replaceChildren();
+        options.filter(option => !search || (option.label + ' ' + option.value).toLowerCase().includes(search.value.trim().toLowerCase())).forEach(option => {
+          const button = document.createElement('button');
+          button.type = 'button'; button.setAttribute('role','option');
+          button.setAttribute('aria-selected',String(value === option.value));
+          button.disabled = !!option.disabled;
+          button.textContent = option.label;
+          if (key === 'voiceDesignMode') button.insertAdjacentHTML('afterbegin',audioToolIcon(option.value === 'clone' ? 'clone' : 'text'));
+          if (button.disabled) button.title = '当前模型不支持' + option.label;
+          button.onclick = () => {
+            if (key === 'filler') {
+              closeAudioParameterMenu();
+              insertAudioSpeechTag('(' + option.value + ')');
+            } else {
+              changeAudioParameter(key,option.value);
+              document.querySelector('[data-audio-param="' + key + '"]')?.focus({preventScroll:true});
+            }
+          };
+          list.append(button);
+        });
+        if (!list.children.length) list.textContent = '无匹配结果';
+      }
+      if (search) search.oninput = render;
+      panel.onkeydown = event => {
+        if (event.key === 'Escape') { event.stopPropagation(); closeAudioParameterMenu(); anchor.focus(); }
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          const choices = [...list.querySelectorAll('button:enabled')];
+          if (!choices.length) return;
+          event.preventDefault();
+          const direction = event.key === 'ArrowDown' ? 1 : -1;
+          choices[(choices.indexOf(document.activeElement) + direction + choices.length) % choices.length].focus();
+        }
+      };
+      render(); document.body.append(panel);
+      anchor.setAttribute('aria-expanded','true');
+      const rect = anchor.getBoundingClientRect();
+      panel.style.left = Math.max(6,Math.min(innerWidth - panel.offsetWidth - 6, rect.left)) + 'px';
+      panel.style.top = Math.max(6,rect.bottom + panel.offsetHeight + 6 <= innerHeight ? rect.bottom + 4 : rect.top - panel.offsetHeight - 4) + 'px';
+      (search || list.querySelector('button:enabled'))?.focus({preventScroll:true});
+    }
+
+    function openAudioStyleLibrary() {
+      const node = selectedAudioNode(), model = currentAudioModel();
+      if (!node || audioModeId(node) !== 'music') return;
+      const {catalog, maxStyles, styles} = audioMusicCapabilities();
+      if (!styles) return;
+      const normalize = item => typeof item === 'string' ? {id:item,name:item} : {
+        id:String(item.content || item.value || item.name || ''), name:item.name || item.label || item.content || item.value,
+        preview:item.previewUrl || item.preview_url || item.voiceUrl, image:item.avatar_url || item.coverUrl, description:item.description,
+      };
+      const official = audioLibraryEntries('styles',model?.model);
+      const entries = (official.length ? official : catalog).map(normalize).filter(item => item.id);
+      const fields = readCurrentAudioFields(node), lookup = new Map(entries.map(item => [item.id,item]));
+      const selected = audioComposerSettings(node).styleTags.map(id => lookup.get(id) || {id,name:fields.styleLabels?.[id] || id});
+      return window.openCanvasFlowAudioLibrary({
+        kind:'style',library:entries,selected,limit:maxStyles,icons:AUDIO_VOICE_ICONS,
+        confirm:items => {
+          if (node !== selectedAudioNode() || audioModeId(node) !== 'music' || currentAudioModel()?.id !== model?.id) return;
+          remember(); setAudioComposerFields({styleTags:items.map(item=>item.id),styleLabels:Object.fromEntries(items.map(item=>[item.id,item.name]))},node);
+          updateAudioDockLabels();
+        },
+      });
+    }
+
+    function insertAudioSpeechTag(text) {
+      promptInput.setRangeText(text,promptInput.selectionStart,promptInput.selectionEnd,'end');
+      dispatchPromptInput();
+      promptInput.focus();
+    }
+
+    function bindAudioComposer() {
+      const dock = $('#promptDock');
+      if (!dock || dock.dataset.audioComposerBound) return;
+      const horizontalTabs = matchMedia('(max-width:540px)');
+      const orientTabs = () => $('#audioModeRail').setAttribute('aria-orientation', horizontalTabs.matches ? 'horizontal' : 'vertical');
+      orientTabs();
+      horizontalTabs.addEventListener('change', orientTabs);
+      dock.dataset.audioComposerBound = '1';
+      $('#promptInput').addEventListener('input', () => queueMicrotask(syncAudioGenerateButton));
+      dock.addEventListener('click', event => {
+        const button = event.target.closest('[data-audio-tool],[data-audio-param]');
+        if (!button || button.disabled) return;
+        if (button.dataset.audioTool) return switchAudioTool(button.dataset.audioTool);
+        const key = button.dataset.audioParam;
+        if (key === 'speakerTag') return insertAudioSpeechTag('{{Voice ' + button.dataset.slot + '}}');
+        if (key === 'pause') return insertAudioSpeechTag('<#0.25#>');
+        if (key === 'sfx') {
+          const value = promptInput.value.trimEnd(), phrase = button.textContent;
+          if (!value.includes(phrase)) {
+            promptInput.value = value + (value && !/[，,。.、；;！!？?]$/.test(value) ? '，' : '') + phrase;
+            dispatchPromptInput();
+          }
+          return;
+        }
+        if (key === 'voice') { closeAudioParameterMenu(); return openAudioVoiceDialog(); }
+        if (key === 'styleTags') { closeAudioParameterMenu(); return openAudioStyleLibrary(); }
+        openAudioParameterMenu(button,key);
+      });
+      document.addEventListener('pointerdown', event => {
+        if (!event.target.closest('#audioParameterMenu,[data-audio-param]')) closeAudioParameterMenu();
+      },true);
+      window.addEventListener('resize',closeAudioParameterMenu);
+      new ResizeObserver(drawAudioRecording).observe($('#audioCloneRecorder'));
+      window.addEventListener('pagehide',disposeAudioRecording);
+    }
+
+    function disposeAudioRecording() {
+      const session = audioRecording;
+      if (!session) return;
+      audioRecording = null;
+      $('#audioModelSelectBtn').disabled = false;
+      $('#audioDesignMethod').disabled = false;
+      cancelAnimationFrame(session.frame);
+      session.stream?.getTracks().forEach(track => track.stop());
+      session.capture?.disconnect();
+      session.context?.close().catch(() => {});
+      session.audio?.pause();
+      if (session.url) URL.revokeObjectURL(session.url);
+    }
+
+    function renderAudioRecorder() {
+      const panel = $('#audioCloneRecorder');
+      const session = audioRecording;
+      const stage = session?.status || 'idle';
+      const recording = stage === 'starting' || stage === 'recording';
+      $('#audioModelSelectBtn').disabled = recording;
+      $('#audioDesignMethod').disabled = recording;
+      const signature = stage + (session?.statusText || '');
+      if (panel.dataset.stage === signature) return;
+      panel.dataset.stage = signature;
+      panel.innerHTML = '<p>朗读以下一段文字，即可克隆你的专属声音</p><p class="audio-read-script">需阅读内容：每一段影像背后，都藏着一个想被表达的故事。有人记录城市的变化，有人记录家庭的日常，也有人把想象中的世界做成画面。工具的意义，不只是提高效率，更是帮助创作者降低表达的门槛。只要愿意开始，一个普通的想法，也可能变成动人的作品。</p><canvas aria-label="录音波形" height="70"></canvas><div class="audio-record-actions"></div><small role="status"></small>';
+      const actions = panel.querySelector('.audio-record-actions');
+      const button = (label, symbol, callback) => {
+        const item = document.createElement('button');
+        item.type = 'button'; item.textContent = symbol; item.onclick = callback;
+        item.title = label; item.setAttribute('aria-label',label);
+        actions.append(item); return item;
+      };
+      if (stage === 'idle' || stage === 'starting') {
+        const start = button('开始录音','',startAudioRecording);
+        start.className = 'audio-record-start';
+        start.disabled = stage === 'starting';
+      }
+      if (stage === 'recording') button('暂停录音','Ⅱ',pauseAudioRecording);
+      if (stage === 'playing') button('暂停试听','Ⅱ',() => session.audio.pause());
+      if (stage === 'paused') {
+        actions.classList.add('audio-record-paused');
+        button('重新录制','↺',() => { disposeAudioRecording(); renderAudioRecorder(); });
+        button('继续','继续',() => {
+          session.stream.getAudioTracks().forEach(track => { track.enabled = true; });
+          session.status = 'recording'; renderAudioRecorder();
+        }).disabled = session.frames >= session.context.sampleRate * session.maxSeconds;
+        button('试听录音','▶',() => {
+          if (session.url) URL.revokeObjectURL(session.url);
+          session.url = URL.createObjectURL(audioRecordingFile(session));
+          session.audio = new Audio(session.url);
+          session.audio.onpause = session.audio.onended = () => {
+            if (session !== audioRecording || session.status !== 'playing') return;
+            session.status = 'paused'; renderAudioRecorder();
+          };
+          session.status = 'playing'; renderAudioRecorder();
+          session.audio.play().catch(error => {
+            if (session !== audioRecording || error.name === 'AbortError') return;
+            session.status = 'paused'; renderAudioRecorder(); showToast(error.message);
+          });
+        });
+      }
+      panel.querySelector('small').textContent = stage === 'starting' ? '正在打开麦克风…' : stage === 'paused' ? session.statusText : '';
+      syncAudioGenerateButton();
+      drawAudioRecording();
+    }
+
+    function audioRecordingFile(session) {
+      const buffer = new ArrayBuffer(44 + session.frames * 2), view = new DataView(buffer);
+      const label = (at,text) => [...text].forEach((char,index) => view.setUint8(at+index,char.charCodeAt(0)));
+      label(0,'RIFF'); view.setUint32(4,buffer.byteLength-8,true); label(8,'WAVE'); label(12,'fmt ');
+      view.setUint32(16,16,true); view.setUint16(20,1,true); view.setUint16(22,1,true);
+      view.setUint32(24,session.context.sampleRate,true); view.setUint32(28,session.context.sampleRate*2,true);
+      view.setUint16(32,2,true); view.setUint16(34,16,true); label(36,'data'); view.setUint32(40,session.frames*2,true);
+      let index = 44;
+      for (const chunk of session.chunks) for (const sample of chunk) {
+        const value = Math.max(-1,Math.min(1,sample));
+        view.setInt16(index,value * (value < 0 ? 32768 : 32767),true); index += 2;
+      }
+      return new File([buffer],'音色录音.wav',{type:'audio/wav'});
+    }
+
+    function drawAudioRecording() {
+      const panel = $('#audioCloneRecorder');
+      const canvas = panel?.querySelector('canvas');
+      if (!canvas || panel.hidden) return;
+      const session = audioRecording;
+      if (session) cancelAnimationFrame(session.frame);
+      const width = Math.max(1,Math.round(canvas.clientWidth));
+      const scale = window.devicePixelRatio || 1;
+      if (canvas.width !== Math.round(width*scale) || canvas.height !== Math.round(70*scale)) {
+        canvas.width = Math.round(width*scale);
+        canvas.height = Math.round(70*scale);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(scale,0,0,scale,0,0);
+      ctx.clearRect(0,0,width,70);
+      const playing = session?.status === 'playing';
+      const time = playing ? session.audio.currentTime : session?.context ? session.frames/session.context.sampleRate : 0;
+      const center = Math.round(width/2);
+      const pixelsPerSecond = 128;
+      ctx.fillStyle = ctx.strokeStyle = getComputedStyle(canvas).color;
+      ctx.globalAlpha = .2;
+      ctx.setLineDash([3,3]); ctx.beginPath(); ctx.moveTo(center+2,24.5); ctx.lineTo(width,24.5); ctx.stroke();
+      if (session) for (const peak of session.peaks) {
+        const x = center-4 + (peak.time-time)*pixelsPerSecond;
+        if (x < -2 || x > width || (peak.time > time && !playing)) continue;
+        ctx.globalAlpha = peak.time > time ? .35 : 1;
+        const height = Math.max(2,Math.round(43*peak.level));
+        ctx.fillRect(Math.round(x),24-height/2,2,height);
+      }
+      ctx.globalAlpha = 1; ctx.fillRect(center-1,0,2,48);
+      ctx.globalAlpha = .15; ctx.fillRect(0,48,width,1);
+      ctx.font = '10px sans-serif'; ctx.textAlign = 'center';
+      const origin = center-time*pixelsPerSecond;
+      for (let tick=Math.max(0,Math.ceil(-origin/32)); origin+tick*32 <= width; tick++) {
+        const x = Math.round(origin+tick*32), wholeSecond = tick % 4 === 0;
+        ctx.globalAlpha = wholeSecond ? .45 : .2;
+        ctx.fillRect(x,48,1,wholeSecond ? 8 : 6);
+        if (wholeSecond) ctx.fillText(tick/4+'s',x,67);
+      }
+      ctx.globalAlpha = 1;
+      if (playing || session?.status === 'recording') {
+        session.frame = requestAnimationFrame(drawAudioRecording);
+      }
+    }
+
+    function audioCloneRecordingLimits() {
+      return /^mureka[-_]v?9\.5$/i.test(currentAudioModel()?.model || '')
+        ? {minSeconds:15, maxSeconds:30} : {minSeconds:10, maxSeconds:60};
+    }
+
+    async function startAudioRecording() {
+      const node = selectedAudioNode();
+      if (!node || audioRecording) return;
+      const session = {node, status:'starting', chunks:[],peaks:[],frames:0, ...audioCloneRecordingLimits()};
+      audioRecording = session;
+      renderAudioRecorder();
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) throw Error('当前浏览器不支持录音');
+        const stream = await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});
+        if (audioRecording !== session) { stream.getTracks().forEach(track => track.stop()); return; }
+        session.stream = stream;
+        session.context = new AudioContext({sampleRate:24000});
+        await session.context.resume();
+        if (audioRecording !== session) return;
+        const source = session.context.createMediaStreamSource(stream);
+        const capture = session.context.createScriptProcessor(2048,1,1);
+        session.capture = capture;
+        capture.onaudioprocess = event => {
+          if (session !== audioRecording || session.status !== 'recording') return;
+          const remaining = session.maxSeconds * session.context.sampleRate - session.frames;
+          const chunk = event.inputBuffer.getChannelData(0).slice(0,remaining);
+          const sampleRate = session.context.sampleRate;
+          const step = Math.max(1,Math.round(sampleRate/32));
+          for (let from=0; from<chunk.length; from+=step) {
+            const end = Math.min(chunk.length,from+step);
+            let sum = 0;
+            for (let i=from; i<end; i++) sum += chunk[i]*chunk[i];
+            session.peaks.push({time:(session.frames+from)/sampleRate,level:Math.min(1,4*Math.sqrt(sum/(end-from)))});
+          }
+          session.chunks.push(chunk); session.frames += chunk.length;
+          if (session.frames >= session.maxSeconds * session.context.sampleRate) pauseAudioRecording();
+        };
+        source.connect(capture); capture.connect(session.context.destination);
+        session.status = 'recording'; renderAudioRecorder();
+      } catch (error) {
+        if (audioRecording !== session) return;
+        disposeAudioRecording(); renderAudioRecorder();
+        showToast(error.name === 'NotAllowedError' ? '请允许使用麦克风后再开始录音' : error.message);
+      }
+    }
+
+    function pauseAudioRecording() {
+      const session = audioRecording;
+      if (!session || session.status !== 'recording') return;
+      session.status = 'paused';
+      session.stream.getAudioTracks().forEach(track => { track.enabled = false; });
+      const seconds = session.frames / session.context.sampleRate;
+      session.statusText = seconds < session.minSeconds ? '至少录制 ' + session.minSeconds + ' 秒才能生成' : '';
+      renderAudioRecorder();
+    }
+
+    async function audioComposerRecordedReference(node) {
+      const session = audioRecording;
+      if (!session || session.node !== node) return '';
+      if (session.status !== 'paused') throw Error('请先暂停录音后再生成音色');
+      if (session.frames < session.context.sampleRate * session.minSeconds) throw Error('至少录制 ' + session.minSeconds + ' 秒才能生成');
+      const file = audioRecordingFile(session);
+      return new Promise((resolve,reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(Error('录音读取失败，请重新录制'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function confirmAudioCloneSubmission() {
+      const denoiseAvailable = !!currentAudioModel()?.audioWorkflow?.cloneDenoise;
+      const recorder = $('#audioCloneRecorder');
+      if (audioRecording?.status === 'playing') audioRecording.audio.pause();
+      return new Promise(resolve => {
+        const dialog = document.createElement('dialog');
+        dialog.className = 'audio-clone-confirm';
+        dialog.setAttribute('aria-labelledby','audioCloneConfirmTitle');
+        dialog.innerHTML = '<form method="dialog"><h3 id="audioCloneConfirmTitle">克隆规则确认</h3><p>我确认已获得该声音的使用授权，并同意用于音色创建。</p>' +
+          (denoiseAvailable ? '<label><input type="checkbox" name="removeNoise">降噪</label>' : '') +
+          '<footer><button value="cancel" autofocus>取消</button><button value="agree">同意</button></footer></form>';
+        const noise = dialog.querySelector('input');
+        if (noise) {
+          noise.checked = recorder.dataset.denoise === 'true';
+          noise.onchange = () => { recorder.dataset.denoise = String(noise.checked); };
+        }
+        dialog.addEventListener('close',() => {
+          const choice = dialog.returnValue === 'agree' ? {removeNoise:!!dialog.querySelector('input')?.checked} : null;
+          dialog.remove(); resolve(choice);
+        },{once:true});
+        document.body.append(dialog); dialog.showModal();
+      });
+    }
+
     // ★ r860：音色也走**登记表**（与「音频规格」共用 `canvasflow-audio-spec`，一个值一个真源）。
     //   登记表里声明了 voice 行时，值必须命中该行的选项 —— 否则服务端 `build_media_audio_params()`
     //   会按「只发模型声明过的值」把它静默丢掉（这正是用户看到的"选了音色没生效"）。
     function audioVoiceId() {
       const row = audioVoiceRow();
-      const stored = localStorage.getItem('canvasflow-audio-voice') || '';
-      if (!row) return stored || 'alloy';   // 没登记 voice 行的老式 TTS：voice 是协议字段，原样带出
+      const stored = readCurrentAudioFields().voice ?? localStorage.getItem('canvasflow-audio-voice') ?? '';
+      if (!row) {
+        const property = speechVoiceProperty();
+        return property ? (readCurrentAudioFields().voice || property.default?.voiceId || '') : (stored || 'alloy');
+      }
       const value = String(normalizeAudioSpec()[row.key] ?? '');
       const options = row.options || [];
       if (!options.length) return value;    // 自由文本行：用户填什么就是什么（空 = 不发）
@@ -24335,29 +27357,33 @@ const active=currentWorkspace();
 
 
 
-    function audioModeId() { return 'speech'; }
-
     function audioModePlaceholder() {
-      const upstream = String(currentAudioModel()?.model || currentAudioModel()?.name || '');
-      return /suno|music|vocal/i.test(upstream)
-        ? '描述你想要的音乐风格、情绪与结构…'
-        : '输入要朗读的文本…';
+      const {mode, inputType} = audioComposerSettings();
+      if (mode === 'music') {
+        const prompt = officialAudioSchema()?.properties?.prompt;
+        if (inputType === 'lyrics') return prompt?.modeTypePlaceholders?.lyrics2audio?.placeholder || '输入歌词，生成的歌曲将演唱这段歌词';
+        return prompt?.placeholder || '描述您想要的音乐';
+      }
+      if (mode === 'voice-design') return '用 20～1000 字描述你想要的音色，每次生成一段试听音频';
+      if (mode === 'sound-effect') return '描述你想要的声音，例如「木门缓慢推开的吱呀声」';
+      return officialAudioSchema()?.properties?.prompt?.placeholder || '描述你想要的音频效果，可用 @ 引用音频';
     }
+
     function audioSpeed() {
-      const raw = localStorage.getItem('canvasflow-audio-speed');
+      const raw = readCurrentAudioFields().speed ?? localStorage.getItem('canvasflow-audio-speed');
       if (raw === null || raw === '') return 1;
       const value = Number(raw);
       return Number.isFinite(value) && value >= 0.25 && value <= 4 ? value : 1;
     }
 
     function audioPitch() {
-      const raw = localStorage.getItem('canvasflow-audio-pitch');
+      const raw = readCurrentAudioFields().pitch ?? localStorage.getItem('canvasflow-audio-pitch');
       if (raw === null || raw === '') return 0;
       const value = Number(raw);
       return Number.isFinite(value) && value >= -12 && value <= 12 ? Math.round(value) : 0;
     }
     function audioVolume() {
-      const raw = localStorage.getItem('canvasflow-audio-volume');
+      const raw = readCurrentAudioFields().volume ?? localStorage.getItem('canvasflow-audio-volume');
       if (raw === null || raw === '') return 1;
       const value = Number(raw);
       return Number.isFinite(value) && value >= 0 && value <= 2 ? value : 1;
@@ -24444,8 +27470,87 @@ const active=currentWorkspace();
 
 
 
+    function officialAudioSchema(model = currentAudioModel()) {
+      return model?.audioControls || null;
+    }
+
+    function audioTextMode() {
+      const selected = readCurrentAudioFields().inputType;
+      const music = currentAudioModel()?.audioWorkflow?.music;
+      const officialModes = officialAudioSchema()?.config?.textModes;
+      const onlyLyrics = music?.lyricsOnly ?? (officialModes?.length === 1 && officialModes[0] === 'lyrics2audio');
+      if (audioModeId() === 'music' && (onlyLyrics || (selected === 'lyrics' && music?.lyrics !== false))) return 'lyrics2audio';
+      return 'text2audio';
+    }
+
+    function audioPromptLimit() {
+      if (audioModeId() === 'voice-design') return 1000;
+      const prompt = officialAudioSchema()?.properties?.prompt;
+      return prompt?.modeTypeMaxLengths?.[audioTextMode()] || prompt?.maxLength || 4000;
+    }
+
+    function audioControlGroups(config) {
+      const list = Array.isArray(config) ? config : config?.[audioTextMode()] || [];
+      return list.flatMap(item => typeof item === 'string' ? [{fields:[item]}] : item?.fields ? [item] : []);
+    }
+
+    const draftSpeechRows = (() => {
+      const choice = (key, label, initial, pairs, placement = 'basic') => ({
+        key, label, default:initial, placement, dedicated:key === 'expression' || key === 'language',
+        options:pairs.map(([value, name]) => ({value,label:name})),
+      });
+      const slider = (key,label,initial,min,max,step) => ({
+        key,label,default:initial,min,max,step,component:'slider',placement:'advanced',
+      });
+      return [
+        choice('language','语言','zh',[
+          ['zh','中文'],['en','英语'],['ja','日语'],['ko','韩语'],['es-MX','西班牙语（墨西哥）'],
+          ['de','德语'],['fr','法语'],['pt-BR','葡萄牙语（巴西）'],['th','泰语'],['id','印尼语'],
+          ['vi','越南语'],['ms','马来语'],['ar','阿拉伯语'],['es-ES','西班牙语（西班牙）'],
+          ['pt-PT','葡萄牙语（葡萄牙）'],['fil','菲律宾语'],['it','意大利语'],['ru','俄语'],
+          ['nl','荷兰语'],['pl','波兰语'],['tr','土耳其语'],
+        ]),
+        choice('sampleRate','采样率',24000,[[8000,'8k'],[16000,'16k'],[24000,'24k'],[48000,'48k']]),
+        choice('format','输出格式','wav',[['wav','wav'],['mp3','mp3'],['ogg_opus','ogg_opus']]),
+        choice('expression','表现力','自然',[['平淡','平淡'],['自然','自然'],['丰富','丰富']],'advanced'),
+        slider('speed','语速',1,0.5,2,0.01), slider('pitch','音调',0,-12,12,1), slider('vol','音量',1,0.5,2,0.1),
+      ];
+    })();
+
     function audioSpecSchema() {
+      if (!currentAudioModel()) return audioModeId() === 'speech' ? draftSpeechRows : [];
+      const registered = registeredAudioSpecRows();
+      const catalog = officialAudioSchema();
+      if (!catalog) return registered;
+      const mode = ({'sound-effect':'soundEffect','voice-design':'voiceDesign'})[audioModeId()] || audioModeId();
+      const rows = new Map(registered.map(row => [row.key, row]));
+      const basic = audioControlGroups(catalog.config.settings).flatMap(group => group.fields);
+      const groups = audioControlGroups(catalog.config.advancedSettings);
+      for (const key of new Set([...basic, ...groups.flatMap(group => group.fields)])) {
+        const property = catalog.properties[key];
+        if (!property || (property.applicableAudioTools && !property.applicableAudioTools.includes(mode))) continue;
+        const group = groups.find(entry => entry.fields.includes(key));
+        if (property.component === 'voiceCard' || key === 'voice' || mode === 'voiceDesign') continue;
+        if (mode === 'music' && (property.originalField === 'force_instrumental' || key === 'musicStyle')) continue;
+        if (!property.component) continue;
+        const field = property.originalField || key;
+        const local = registered.find(row => row.key === key || row.field === field || row.key === field);
+        if (local) rows.delete(local.key);
+        const options = (property.enum || []).map(item => typeof item === 'object' ? {value:item.value,label:item.displayName || String(item.value)} : {value:item,label:String(item)});
+        rows.set(key, {
+          key, field:local?.field || field, label:property.displayName || local?.label || key,
+          options, default:property.default, component:property.component, min:property.min, max:property.max,
+          step:property.step, placement:basic.includes(key) ? 'basic' : 'advanced',
+          group:group?.displayName || '', collapsed:group?.defaultCollapsed === true,
+          dedicated: mode === 'speech' && ['expression','language'].includes(key),
+        });
+      }
+      return Array.from(rows.values());
+    }
+
+    function registeredAudioSpecRows() {
       const model = currentAudioModel();
+      if (!model) return [];
       const upstream = String(model?.model || '').trim();
       const byName = String(model?.name || '').trim();
       const remote = state.modelSpecs?.audio;
@@ -24474,10 +27579,15 @@ const active=currentWorkspace();
     //   以前这类行会被 `hit ? … : row.default` 直接压成 `null`（它没有 default）→
     //   用户在音色里填的值被整个丢掉，且不报错（「填了不生效」那一类坑）。
     function normalizeAudioSpec() {
-      const raw = readAudioSpecRaw();
+      const raw = readCurrentAudioFields().spec || readAudioSpecRaw();
       const out = {};
       audioSpecSchema().forEach(row => {
         const options = row.options || [];
+        if (row.component === 'slider') {
+          const candidate = Number(raw[row.key] ?? row.default);
+          out[row.key] = Number.isFinite(candidate) && candidate >= row.min && candidate <= row.max ? candidate : row.default;
+          return;
+        }
         if (!options.length) {
           const value = raw[row.key];
           if (typeof value === 'string' && value.trim()) out[row.key] = value.trim();
@@ -24491,7 +27601,7 @@ const active=currentWorkspace();
     }
     function setAudioSpecValue(key, value) {
       const next = { ...normalizeAudioSpec(), [key]: value };
-      localStorage.setItem('canvasflow-audio-spec', JSON.stringify(next));
+      setAudioComposerFields({spec: next});
       updateAudioDockLabels();
     }
 
@@ -24619,7 +27729,7 @@ const active=currentWorkspace();
     }
     /** 「规格」面板/摘要该显示的行 = 登记行去掉那些有专门控件的。 */
     function audioSpecVisibleRows() {
-      return audioSpecSchema().filter(row => !audioSpecRowHasDedicatedControl(row));
+      return audioSpecSchema().filter(row => row.placement !== 'advanced' && !audioSpecRowHasDedicatedControl(row));
     }
 
     // ==================== 音色：登记表接管（r860）====================
@@ -24664,7 +27774,18 @@ const active=currentWorkspace();
     }
     /** 音色候选 + 来源：登记表有就用它的选项（那才是上游真认的值），否则内置音色库。 */
     function audioVoiceCatalog() {
+      const voiceProperty = speechVoiceProperty();
+      if (voiceProperty?.voiceConfig?.submitMode === 'speakers') {
+        const samples = (window.roleStudioVoiceSamples?.() || []).map(item => ({
+          value:'sample:' + item.id, name:item.name, description:'本地参考音色', demo:item.url
+        }));
+        const saved = (readCurrentAudioFields().speakers || []).filter(item => !samples.some(sample => sample.value === item.id));
+        return {source:'model', freeform:false, items:[...samples,...saved.map(item => ({value:item.id,name:item.name,demo:item.voiceUrl}))]};
+      }
       const row = audioVoiceRow();
+      if (!row && audioModeId() === 'music' && currentAudioModel()?.audioWorkflow?.music?.singingVoice) {
+        return {source:'model', freeform:true, items:[]};
+      }
       if (row) {
         const options = row.options || [];
         return {
@@ -24675,6 +27796,10 @@ const active=currentWorkspace();
             description: String(option.label || option.value),
           })),
         };
+      }
+      if (voiceProperty) {
+        const voice = voiceProperty.default;
+        return {source:'model', freeform:!voice?.voiceId, items:voice?.voiceId ? [{value:voice.voiceId,name:voice.name,demo:voice.voiceUrl}] : []};
       }
       return { source: 'builtin', freeform: false, items: AUDIO_VOICE_LIBRARY };
     }
@@ -24698,45 +27823,64 @@ const active=currentWorkspace();
       });
       return out;
     }
-    /** 底栏 ⚙ 高级参数：模型声明过的那些参数交给「规格」，剩下的才留在这里。 */
-    function syncAudioAdvancedVisibility() {
-      const covered = audioAdvancedRows();
-      // ★ 媒体形态（`mediaGenerate`）的模型**只发它自己声明过的参数** —— 登记表里没有这一行
-      //   就说明它发不出去，这时留着滑块就是"拖了没反应"的假控件。老式 TTS 协议则相反：
-      //   speed / pitch / volume 是**协议字段**，一定有（所以保持显示）。
-      const mediaOnly = Boolean(currentAudioModel()?.mediaGenerate);
-      // ★★★ r893：⚙ 按钮的显隐也**不再自己写 `hidden`** —— 它同时带 `.audio-only-control`
-      //   （归 syncDockVisibility 按节点类型管），两处写同一属性就是 r892 那个坑的翻版。
-      //   这里只注册「高级参数全被规格覆盖时藏起来」这一条**附加条件**，节点类型那半边由唯一出口算。
-      //   ★ 条件必须是**幂等纯读**的（唯一出口会反复调用它）：只读 `audioAdvancedRows()`
-      //     与 `currentAudioModel()`，不读任何 DOM 状态，否则"读自己刚写的属性"会成循环依赖。
-      //   ★ 选择器必须是**唯一出口会遍历到的 wrapper**（`.audio-only-control`），不能写
-      //     `#audioAdvancedBtn` —— 遍历集合里没有裸 button，写它就永远命不中。
-      //     ⚙ 的 wrapper 是 `<span class="audio-only-control audio-advanced-wrapper">`。
-      dockVisibilityGate('advanced-covered', '.audio-advanced-wrapper', () => {
-        const rows = audioAdvancedRows();
-        const fields = Object.keys(AUDIO_ADVANCED_FIELD_RE);
-        const hiddenCount = fields.filter(key => Boolean(rows[key]) || mediaOnly).length;
-        return hiddenCount === fields.length;
-      });
-      // popover 内的三行滑块与节点类型无关（只在 popover 打开时可见），保持直接写 —— 它们
-      // **不是** `.audio-only-control`，不与唯一出口争属性。
-      $$('[data-audio-advanced]').forEach(row => {
-        row.toggleAttribute('hidden', Boolean(covered[row.dataset.audioAdvanced]) || mediaOnly);
-      });
-      const visible = $$('[data-audio-advanced]').filter(row => !row.hasAttribute('hidden')).length;
-      const button = $('#audioAdvancedBtn');
-      if (button) {
-        button.title = visible === 0
-          ? '当前模型的语速 / 声调 / 音量请在「规格」里设置'
-          : '高级参数';
-        if (visible === 0) closeAudioAdvanced();
-      }
-      // ★★ 这里**绝不调用** `syncDockVisibility()` —— 本函数是被它间接调到的
-      //   （syncDockVisibility → updateAudioDockLabels → syncAudioAdvancedVisibility），
-      //   再调回去就是无限递归。条件注册完，由 `updateAudioDockLabels()` 末尾统一重算一次。
+    function advancedAudioSpecRows() {
+      if (audioModeId() === 'voice-design') return [];
+      return audioSpecSchema().filter(row => row.placement === 'advanced' && !row.dedicated);
     }
 
+    function protocolAudioSliders() {
+      const model = currentAudioModel();
+      if (!model || audioModeId() !== 'speech' || officialAudioSchema(model) || model.mediaGenerate || model.audioWorkflow?.voiceProvider === 'elevenlabs') return [];
+      const covered = audioAdvancedRows();
+      const fields = /^(?:tts-1(?:-hd)?|gpt-4o-mini-tts(?:-\d{4}-\d{2}-\d{2})?)$/i.test(model.model || '') ? ['speed'] : Object.keys(covered);
+      return fields.filter(key => !covered[key]);
+    }
+
+    function renderAdvancedAudioFields() {
+      const container = $('#audioAdvancedFields');
+      if (!container) return;
+      const rows = advancedAudioSpecRows();
+      const signature = JSON.stringify([currentAudioModel()?.id, audioModeId(), rows]);
+      if (container.dataset.signature !== signature) {
+        container.dataset.signature = signature;
+        const groups = new Map();
+        for (const row of rows) {
+          if (!groups.has(row.group)) groups.set(row.group, []);
+          groups.get(row.group).push(row);
+        }
+        container.innerHTML = Array.from(groups, ([name, group]) => {
+          const html = group.map(row => {
+            const key = escapeHtml(row.key);
+            const control = row.component === 'slider'
+              ? `<input data-advanced-key="${key}" type="range" min="${Number(row.min)}" max="${Number(row.max)}" step="${Number(row.step) || 1}"><output></output>`
+              : `<select data-advanced-key="${key}">${row.options.map((opt,index) => `<option value="${index}">${escapeHtml(String(opt.label))}</option>`).join('')}</select>`;
+            return `<label><span>${escapeHtml(row.label)}</span>${control}</label>`;
+          }).join('');
+          return name ? `<details ${group[0].collapsed ? '' : 'open'}><summary>${escapeHtml(name)}</summary>${html}</details>` : html;
+        }).join('');
+      }
+      const values = normalizeAudioSpec();
+      for (const control of container.querySelectorAll('[data-advanced-key]')) {
+        const row = rows.find(item => item.key === control.dataset.advancedKey);
+        if (!row) continue;
+        if (control.type === 'range') {
+          control.value = values[row.key];
+          control.nextElementSibling.textContent = control.value;
+        } else control.value = String(row.options.findIndex(opt => opt.value === values[row.key]));
+      }
+    }
+
+    function syncAudioAdvancedVisibility() {
+      const keys = protocolAudioSliders();
+      const hasAdvanced = keys.length > 0 || advancedAudioSpecRows().length > 0;
+      dockVisibilityGate('advanced-covered', '.audio-advanced-wrapper', () => !hasAdvanced);
+      dockVisibilityGate('audio-basic-settings', '.audio-only-control:has(#audioSpecSelectBtn)', () => !audioSpecVisibleRows().length || audioModeId() === 'voice-design');
+      $$('[data-audio-advanced]').forEach(row => {
+        row.toggleAttribute('hidden', !keys.includes(row.dataset.audioAdvanced));
+      });
+      if (!hasAdvanced) closeAudioAdvanced();
+      else if (!$('#audioAdvancedPopover')?.hidden) renderAdvancedAudioFields();
+    }
 
     function audioSpecSummary(limit = 3) {
       const spec = normalizeAudioSpec();
@@ -24793,13 +27937,13 @@ const active=currentWorkspace();
             const options = row.options || [];
             if (!options.length) {
               const value = spec[row.key];
-              return `<div class="libtv-pset__group"><div class="libtv-pset__title">${escapeHtml(row.label)}</div>
+              return `<div class="model-pset__group"><div class="model-pset__title">${escapeHtml(row.label)}</div>
                 <input class="audio-spec-input" data-audio-spec-input="${escapeHtml(row.key)}" value="${escapeHtml(String(value ?? ''))}" placeholder="填写上游要求的值（如音色 ID）" spellcheck="false" /></div>`;
             }
-            return `<div class="libtv-pset__group"><div class="libtv-pset__title">${escapeHtml(row.label)}</div>
-            <div class="libtv-pset__row">${options.map((option, index) => `<div class="libtv-pset__btn${String(option.value) === String(spec[row.key]) ? ' is-active' : ''}" data-audio-spec-row="${escapeHtml(row.key)}" data-audio-spec-opt="${index}" role="button" tabindex="0">${escapeHtml(option.label)}</div>`).join('')}</div></div>`;
+            return `<div class="model-pset__group"><div class="model-pset__title">${escapeHtml(row.label)}</div>
+            <div class="model-pset__row">${options.map((option, index) => `<button type="button" class="model-pset__btn${String(option.value) === String(spec[row.key]) ? ' is-active' : ''}" aria-pressed="${String(option.value) === String(spec[row.key])}" data-audio-spec-row="${escapeHtml(row.key)}" data-audio-spec-opt="${index}">${escapeHtml(option.label)}</button>`).join('')}</div></div>`;
           }).join('')
-        : `<div class="libtv-pset__group"><div class="libtv-pset__title">可选参数</div><div class="libtv-pset__hint">${audioSpecSchema().length
+        : `<div class="model-pset__group"><div class="model-pset__title">可选参数</div><div class="model-pset__hint">${audioSpecSchema().length
             ? '这个模型的参数都在底栏其它控件里（情绪 / 音色）。'
             : '当前音频模型没有可配置的规格选项。'}</div></div>`;
       document.body.appendChild(holder);
@@ -24812,7 +27956,10 @@ const active=currentWorkspace();
         const option = row?.options[Number(btn.dataset.audioSpecOpt)];
         if (!row || !option) return;
         setAudioSpecValue(row.key, option.value);
-        $$('[data-audio-spec-row="' + row.key + '"]', holder).forEach(el => el.classList.toggle('is-active', el === btn));
+        $$('[data-audio-spec-row="' + row.key + '"]', holder).forEach(el => {
+          el.classList.toggle('is-active', el === btn);
+          el.setAttribute('aria-pressed', String(el === btn));
+        });
       });
       // 自由文本行：输入即写（`change` 而不是 `input` —— 边打字边落盘会把半截音色名写进去）。
       holder.querySelectorAll('[data-audio-spec-input]').forEach(input => {
@@ -24833,19 +27980,25 @@ const active=currentWorkspace();
       setTimeout(() => document.addEventListener('pointerdown', onOutside, true), 0);
     }
     function currentAudioModel() {
-      const models = state.audioModels || [];
-      const pinned = readRoleVoice($('.flow-node.selected[data-node="audio"]')?.dataset.roleVoice)?.profile?.modelId;
+      const models = audioModelsForTool(readCurrentAudioFields().voiceDesignMode);
+      const pinned = audioModeId() === 'speech' && readRoleVoice($('.flow-node.selected[data-node="audio"]')?.dataset.roleVoice)?.profile?.modelId;
       if (pinned) return models.find(item => item.id === pinned) || null;
-      return models.find(item => item.id === audioModelId()) || models[0] || null;
+      const selectedId = audioModelId();
+      const selected = models.find(item => item.id === selectedId);
+      // A removed provider or an old editor-only selection requires an explicit new choice.
+      if (readCurrentAudioFields().modelId) return selected || null;
+      return selected || models[0] || null;
     }
     function updateAudioDockLabels() {
       const model = currentAudioModel();
+      const canChoose = !model && audioModelsForTool(readCurrentAudioFields().voiceDesignMode).length > 0;
       const label = $('#audioModelLabel');
-      if (label) label.textContent = model ? model.name : '未配置音频模型';
+      if (label) label.textContent = model?.name || (canChoose ? '选择音频模型' : '未配置音频模型');
       const button = $('#audioModelSelectBtn');
-      if (button) button.title = model ? `音频模型：${model.name}（${model.provider || '未填供应商'}）` : '未配置文字转语音模型，请在偏好设置 · 供应商设置中配置';
+      if (button) button.title = model ? `音频模型：${model.name}（${model.provider || '未填供应商'}）` :
+        canChoose ? '选择已接入的音频模型' : '请在偏好设置 · 供应商设置中配置支持当前创作方式的音频模型';
       const modeLabel = $('#audioModeLabel');
-      if (modeLabel) modeLabel.textContent = '语音';   // 旧版残留元素（新 HTML 已移除该按钮）
+      if (modeLabel) modeLabel.textContent = AUDIO_MODES.find(mode => mode.id === audioModeId())?.name || '';   // 旧版残留元素（新 HTML 已移除该按钮）
       const voiceLabel = $('#audioVoiceLabel');
       if (voiceLabel) voiceLabel.textContent = `音色 · ${audioVoiceLabel()}`;
       // ★ r860：音色按钮只在「这个值真发得出去」时显示（登记表声明了 voice 行，或老式 TTS 协议）。
@@ -24887,10 +28040,16 @@ const active=currentWorkspace();
           specButton.title = full ? `音频规格：${full}` : '当前音频模型没有可配置的规格选项';
         }
       }
+      const speedInput = $('#audioSpeedRange');
+      if (speedInput) speedInput.value = audioSpeed();
       const speedLabel = $('#audioSpeedLabel');
       if (speedLabel) speedLabel.textContent = `×${String(audioSpeed()).replace(/\.0+$/, '')}`;
+      const pitchInput = $('#audioPitchRange');
+      if (pitchInput) pitchInput.value = audioPitch();
       const pitchLabel = $('#audioPitchLabel');
       if (pitchLabel) pitchLabel.textContent = String(audioPitch());
+      const volumeInput = $('#audioVolumeRange');
+      if (volumeInput) volumeInput.value = audioVolume();
       const volumeLabel = $('#audioVolumeLabel');
       if (volumeLabel) volumeLabel.textContent = `×${String(audioVolume()).replace(/\.0+$/, '')}`;
       // ★ r863：情绪值显示在**它自己的按钮**上（规格面板不再重复列「情感 / 情绪强度」两行）。
@@ -24925,23 +28084,43 @@ const active=currentWorkspace();
       if (!popover) return;
       const open = popover.hidden;
       popover.hidden = !open;
+      const section = $('#audioAdvancedSection');
+      section.inert = !open;
+      section.classList.toggle('is-open', open);
+      if (open) renderAdvancedAudioFields();
       button?.setAttribute('aria-expanded', String(open));
     }
     function closeAudioAdvanced() {
       const popover = $('#audioAdvancedPopover');
       if (popover && !popover.hidden) {
         popover.hidden = true;
+        const section = $('#audioAdvancedSection');
+        section.inert = true;
+        section.classList.remove('is-open');
         $('#audioAdvancedBtn')?.setAttribute('aria-expanded', 'false');
       }
     }
     function bindAudioDock() {
+      bindAudioComposer();
+      const fields = $('#audioAdvancedFields');
+      if (fields && !fields.dataset.bound) {
+        fields.dataset.bound = '1';
+        fields.addEventListener('input', event => {
+          const control = event.target.closest('[data-advanced-key]');
+          if (!control) return;
+          const row = advancedAudioSpecRows().find(item => item.key === control.dataset.advancedKey);
+          if (!row) return;
+          const value = control.type === 'range' ? Number(control.value) : row.options[Number(control.value)]?.value;
+          if (value !== undefined) setAudioSpecValue(row.key, value);
+        });
+      }
       const speedRange = $('#audioSpeedRange');
       if (speedRange && !speedRange.dataset.bound) {
         speedRange.dataset.bound = '1';
         speedRange.value = String(audioSpeed());
         speedRange.addEventListener('input', () => {
           const value = Math.max(0.25, Math.min(4, Number(speedRange.value) || 1));
-          localStorage.setItem('canvasflow-audio-speed', String(value));
+          setAudioComposerFields({speed:value});
           updateAudioDockLabels();
         });
       }
@@ -24951,7 +28130,7 @@ const active=currentWorkspace();
         pitchRange.value = String(audioPitch());
         pitchRange.addEventListener('input', () => {
           const value = Math.max(-12, Math.min(12, Math.round(Number(pitchRange.value) || 0)));
-          localStorage.setItem('canvasflow-audio-pitch', String(value));
+          setAudioComposerFields({pitch:value});
           updateAudioDockLabels();
         });
       }
@@ -24960,60 +28139,98 @@ const active=currentWorkspace();
         volumeRange.dataset.bound = '1';
         volumeRange.value = String(audioVolume());
         volumeRange.addEventListener('input', () => {
-          const value = Math.max(0, Math.min(2, Number(volumeRange.value) || 1));
-          localStorage.setItem('canvasflow-audio-volume', String(value));
+          const value = Math.max(0, Math.min(2, Number(volumeRange.value)));
+          setAudioComposerFields({volume:value});
           updateAudioDockLabels();
         });
       }
     }
-    // 音频节点底部面板的「发送」：把输入框的文字交给 TTS 模型合成配音，存进素材库并挂到节点。
+    function audioModesForModel(model) {
+      if (!model) return [];
+      if (Array.isArray(model.audioWorkflow?.modes)) return model.audioWorkflow.modes;
+      // An older local service only implements the original speech contract.
+      return ['speech'];
+    }
+    function audioComposerReferenceLimit(model, mode, designMode = 'text') {
+      if (!model) return 1;
+      if (mode === 'voice-design' && designMode === 'clone') return model.audioWorkflow?.designModes?.includes('clone') ? 1 : 0;
+      return Number(model.audioWorkflow?.referenceLimit) || 0;
+    }
+    const audioModeLabels = { speech:'配音旁白', music:'音乐配乐', 'sound-effect':'音效', 'voice-design':'音色生成' };
+    const submittingAudioNodes = new WeakSet();
     async function generateAudioIntoNode() {
-      await loadI2tModels();
       const node = $('.flow-node.selected[data-node="audio"]');
       if (!node) return showToast('请先选中一个音频节点', '×');
-      promptInput = $('#promptInput') || promptInput;
-      // ★★ 统一入口（2026-09-24 全量审计）：补上「上游连线文本节点」这一路 ——
-      //   以前只读底部输入框，**连了文本节点也不会被朗读**（实测：text 里只有输入框内容）。
-      //   音频节点自身没有正文（`.media-copy` 是曲目名，不是朗读文本），所以只有这两路。
-      const text = collectGenerationPrompt(node, [promptInput?.value?.trim() || '']);
-      if (!text) return showToast('请先在下面的输入框写下要朗读的文本，或连接一个文本节点', '✦');
-      if (isStandaloneFile()) return showToast('请通过 server.py 启动本地服务后使用文字转语音', '×');
-      const roleVoice = readRoleVoice(node.dataset.roleVoice);
-      const model = currentAudioModel();
-      if (!model) return showToast('还没有可用的音频模型，请在偏好设置 · 供应商设置中配置文字转语音模型', '×');
-      const button = $('#generateAudioBtn');
-      if (button?.disabled) return;
-      if (button) { button.disabled = true; button.innerHTML = '<span class="spinner image-spinner"></span>'; }
-      // ★ 轮询式：提交立即返回 jobId，进度/结果靠 /api/jobs/{id} 轮询（与图片/视频同一套）。
-      //   生成中动效走音频专属的波形跳动层（.node-gen--audio）。
-      const preview = node.querySelector('.audio-media-preview');
-      if (preview) preview.classList.add('generating');
-      showToast('正在合成配音…', '♪');
+      if (isStandaloneFile()) return showToast('请通过本地服务使用音频生成', '×');
+      if (submittingAudioNodes.has(node)) return;
+      submittingAudioNodes.add(node);
       const context = generationContext(node);
+      const preview = node.querySelector('.audio-media-preview');
+      let button;
       try {
-        const payload = roleVoice ? canvasRoleVoicePayload(roleVoice, text) : {
-          modelId: model.id, text, mode: audioModeId(), voice: audioVoiceId(),
-          speed: audioSpeed(), pitch: audioPitch(), volume: audioVolume(),
-          // ★ 音频规格面板的选值（schema 驱动，键名 = **上游字段名**，见 AUDIO_SPEC_SCHEMAS）。
-          //   `audioSpecPayload()` 负责把面板属性名映射成上游字段名（如 sampleRate → sample_rate）。
-          //   服务端 create_audio_job 会把 spec 原样透传给 call_tts。
-          spec: audioSpecPayload(),
+        await loadI2tModels();
+        if (!generationContextActive(context) || !node.classList.contains('selected')) return;
+        const composer = audioComposerSettings(node);
+        const model = currentAudioModel();
+        const label = audioModeLabels[composer.mode];
+        if (!model || !audioModesForModel(model).includes(composer.mode)) throw Error('请先为' + label + '选择已接入的音频模型');
+        const draft = $('#promptInput')?.value?.trim() || '';
+        const lyrics = composer.mode === 'music' && composer.inputType === 'lyrics';
+        if (lyrics && !draft) throw Error('请输入歌词');
+        const text = lyrics ? draft : audioReferencePrompt(node, collectGenerationPrompt(node, [draft]));
+        const clone = composer.mode === 'voice-design' && composer.voiceDesignMode === 'clone';
+        if (!text && !clone) throw Error('请先填写' + label + '的内容，或连接一个文本节点');
+        const characters = Array.from(text).length;
+        if (!clone && (composer.mode === 'voice-design' || officialAudioSchema()) && characters > audioPromptLimit()) throw Error('当前模型最多支持 ' + audioPromptLimit() + ' 字');
+        if (composer.mode === 'voice-design' && !clone && characters < 20)
+          throw Error('音色描述需为 20–1000 字');
+        const roleVoice = composer.mode === 'speech' ? readRoleVoice(node.dataset.roleVoice) : null;
+        const role = roleVoice ? canvasRoleVoicePayload(roleVoice, text) : null;
+        const spec = audioSpecPayload();
+        const tuning = {};
+        if (composer.mode === 'speech' && !model.mediaGenerate) {
+          const readers = {speed:audioSpeed, pitch:audioPitch, volume:audioVolume};
+          for (const key of protocolAudioSliders()) tuning[key] = readers[key]();
+          for (const key of Object.keys(readers)) {
+            if (Number.isFinite(Number(spec[key])) && spec[key] != null && spec[key] !== '') tuning[key] = Number(spec[key]);
+          }
+        }
+        const payload = {
+          modelId: model.id, text, mode: composer.mode, voice: composer.voice,
+          ...tuning, ...role, spec:{...spec, ...role?.spec},
+          audioComposer:{...composer, voice:role?.voice || composer.voice},
         };
+        if (clone) {
+          const confirmation = await confirmAudioCloneSubmission();
+          if (!confirmation || !generationContextActive(context)) return;
+          payload.audioComposer.removeNoise = confirmation.removeNoise === true;
+        }
+        const recording = clone ? await audioComposerRecordedReference(node) : '';
+        if (recording) payload.audioComposer.recorded = true;
+        payload.sourceAudios = recording ? [recording] : await canvasflowVideoAudioInputs(node, true);
+        if (payload.sourceAudios.length < (readCurrentAudioFields(node).requiredAudioReferences || 0))
+          throw Error('准备节点的参考音频缺失，请检查画布连线');
+        if (!generationContextActive(context)) return;
+        if (clone && payload.sourceAudios.length !== 1) throw Error('请选择一段参考音频用于音色克隆');
+        button = $('#generateAudioBtn');
+        if (button && node.classList.contains('selected')) { button.disabled = true; button.innerHTML = '<span class="spinner image-spinner"></span>'; }
+        preview?.classList.add('generating');
+        showToast('正在生成' + label + '…', '♪');
         const audio = await runAudioGenerationJob(payload, { preview, node, context });
         if (!generationContextActive(context)) return;
-        if (!audio) throw new Error('配音失败，请检查音频模型配置');
-        applyGeneratedAudio(node, audio, text);
-        showToast(`配音已生成并挂到节点（${model.name}）`, '♪');
+        if (!audio) throw new Error(label + '生成失败，请检查音频模型配置');
+        if (applyGeneratedAudio(node, audio, text, composer.mode)) showToast(label + '已生成并挂到节点', '♪');
       } catch (error) {
-        showToast(error.message || '配音失败，请检查音频模型配置', '×');
+        showToast(error.message || '音频生成失败，请检查模型配置', '×');
       } finally {
+        submittingAudioNodes.delete(node);
         if (preview) {
           preview.classList.remove('generating');
           delete preview.dataset.jobProgress;
           delete preview.dataset.jobProgressMode;
           preview.style.removeProperty('--job-progress');
         }
-        if (button) { button.disabled = false; button.textContent = '✦'; }
+        if (button?.isConnected) { button.disabled = false; button.textContent = '↑'; updateAudioDockLabels(); }
       }
     }
     function t2iModelId() { return localStorage.getItem('canvasflow-t2i-model') || ''; }
@@ -25101,24 +28318,6 @@ const active=currentWorkspace();
       if (videoRes.length) VIDEO_SPEC_RESOLUTIONS.splice(0, VIDEO_SPEC_RESOLUTIONS.length, ...videoRes);
       const videoCounts = specRowValues(specRowOf(videoRows, 'count')).map(Number).filter(Number.isInteger);
       if (videoCounts.length) VIDEO_SPEC_COUNTS.splice(0, VIDEO_SPEC_COUNTS.length, ...videoCounts);
-      // ★★★ 时长（r872）：登记表 `duration` 行 → `VIDEO_SPEC_DURATIONS`（秒数数组）。
-      //   `auto` 这类非数字值不进口袋数组（它是"让上游自己定"，滑杆表达不了），但要记进 labels
-      //   以便摘要/菜单显示；`duration` 行**没选项**（上游是自由输入）→ 整块保持内置默认（5~15 滑杆）。
-      //   ★ 清空数组时必须**先 splice 清 0** —— 直接赋值会换掉引用，几十处消费点就断了。
-      //   ★★ 两个写入点必须**都对**：登记表的 `duration` 行（原始 JSON 编辑器改）与
-      //     模型管理的 `modelParams.video.durationSteps`（档位 chips 改）。优先级：
-      //     `durationSteps` **优先** —— 它是更近的、按模型的显式设置；登记表行兜底。
-      //     这样后台两处改动都不会"看起来没生效"。
-      const videoDurationRow = specRowOf(videoRows, 'duration');
-      const stepsFromParams = parseDurationStepsParam(videoModelParams());
-      const durationRaw = stepsFromParams.length ? stepsFromParams : specRowValues(videoDurationRow);
-      const durationNums = durationRaw.map(v => Number(String(v).replace(/[^\d.]/g, ''))).filter(v => Number.isFinite(v) && v > 0);
-      VIDEO_SPEC_DURATIONS.splice(0, VIDEO_SPEC_DURATIONS.length, ...durationNums);
-      Object.keys(VIDEO_SPEC_DURATION_LABELS).forEach(key => delete VIDEO_SPEC_DURATION_LABELS[key]);
-      (videoDurationRow?.options || []).forEach(option => {
-        if (option && option.value !== undefined && option.value !== '') VIDEO_SPEC_DURATION_LABELS[option.value] = String(option.label || option.value);
-      });
-
       // ---- 图片规格（当前生图模型）----
       const imageRows = specRowsFor('image', currentT2iModelEntry());
       const imageAspect = specRowValues(specRowOf(imageRows, 'aspectRatio'));
@@ -25170,10 +28369,11 @@ const active=currentWorkspace();
       return true;
     }
 
-    async function loadI2tModels() {
+    async function loadI2tModels({throwOnError = false} = {}) {
       // 登记表先到位 —— 下面刷新标签/面板时会读它。拉失败不影响模型列表的加载。
       await loadModelSpecs();
-      const result = await api('/api/ai/models').catch(() => null);
+      const result = await api('/api/ai/models', {throwOnError});
+      if (Array.isArray(result?.models?.i2t)) state.visionTextModelIds = new Set(result.models.i2t.map(model => model.id));
       state.t2iModels = result?.models?.t2i || [];
       state.videoModels = result?.models?.video || [];
       state.audioModels = result?.models?.tts || [];
@@ -25186,7 +28386,7 @@ const active=currentWorkspace();
       //   菜单里**一条 `.choice-option.active` 都没有** → 少了那枚紫色胶囊（`#241f33` + `#c4b5fd`），
       //   和别处的「选择模型」浮层长得不一样。用户报的就是这个。
       //   （`canvasflow-audio-model` 里可能残留早就删掉的模型 id —— 和 t2i 一样必须校正。）
-      if (!state.audioModels.some(model => model.id === audioModelId())) localStorage.setItem('canvasflow-audio-model', state.audioModels[0]?.id || '');
+      if (result && !state.audioModels.some(model => model.id === localStorage.getItem('canvasflow-audio-model'))) localStorage.removeItem('canvasflow-audio-model');
       // ★ 这里**故意不改**用户已保存的画质档：它可能不被当前模型支持，但那是"这个档位不生效"，
       //   不是"要替他改设置"。弹层会把不支持的档位显灰并给一行说明，让用户自己重选。
       //   （唯一会替他改的是 `applyModelDefaults()` —— 那是在套用**模型自己声明的默认值**，
@@ -25202,6 +28402,7 @@ const active=currentWorkspace();
       syncGenerationControls();
       // 模型能力刚刷新过 → 底栏摘要里的画质段要跟着重算（可能从档位名变成「画质不生效」）。
       syncImageDockLabels();
+      if (relightSession) syncRelightEditor();
       return state.videoModels;
     }
     // Registry sync heartbeat: admin-side enable/disable/add/delete (possibly from another
@@ -25232,32 +28433,39 @@ const active=currentWorkspace();
     // 文本节点底部面板的发送：底部输入框写的是「要求」，交给语言大模型生成正文，再写回当前文本节点。
     // 正文只落在节点卡片里，不回写底部输入框；在底部输入也不会覆盖节点正文（见 bindPromptInput / syncInspectorToNode）。
     async function generateTextIntoNode() {
-      await loadI2tModels();
       const node = $('.flow-node.selected[data-node="prompt"]');
       if (!node) return showToast('请先选中一个文本节点', '×');
+      if (canvasReferencePicker?.target === node) return showToast('正在选择参考，完成选择后可发送', 'ⓘ');
+      const context = generationContext(node);
       promptInput = $('#promptInput') || promptInput;
-      const instruction = promptInput?.value?.trim() || '';
-      if (!instruction) return showToast('请先在下面的输入框写下你想生成的内容', '✦');
+      const instruction = resolvePromptTokens(promptInput?.value).trim();
+      const upstream = collectUpstreamInputs(node, {includeDock:false}).prompt;
+      const prompt = [...new Set([upstream, instruction].filter(Boolean))].join('\n\n');
+      if (!prompt) return showToast('请填写生成要求或连接一个提示词节点', '✦');
       if (isStandaloneFile()) return showToast('请通过 server.py 启动本地服务后使用大模型生成', '×');
       const button = $('#generateTextBtn');
       if (button?.disabled) return;
       if (button) { button.disabled = true; button.innerHTML = '<span class="spinner image-spinner"></span>'; }
       showToast('正在调用大模型生成文本…', '✦');
-      const payload = { prompt: instruction };
-      const modelPlan = sourceTextModelPlan(node);
-      if (modelPlan?.error) {
-        if (button) { button.disabled = false; button.textContent = '✦'; }
-        return showToast(modelPlan.error, '⚠');
-      }
-      const modelId = modelPlan?.model?.id || textModelId();
-      if (modelId && modelId !== '__none') payload.modelId = modelId;
+      const payload = { prompt };
       let result = null;
       try {
+        await loadI2tModels();
+        if (!generationContextActive(context)) return;
+        const modelPlan = sourceTextModelPlan(node);
+        if (modelPlan?.error) return showToast(modelPlan.error, '⚠');
+        const modelId = modelPlan?.model?.id || textModelId();
+        if (modelId && modelId !== '__none') payload.modelId = modelId;
+        const images = await collectImageReferenceImages(node);
+        if (!generationContextActive(context)) return;
+        if (images.length) payload.referenceImages = images;
         result = await api('/api/ai/text-generate', {method:'POST',throwOnError:true,body:JSON.stringify(payload)});
       } catch (error) {
         result = { error: error.message };
+      } finally {
+        if (button) { button.disabled = false; button.textContent = '↑'; }
       }
-      if (button) { button.disabled = false; button.textContent = '✦'; }
+      if (!generationContextActive(context)) return;
       const text = result?.text?.trim();
       if (!text) return showToast(result?.error || '文本生成失败，请检查模型配置', '×');
       const copy = node.querySelector('.node-copy');
@@ -25289,28 +28497,46 @@ const active=currentWorkspace();
      * 旧服务端不带 jobId 时回落到"一次请求等结果"的老行为（向后兼容）。
      */
     // 生成结果写回图片节点：**提交路径与「刷新恢复」路径共用**，避免两处逻辑漂移。
-    function applyGeneratedImage(node, imageData, promptText, result = {}) {
+    async function applyGeneratedImage(node, imageData, promptText, result = {}, batchAction = '') {
       if (!node || !imageData) return;
+      const context = generationContext(node);
+      const name = `AI生成图片 · ${String(promptText || '').slice(0, 72)}`;
+      let mediaUrl = result.imageUrl?.startsWith('/media/') ? result.imageUrl : '';
+      if (batchAction && !mediaUrl) {
+        // Older providers return inline pixels. Each stack entry needs a durable URL.
+        const file = dataUrlToFile(imageData, name);
+        const media = file && await uploadMediaFile(file, {throwOnError:true});
+        if (!generationContextActive(context)) return;
+        if (!media?.mediaId) throw new Error('生成图未能保存到本地素材目录');
+        mediaUrl = media.url || '/media/' + media.mediaId;
+      }
       const preview = node.querySelector('.media-preview');
       const badge = preview?.querySelector('.media-badge');
       preview?.classList.remove('generating');
       if (badge) badge.textContent = 'AI生成';
       node.dataset.generated = 'true';
       preview?.classList.add('generated');
-      if (result.imageUrl?.startsWith('/media/')) {
+      if (mediaUrl) {
         // The backend has already stored the original file. Bind that file
         // before marking the task applied, without a second upload/cache copy.
-        if (preview) delete preview.dataset.previewData;
-        delete node.dataset.previewAsset;
-        setMediaNodeImageUrl(node, result.imageUrl, `AI生成图片 · ${String(promptText || '').slice(0, 72)}`);
-        const context = generationContext(node);
-        const mediaUrl = result.imageUrl;
+        const entries = batchAction === 'append' ? readImageResults(node) : [];
+        if (batchAction) {
+          const jobId = String(result.jobId || '');
+          if (jobId && entries.some(entry => entry.jobId === jobId)) return;
+          node.dataset.imageResults = JSON.stringify([...entries, {url:mediaUrl, name, jobId}]);
+        } else {
+          delete node.dataset.imageResults;
+        }
+        if (!entries.length) {
+          setMediaNodeImageUrl(node, mediaUrl, name);
+        }
+        renderImageResultStack(node);
         void api('/api/assets', {
           method: 'POST', headers: context.headers,
           body: JSON.stringify({ name: `AI生成图片 · ${String(promptText || '').slice(0, 24)}`, kind: 'image', mediaId: mediaUrl.slice(7) }),
         }).then(saved => {
-          if (saved?.asset?.id && generationContextActive(context) && node.dataset.previewMedia === mediaUrl) {
-            node.dataset.previewAsset = saved.asset.id;
+          if (saved?.asset?.id && generationContextActive(context)) {
+            if (node.dataset.previewMedia === mediaUrl) node.dataset.previewAsset = saved.asset.id;
             pushImageHistory(node, saved.asset.id);
             scheduleSave();
           }
@@ -25318,10 +28544,14 @@ const active=currentWorkspace();
         scheduleSave();
         return;
       }
-      setMediaNodeImage(node, imageData, `AI生成图片 · ${String(promptText || '').slice(0, 72)}`, '', 'AI生成');
+      setMediaNodeImage(node, imageData, name, '', 'AI生成');
       attachMediaToImageNode(node, imageData, `AI生成图片 · ${String(promptText || '').slice(0, 24)}`);
       uploadPreviewAsset(`AI生成图片 · ${String(promptText || '').slice(0, 24)}`, imageData).then(assetId => {
-        if (assetId && document.contains(node)) { node.dataset.previewAsset = assetId; pushImageHistory(node, assetId); scheduleSave(); }
+        if (assetId && generationContextActive(context)) {
+          if (preview?.dataset.previewData === imageData) node.dataset.previewAsset = assetId;
+          pushImageHistory(node, assetId);
+          scheduleSave();
+        }
       });
       scheduleSave();
     }
@@ -25345,10 +28575,20 @@ const active=currentWorkspace();
       if (!generationContextActive(context)) return false;
       // Persist the output and replacement intent before a paid request. If the
       // window closes before the job ID arrives, recovery can still find it.
-      if (context.node) context.node.dataset.generationJobId = 'pending';
+      const wasReplaced = context.node?.dataset.mediaReplaced === 'true';
+      if (context.node) {
+        delete context.node.dataset.mediaReplaced;
+        context.node.dataset.generationJobId = 'pending';
+      }
       const saved = await saveProject();
       if (!generationContextActive(context)) return false;
-      if (!saved) throw new Error('项目尚未保存成功，已停止生成，请检查本地服务后重试');
+      if (!saved) {
+        if (wasReplaced) {
+          context.node.dataset.mediaReplaced = 'true';
+          delete context.node.dataset.generationJobId;
+        }
+        throw new Error('项目尚未保存成功，已停止生成，请检查本地服务后重试');
+      }
       return true;
     }
 
@@ -25468,11 +28708,12 @@ const active=currentWorkspace();
     }
 
     /** 生成结果写回音频节点：存进曲库再挂到节点（提交路径与刷新恢复路径共用）。 */
-    function applyGeneratedAudio(node, audioData, text) {
+    function applyGeneratedAudio(node, audioData, text, mode = 'speech') {
       if (!node || !audioData) return;
       const result = typeof audioData === 'object' ? audioData : { audio: audioData };
       const raw = String(text || '');
-      const name = `${raw.slice(0, 14)}${raw.length > 14 ? '…' : ''} · 配音`;
+      const label = audioModeLabels[mode] || '音频';
+      const name = raw ? `${raw.slice(0, 14)}${raw.length > 14 ? '…' : ''} · ${label}` : label;
       const id = saveAudioToLibrary(name, result.audioUrl?.startsWith('/media/') ? result.audioUrl : result.audio, { duration: '' });
       if (!id) { showToast('保存失败，请确认本地服务已启动', '×'); return; }
       remember();
@@ -25480,6 +28721,7 @@ const active=currentWorkspace();
       if (result.jobId) node.dataset.appliedGenerationJobId = String(result.jobId);
       scheduleSave();
       refreshQuickToolbarState();
+      return true;
     }
 
     /**
@@ -25518,6 +28760,7 @@ const active=currentWorkspace();
       await Promise.allSettled(Array.from(latest.values(), async job => {
         if (!generationContextActive(context) || !job.id) return;
         const node = document.querySelector(`.flow-node[data-node-id="${CSS.escape(String(job.outputId))}"]`);
+        if (node?.dataset.mediaReplaced === 'true') return;
         if (job.status === 'failed') {
           if (job.providerProtocol === 'mediakit-depth' && node?.dataset.videoTool === 'depth'
             && (!node.dataset.jobId || node.dataset.jobId === job.id)) {
@@ -25552,8 +28795,12 @@ const active=currentWorkspace();
           const finished = await pollGenerationJob(String(job.id), { preview, kind: job.kind, context: owned });
           if (!finished || !generationContextActive(owned) || node.dataset.generationJobId !== job.id
             || node.dataset.appliedGenerationJobId === job.id) return;
-          if (job.kind === 'audio') applyGeneratedAudio(node, finished, job.prompt || '');
-          else applyGeneratedImage(node, finished.image, job.prompt || '', finished);
+          if (job.kind === 'audio') applyGeneratedAudio(node, finished, job.prompt || '', job.audioMode);
+          else {
+            await applyGeneratedImage(node, finished.image, job.prompt || '', finished, node.dataset.imageBatchAction);
+            if (!generationContextActive(owned) || node.dataset.generationJobId !== job.id) return;
+            delete node.dataset.imageBatchAction;
+          }
           node.dataset.appliedGenerationJobId = job.id;
           saveProject();
         } catch (error) {
@@ -25589,12 +28836,92 @@ const active=currentWorkspace();
       if (IMAGE_RESULT_NAME_PREFIX.test(value)) return '';
       return value;
     }
+    function isLegacyAudioPlaceholder(text) {
+      return String(text ?? '').trim() === '选择音乐或描述你想要的声音氛围。';
+    }
+    function audioNodePrompt(node) {
+      const saved = node.dataset.mediaPrompt;
+      if (saved !== undefined) return isLegacyAudioPlaceholder(saved) ? '' : saved;
+      const legacy = node.querySelector('.node-copy')?.textContent || '';
+      return legacy === node.dataset.audioName || isLegacyAudioPlaceholder(legacy) ? '' : sanitizePromptSource(legacy);
+    }
     function mediaNodePrompt(node) {
       if (node.dataset.mediaPromptAbsent) return '';
       if (node.dataset.mediaPrompt !== undefined) return node.dataset.mediaPrompt;
       if (node.dataset.node !== 'image') return state.modelPrompt || '';
       const legacy = node.querySelector('.node-copy')?.textContent || '';
       return legacy !== node.dataset.previewName && sanitizePromptSource(legacy) ? legacy : '';
+    }
+    function mediaMentionOptions(target, includeAvailable = false) {
+      if (!target || !['image','model','output','audio'].includes(target.dataset.node)) return [];
+      const connected = upstreamLinkedRefs(target).filter(ref => !ref.text);
+      const nodes = new Map($$('.flow-node',stage).map(node => [node.dataset.nodeId,node]));
+      const options = [];
+      const indices = {image:new Map(),video:new Map(),audio:new Map()};
+      const video = ['model','output'].includes(target.dataset.node);
+      const mode = video && normalizeReferenceMode(state.generationSettings?.referenceMode);
+      const mixed = mode === 'mixed2video' || mode === 'longVideo2video';
+      const names = {image:'图片',video:'视频',audio:'音频'};
+      for (const ref of connected) {
+        const node = nodes.get(ref.sourceNodeId);
+        if (!node) continue;
+        const kind = ref.audio ? 'audio' : ref.video ? 'video' : 'image';
+        const order = indices[kind];
+        // First/last-frame inputs can deliberately use the same image twice.
+        const image = kind === 'image' ? nodeImageHandles(node) : null;
+        const key = mode === 'frames2video' ? ref.sourceNodeId : image?.previewMedia?.startsWith('/media/') ? image.previewMedia
+          : ref.data || (image?.previewAsset ? 'asset:' + image.previewAsset : ref.sourceNodeId);
+        if (!order.has(key)) order.set(key,order.size + 1);
+        const index = order.get(key);
+        const displayIndex = mixed ? options.length + 1 : index;
+        options.push({node, id:ref.sourceNodeId, kind, index, name:nodeLabel(node),
+          label:names[kind] + ' ' + displayIndex, modelLabel:names[kind] + ' ' + index,
+          thumb:kind === 'image' ? ref.data : '', connected:true});
+      }
+      if (!includeAvailable) return options;
+      const context = canvasReferenceContext(target);
+      const known = new Set(connected.map(ref => ref.sourceNodeId));
+      for (const [id,node] of nodes) {
+        if (node === target || known.has(id) || node.dataset.filmSource) continue;
+        const status = canvasReferenceStatus(target,node,context);
+        if (!status.eligible || !names[status.kind]) continue;
+        const image = status.kind === 'image' && nodeImageHandles(node);
+        options.push({node,id,kind:status.kind,name:nodeLabel(node),thumb:image?.previewMedia || image?.previewData || '',connected:false});
+      }
+      return options;
+    }
+    function promptWithMediaReferences(node, text, strip = false, slots) {
+      const refs = slots || new Map(mediaMentionOptions(node).map(ref => [ref.id,ref]));
+      const mentions = JSON.parse(node.dataset.mediaPromptMentions || '[]');
+      for (const item of mentions.sort((a,b) => b.start - a.start)) {
+        if (item.start < 0 || item.end > text.length || item.start >= item.end) {
+          if (slots) throw Error('提示词引用位置已改变，请重新选择引用的素材');
+          continue;
+        }
+        const ref = refs.get(item.nodeId);
+        const expectedKind = [item.mediaType,item.type].find(value => ['image','video','audio'].includes(value));
+        if ((strip || slots) && (!ref || (expectedKind && expectedKind !== ref.kind))) {
+          throw Error('提示词中的「' + text.slice(item.start,item.end) + '」未包含在本次提交的素材中，请重新连接或选择支持该素材的模式');
+        }
+        const label = ref && (ref.modelLabel || ({image:'图片',video:'视频',audio:'音频'}[ref.kind] + ' ' + ref.index));
+        text = text.slice(0,item.start) + (strip ? '' : label || '') + text.slice(item.end);
+      }
+      return text;
+    }
+    function boundMediaRequirements(node, slots) {
+      const required = {};
+      for (const item of JSON.parse(node.dataset.mediaPromptMentions || '[]')) {
+        const slot = slots.get(item.nodeId);
+        if (slot) required[slot.kind] = Math.max(required[slot.kind] || 0, slot.index);
+      }
+      return required;
+    }
+    function audioReferencePrompt(node, combined) {
+      if (!node?.dataset.mediaPromptMentions || !node.dataset.mediaPrompt) return combined;
+      const original = resolvePromptTokens(node.dataset.mediaPrompt);
+      if (!original || !combined.endsWith(original)) return combined;
+      const own = resolvePromptTokens(promptWithMediaReferences(node,node.dataset.mediaPrompt,true));
+      return (combined.slice(0,-original.length) + own).trim();
     }
     function updateMediaMentionsAfterEdit(node, next) {
       const previous = node.dataset.mediaPrompt || '';
@@ -25626,7 +28953,7 @@ const active=currentWorkspace();
      * @param {Element} node        生成目标节点（读连到它的上游）
      * @param {string[]} ownSources 本入口「用户自己写的」文本候选，**按优先级**排列
      */
-    function collectGenerationPrompt(node, ownSources = []) {
+    function collectGenerationPrompt(node, ownSources = [], slots) {
       // 上游正文也要过 `resolvePromptTokens`：文本节点正文里可能内嵌 `[[运镜:…]]` / `[[表情:…]]`
       // （双击卡片正文粘进去就会），而以前只有底部输入框那一支会展开 → token 原样发给模型。
       const upstream = resolvePromptTokens(collectUpstreamInputs(node, { includeDock: false }).prompt);
@@ -25640,7 +28967,8 @@ const active=currentWorkspace();
         if (node.dataset.nodeId === state.activeNodeId) ownSources.unshift(promptInput?.value);
       }
       ownSources.forEach(raw => {
-        const resolved = resolvePromptTokens(String(raw || ''));
+        const text = String(raw || '');
+        const resolved = resolvePromptTokens(node?.dataset?.mediaPromptMentions && node.dataset.node !== 'audio' ? promptWithMediaReferences(node,text,false,slots) : text);
         const value = hasMediaPrompt ? resolved : sanitizePromptSource(resolved);
         // 去重：选中节点时输入框会被 `.node-copy` 回填，两边同值，不去重就会拼两遍。
         if (!value?.trim() || seen.has(value)) return;
@@ -25660,31 +28988,27 @@ const active=currentWorkspace();
      * ★ 三源收集与过滤现在都收敛在 `collectGenerationPrompt()` —— **别再往这里内联加分支**，
      *   否则又会退回"各入口各写一份"的老路。
      */
-    function collectImagePrompt(node) {
-      const base = collectGenerationPrompt(node);
-      if (node?.dataset?.generationProfile && !nodeGenerationProfile(node)?.useWorkspace) return base;
-      // ★★★ 摄像机（相机 / 镜头 / 焦距 / 光圈）的正文**必须拼进提示词**。
-      //   2026-09-25 实测发现：`cameraControlPromptText()` 只被**定义**、**从未被任何地方调用** ——
-      //   于是面板选得好好的、底栏 tooltip 也显示「摄像机：Arri Alexa 35, Helios, 35mm, ƒ/4」，
-      //   但提示词里一个字都没有，**开关开了等于没开**（与音频 spec 同一类「面板全对但请求体没有」）。
-      //   ★ 只加在图片这一条入口：摄像机是 `image-only-control`，
-      //     音频 TTS / 扩图 / 全景图都不该带上它（那些入口各有自己的收集路径）。
-      //   ★ 开关关闭时 `cameraControlPromptText()` 返回空串，天然不干扰。
-      const camera = cameraControlPromptText(state.imageGenerationSettings?.cameraControl);
+    function collectImagePrompt(node, slots) {
+      const base = collectGenerationPrompt(node, [], slots);
+      const camera = cameraControlPromptText(nodeFilmCamera(node));
       return [base, camera].filter(Boolean).join('，');
     }
 
-    async function collectImageReferenceImages(node, override) {
+    async function collectImageReferenceImages(node, override, slots) {
       const images = [], seenNodes = new Set();
       const add = async value => {
         let data = String(value || '').trim();
-        if (data.startsWith('/media/')) { if (!images.includes(data)) images.push(data); return; }
+        if (data.startsWith('/media/')) { if (!images.includes(data)) images.push(data); return images.indexOf(data) + 1; }
         if (!data) throw new Error('参考图片读取失败，请检查来源图片后重试');
         if (!/^(data:image\/|https?:\/\/)/.test(data)) data = await fetchMediaUrlAsDataUrl(data);
         if (!data || !/^(data:image\/|https?:\/\/)/.test(data)) throw new Error('参考图片读取失败，请检查来源图片后重试');
         if (!images.includes(data)) images.push(data);
+        return images.indexOf(data) + 1;
       };
-      if (override) { await add(override); return images; }
+      if (override) {
+        for (const reference of Array.isArray(override) ? override : [override]) await add(reference);
+        return images;
+      }
       const targetId = node?.dataset.nodeId;
       const byId = new Map($$('.flow-node').map(item => [item.dataset.nodeId, item]));
       // Resolve from the graph, not the currently selected dock's cached linkedRefs.
@@ -25694,7 +29018,8 @@ const active=currentWorkspace();
         if (source?.dataset.node !== 'image' || !nodeHasUsableImage(source)) continue;
         seenNodes.add(edge.source);
         const localMedia = nodeImageHandles(source).previewMedia;
-        await add(localMedia?.startsWith('/media/') ? localMedia : await resolveNodeImageData(source));
+        const index = await add(localMedia?.startsWith('/media/') ? localMedia : await resolveNodeImageData(source));
+        slots?.set(edge.source, {kind:'image',index});
       }
       for (const ref of (state.references || [])) {
         if (!ref || ref.text || ref.video || ref.audio || ref.linked) continue;
@@ -25706,15 +29031,18 @@ const active=currentWorkspace();
     }
 
     async function generateImage(targetNode = $('.flow-node.selected[data-node="image"]'), options = {}) {
+      if (canvasReferencePicker && canvasReferencePicker.target === targetNode) return showToast('正在选择参考，完成选择后可发送', 'ⓘ');
       const node = targetNode?.matches?.('.flow-node[data-node="image"]') ? targetNode : $('.flow-node.selected[data-node="image"]');
       if (!node) return showToast('请先选择一个图片节点', '×');
       promptInput = $('#promptInput') || promptInput;
-      const prompt = options.promptOverride || collectImagePrompt(node);
+      let prompt = options.promptOverride || collectImagePrompt(node);
+      const guidance = filmGenerationParams(node);
       // ★ 带预设绑定的节点：正文由**服务端**按 `presetScene` 注入，前端（普通用户/VIP）
       //   手里根本没有正文 —— 所以不能拿"前端提示词为空"当拒发条件，否则这些人永远点不动生成。
       const presetScene = String(node.dataset.presetScene || '');
       if (!presetScene && (!prompt || prompt === IMAGE_PROMPT_PLACEHOLDER)) return showToast('请先描述想生成的图片内容', '✦');
       const button = $('#generateImageBtn');
+      if (node.dataset.resumingJob) return showToast('正在恢复上次生成结果，请稍候', 'ⓘ');
       if (button?.disabled || node.dataset.imageSubmitting === 'true') return;
       node.dataset.imageSubmitting = 'true';
       if (button) button.disabled = true;
@@ -25726,8 +29054,13 @@ const active=currentWorkspace();
         const imageSettings = state.imageGenerationSettings = normalizeImageGenerationSettings(state.imageGenerationSettings);
 
 
-        const sourcePlan = node.dataset.generationProfile && !options.modelId && !options.settingsOverride && !options.autoMode
+        let sourcePlan = node.dataset.generationProfile && !options.modelId && !options.settingsOverride && !options.autoMode
           ? sourceGenerationPlan(node, true) : null;
+        if (options.useModelDefaults) {
+          const model = state.t2iModels.find(entry => entry.id === options.modelId);
+          if (!model) return showToast('所选生图模型已停用，请重新选择。', '×');
+          sourcePlan = { model, adapter: createStudioImageAdapter(model), settings: {} };
+        }
         if (sourcePlan?.error) return showToast(sourcePlan.error, '×');
         const runSettings = JSON.parse(JSON.stringify({ ...imageSettings, ...options.settingsOverride }));
         const imageMode = options.autoMode
@@ -25739,11 +29072,20 @@ const active=currentWorkspace();
         if (!chosen) return showToast('还没有可用的生图模型，请在偏好设置 · 供应商设置中配置并启用', '×');
         // The references displayed for this target must be sent, regardless of the legacy mode toggle.
         let referenceImages;
-        try { referenceImages = await collectImageReferenceImages(node, options.referenceOverride); }
+        const slots = new Map();
+        try {
+          referenceImages = await collectImageReferenceImages(node, options.referenceOverride, slots);
+          if (node.dataset.mediaPromptMentions && !options.promptOverride) prompt = collectImagePrompt(node, slots);
+        }
         catch (error) { return showToast(error.message || '参考图片读取失败', '×'); }
+        const requiredSlots = node.dataset.mediaPromptMentions && !options.promptOverride ? boundMediaRequirements(node, slots) : {};
+        if (sourcePlan?.boundMediaSlots?.image) {
+          requiredSlots.image = Math.max(requiredSlots.image || 0, sourcePlan.boundMediaSlots.image);
+          if (referenceImages.length < requiredSlots.image) return showToast('准备节点的参考图片缺失，请检查连线或更改设置', '×');
+        }
         if (!generationContextActive(context)) return;
         if (!sourcePlan && !referenceImages.length && imageMode.id === 'image-to-image') {
-          return showToast('图生图需要参考图：请先点「＋ 参考」上传，或连接一张图片节点', '✦');
+          return showToast('图生图需要参考图，请点「＋ 上传」或连接图片节点', '✦');
         }
         let sourcePayload;
         if (sourcePlan) {
@@ -25751,6 +29093,8 @@ const active=currentWorkspace();
           const issue = sourcePlan.adapter.validate(sourcePlan.settings, refs, prompt);
           if (issue) return showToast(issue, '×');
           sourcePayload = sourcePlan.adapter.payload(sourcePlan.settings, refs, prompt);
+          if (referenceImages.slice(0, requiredSlots.image || 0).some((url,i) => sourcePayload.referenceImages?.[i] !== url))
+            return showToast('所选图片模式无法按顺序传递提示词引用的素材', '×');
         }
         const count = options.single === true ? 1 : Math.max(1, Number(sourcePlan ? sourcePlan.settings.count : runSettings.count) || 1);
         // 节点级分辨率覆盖（如「720全景图」节点自带 21:9 · 2K），否则跟随画布全局图片设置。
@@ -25768,78 +29112,38 @@ const active=currentWorkspace();
         if (badge) badge.textContent = options.badgeOverride || '生成中';
         showToast(`正在用 ${chosen.name} ${imageMode.name}${count > 1 ? ` · ${count} 张` : ''}…`, '✦');
 
-        const extraNodes = [];
+        let completed = 0;
         try {
           for (let index = 0; index < count; index += 1) {
             if (!generationContextActive(context)) return;
-            let output = node;
-            if (index > 0) {
-              const cardWidth = node.offsetWidth || 300;
-              output = appendNode('image', {
-                left: (parseFloat(node.style.left) || 0) + index * (cardWidth + 40),
-                top: parseFloat(node.style.top) || 0,
-                copy: `AI生成 · ${prompt.slice(0, 40)}`,
-              });
-              if (!output) throw new Error('无法创建图片输出节点，已停止后续生成');
-              const label = nodeLabelEl(output);
-              if (label) label.textContent = `${nodeLabel(node)} · ${index + 1}`;
-              extraNodes.push(output);
-              // Give each paid task a persisted output node before submitting it.
-              saveProject();
-            }
+            // Only the submitted task is resumed after reopening. Its append/replace
+            // intent is saved with generationJobId before each paid submission.
+            if (count > 1) node.dataset.imageBatchAction = index ? 'append' : 'start';
+            else delete node.dataset.imageBatchAction;
+            preview?.classList.add('generating');
             const result = await runImageGenerationJob({
-              modelId: chosen.id, prompt,
+              modelId: chosen.id, prompt, ...guidance,
               ...(sourcePayload || {size: generateSize, quality: runSettings.quality,
                 modelOptions: runSettings.modelOptions || {}, referenceImages}),
+              ...(requiredSlots.image ? {boundMediaSlots:requiredSlots} : {}),
               presetScene: presetScene || undefined,
-            }, { preview: output.querySelector('.media-preview'), node: output, context: { ...context, node: output } });
-            // Switching canvases stops the remaining batch. The submitted task is
-            // recovered from the server when its original canvas is opened again.
-            if (!generationContextActive(context) || output.isConnected === false) return;
+            }, { preview, node, context });
+            if (!generationContextActive(context)) return;
             if (!result?.image) throw new Error(result?.message || '生图失败');
-            applyGeneratedImage(output, result.image, prompt, result);
-            if (result.jobId) output.dataset.appliedGenerationJobId = String(result.jobId);
-            saveProject();
+            await applyGeneratedImage(node, result.image, prompt, result, node.dataset.imageBatchAction);
+            if (!generationContextActive(context)) return;
+            delete node.dataset.imageBatchAction;
+            if (result.jobId) node.dataset.appliedGenerationJobId = String(result.jobId);
+            completed += 1;
+            await saveProject();
           }
-          if (extraNodes.length) {
-            // ★★★ 多张生成**自动成组**（用户要求）：一次生成出来的 2/4 张是同一批，
-            //   散在画布上既看不出是一批、也不方便整组移动/删除。
-            const members = [node, ...extraNodes].filter(member => document.contains(member));
-            const group = {
-              id: `group-${Date.now().toString(36)}-imgs`,
-              name: `图片组 · ${members.length}张`,
-              color: GROUP_COLORS[(state.groups || []).length % GROUP_COLORS.length],
-              collapsed: false,
-            };
-            members.forEach(member => { member.dataset.groupId = group.id; });
-            state.groups = [...(state.groups || []), group];
-            // ★ 顺序不能反：`clearNodeSelection()` 内部会 releaseGroupSelection，
-            //   必须先清节点选中、再设组选中（与 scriptBatchGroup 同一个坑）。
-            clearNodeSelection();
-            state.activeGroupId = group.id;
-            renderGroups();
-            syncNodeOverlays();
-            window.CanvasFlowConnections?.draw?.();
-            // 把整组带进视野，避免"点完生成却看不到新图"（与宫格分割同一处理）。
-            revealBounds(members.reduce((acc, member) => {
-              const left = parseFloat(member.style.left) || 0;
-              const top = parseFloat(member.style.top) || 0;
-              return {
-                left: Math.min(acc.left, left), top: Math.min(acc.top, top),
-                right: Math.max(acc.right, left + (member.offsetWidth || 270)),
-                bottom: Math.max(acc.bottom, top + (member.offsetHeight || 300)),
-              };
-            }, { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity }));
-            state.nodeCount = $$('.flow-node').length;
-            updateNodeCount();
-          }
-          scheduleSave();
-          showToast(count > 1 ? `已生成 ${count} 张图片（第 1 张写入节点，其余已建节点并成组）` : `图片已生成（${chosen.name}）`, '✓');
+          showToast(count > 1 ? `已生成 ${count} 张图片，点击节点右上角可展开` : `图片已生成（${chosen.name}）`, '✓');
         } catch (error) {
-          if (preview) preview.classList.remove('generating');
-          // 还原成生成前的文案（不是写死「AI生成」——那会让空节点挂上假徽标）
-          if (badge) badge.textContent = badgeBefore;
-          showToast(error.message || '图片生成失败', '×');
+          if (!generationContextActive(context)) return;
+          preview?.classList.remove('generating');
+          if (badge) badge.textContent = completed ? 'AI生成' : badgeBefore;
+          const message = error.message || '图片生成失败';
+          showToast(completed ? `已保留 ${completed}/${count} 张图片，${message}` : message, '×');
         } finally {
           // 清掉本次的进度标记：否则下一轮生成会带着上一轮的 known 状态直接亮进度条。
           if (preview) {
@@ -25856,12 +29160,13 @@ const active=currentWorkspace();
       }
     }
 
-    async function collectVideoReferenceImages(output, mode) {
+    async function collectVideoReferenceImages(output, mode, slots) {
       const images = [];
       const edges = window.CanvasFlowConnections?.getEdges?.() || [];
       const byId = new Map($$('.flow-node').map(node => [node.dataset.nodeId, node]));
       const handles = edges.filter(edge => edge.target === output?.dataset.nodeId)
-        .map(edge => byId.get(edge.source)).filter(node => node?.dataset.node === 'image').map(nodeImageHandles);
+        .map(edge => byId.get(edge.source)).filter(node => node?.dataset.node === 'image')
+        .map(node => ({...nodeImageHandles(node),nodeId:node.dataset.nodeId}));
       for (const ref of activeReferences(output?.dataset.nodeId)) {
         if (ref?.linked || ref?.text || ref?.video || ref?.audio || typeof ref?.data !== 'string' || !ref.data) continue;
         handles.push(ref.data.startsWith('/media/') ? { previewMedia:ref.data } : { previewData:ref.data });
@@ -25874,7 +29179,7 @@ const active=currentWorkspace();
       }
       // Resolve each frame in connection order, including frames restored from the asset library.
       for (const frame of handles) {
-        const localMedia = /^\/media\/[\w.-]+$/.test(frame.previewMedia || '') ? frame.previewMedia : '';
+        const localMedia = /^\/media\/[\w.-]+(?:\?[^#]*)?$/.test(frame.previewMedia || '') ? frame.previewMedia : '';
         let data = localMedia || frame.previewData || '';
         if (!data && frame.previewAsset) data = await fetchAssetData(frame.previewAsset);
         if (!data && /^https?:\/\//i.test(frame.previewMedia || '')) data = frame.previewMedia;
@@ -25883,6 +29188,7 @@ const active=currentWorkspace();
           continue;
         }
         if (mode === 'frames2video' || !images.includes(data)) images.push(data);
+        if (frame.nodeId) slots?.set(frame.nodeId, {kind:'image',index:mode === 'frames2video' ? images.length : images.indexOf(data) + 1});
         if (mode === 'singleImage2video' || (mode === 'frames2video' && images.length === 2)) break;
       }
       return images;
@@ -25892,14 +29198,14 @@ const active=currentWorkspace();
     //   收集上游视频的直链。支持文件上传的线路也能接收本地 /media/ 句柄，由后端上传。
     //   ★ 与 `collectVideoReferenceImages` 分开：那个收 data:/http(s) 且只认图片节点，
     //     混在一起会把图片当视频发，或把源视频塞进 referenceImages 撑爆请求体。
-    function collectVideoSourceVideos(output, model = currentVideoModelEntry(), onDepth) {
+    function canvasReferenceVideoUrl(value) {
+      const raw = String(value || '').trim();
+      const data = raw.startsWith(location.origin + '/media/') ? raw.slice(location.origin.length) : raw;
+      const url = data.startsWith('/media/') ? data.split(/[?#]/,1)[0] : data;
+      return validElementMediaUrl(url,'video') ? url : '';
+    }
+    function collectVideoSourceVideos(output, model = currentVideoModelEntry(), onDepth, slots) {
       const videos = [];
-      const add = value => {
-        const data = String(value || '').trim();
-        const local = (model?.videoProfile === 'zhongheng-video' || model?.requestProfile === 'zhongheng-video' || model?.videoLocalReferences)
-          && /^\/media\/[\w.-]+$/.test(data);
-        if ((local || /^https?:\/\//i.test(data)) && !videos.includes(data)) videos.push(data);
-      };
       const edges = window.CanvasFlowConnections?.getEdges?.() || [];
       const byId = new Map($$('.flow-node').map(node => [node.dataset.nodeId, node]));
       for (const edge of edges.filter(item => item.target === output?.dataset.nodeId)) {
@@ -25917,15 +29223,22 @@ const active=currentWorkspace();
         ).toLowerCase();
         const isVideoNode = kind === 'video' || mediaKind === 'video';
         if (!isVideoNode && !(kind === 'model' || kind === 'output')) continue;
-        if (!isVideoNode && !String(node.dataset.videoUrl || preview?.dataset?.videoUrl || '').trim()) continue;
-        const url = node.dataset.videoUrl || preview?.dataset?.videoUrl;
+        const raw = String(node.dataset.videoUrl || preview?.dataset?.videoUrl || nodeVideoElement(node)?.getAttribute('src') || '').trim();
+        const url = canvasReferenceVideoUrl(raw);
         if (node.dataset.videoTool === 'depth') onDepth?.(url);
-        add(url);
+        if (!raw) continue;
+        if (!url) throw new Error('参考视频「' + nodeLabel(node) + '」的素材地址无效，请重新选择视频');
+        if (url.startsWith('/media/') && !(model?.videoLocalReferences || model?.videoProfile === 'zhongheng-video' || model?.requestProfile === 'zhongheng-video')) {
+          throw new Error('当前模型无法读取本地参考视频「' + nodeLabel(node) + '」。请在供应商设置中配置视频文件上传，或使用可访问的视频链接。');
+        }
+        if (!videos.includes(url)) videos.push(url);
+        slots?.set(node.dataset.nodeId, {kind:'video',index:videos.indexOf(url) + 1});
       }
       return videos;
     }
 
     async function generateVideo() {
+      if (canvasReferencePicker) return showToast('正在选择参考，完成选择后可发送', 'ⓘ');
       const button = $('#generateBtn');
       const output = resolveGenerationTarget();
       if (!button || button.disabled) return;
@@ -25935,7 +29248,8 @@ const active=currentWorkspace();
       const sourcePlan = output.dataset.generationProfile ? sourceGenerationPlan(output, false) : null;
       if (sourcePlan?.error) return showToast(sourcePlan.error, '×');
       const upstream = collectUpstreamInputs(output);
-      const prompt = upstream.prompt;
+      let prompt = upstream.prompt;
+      const guidance = filmGenerationParams(output);
       if (!prompt && !currentModelContract(sourcePlan?.model || currentVideoModelEntry())?.promptOptional) return showToast('请先填写提示词再生成', '×');
       const context = generationContext(output);
       const settings = sourcePlan ? sourcePlan.settings : JSON.parse(JSON.stringify(state.generationSettings || defaultGenerationSettings()));
@@ -25946,16 +29260,19 @@ const active=currentWorkspace();
       //   ★ 判据用**模型能力**（登记表有没有源视频行），不用 `referenceMode`：模式是"想怎么用素材"，
       //     有没有源视频槽是"这个模型支不支持" —— 混在一起会出现「选了视频编辑但模型其实不吃视频」。
       const depthReferences = [];
-      const sourceVideos = collectVideoSourceVideos(output, sourcePlan?.model, url => depthReferences.push(url));
+      const slots = new Map();
+      let sourceVideos;
+      try {
+        sourceVideos = collectVideoSourceVideos(output, sourcePlan?.model, url => depthReferences.push(url), slots);
+      } catch (error) {
+        return showToast(error.message, '×');
+      }
       if (depthReferences.length) {
         if (depthReferences.some(url => !url)) return showToast('深度视频尚未就绪，请在提取完成后再生成', '×');
         const model = sourcePlan?.model || currentVideoModelEntry();
         const adapter = model && (sourcePlan?.adapter || createStudioVideoAdapter(model));
         if (!adapter?.references(settings).some(slot => slot.kinds.includes('video'))) {
           return showToast('已连接深度视频，请选择支持参考视频的模型和生成方式', '×');
-        }
-        if (depthReferences.some(url => !sourceVideos.includes(url))) {
-          return showToast('当前供应商需要 HTTPS 视频地址，请配置私有视频中转存储或选择支持直接上传的供应商', '×');
         }
       }
       const needsSourceVideo = videoModelNeedsSourceVideo(sourcePlan?.model);
@@ -25982,9 +29299,18 @@ const active=currentWorkspace();
       try {
         // Both readers begin on the original canvas; no current-state reads after awaiting.
         const [images, sourceAudios] = await Promise.all([
-          collectVideoReferenceImages(output, settings.referenceMode), canvasflowVideoAudioInputs(output),
+          collectVideoReferenceImages(output, settings.referenceMode, slots), canvasflowVideoAudioInputs(output, false, slots),
         ]);
         if (!generationContextActive(context)) return;
+        const boundMediaSlots = output.dataset.mediaPromptMentions ? boundMediaRequirements(output, slots) : {};
+        for (const [kind, count] of Object.entries(sourcePlan?.boundMediaSlots || {})) {
+          const media = {image:images, video:sourceVideos, audio:sourceAudios};
+          if ((media[kind]?.length || 0) < count) throw Error('准备节点的参考素材缺失，请检查连线或更改设置');
+          boundMediaSlots[kind] = Math.max(boundMediaSlots[kind] || 0, count);
+        }
+        if (output.dataset.mediaPromptMentions) {
+          prompt = collectUpstreamInputs(output, {slots}).prompt;
+        }
         if (!isKnownReferenceMode(settings.referenceMode) && settings.videoMode === 'image-to-video' && !images.length) return showToast('图生视频需要先上传参考图或连接图片节点', '×');
         let sourcePayload;
         if (sourcePlan) {
@@ -26001,6 +29327,10 @@ const active=currentWorkspace();
           if (issue) return showToast(issue, '×');
           sourcePayload = sourcePlan.adapter.payload(settings,refs,prompt);
           sourcePayload.generationSettings.generateCount = sourcePlan.adapter.submissionCount(settings);
+          for (const [kind, field] of Object.entries({image:'referenceImages',video:'sourceVideos',audio:'sourceAudios'})) {
+            if (media[kind].slice(0,boundMediaSlots[kind] || 0).some((url,i) => sourcePayload[field]?.[i] !== url))
+              throw Error('所选视频模式无法按顺序传递提示词引用的素材');
+          }
         }
         if (!await prepareGenerationSubmission(context)) return;
         resetOutputForNewJob(output);
@@ -26008,7 +29338,8 @@ const active=currentWorkspace();
         const result = await api('/api/generate', {
           throwOnError: true, method: 'POST', headers: context.headers,
           body: JSON.stringify({ projectId: context.projectId, outputId: output.dataset.nodeId, prompt,
-            referenceImages: images, sourceVideos, sourceAudios, nodes, upstreamInputs: upstream.inputs,
+            referenceImages: images, sourceVideos, sourceAudios, nodes, upstreamInputs: upstream.inputs, ...guidance,
+            ...(Object.keys(boundMediaSlots).length ? {boundMediaSlots} : {}),
             generationSettings: settings, advancedSettings, ...sourcePayload }),
         });
         if (!generationContextActive(context)) return;
@@ -26193,12 +29524,18 @@ const active=currentWorkspace();
         return (Number(node.dataset.rating) || 0) === Number(ratingFilter);
       };
       const nodes = $$('.flow-node');
+      const picking = canvasReferencePicker;
+      const pickContext = picking && canvasReferenceContext(picking.target);
       const itemHtml = node => {
         const rating = Number(node.dataset.rating) || 0;
         const stars = [1, 2, 3, 4, 5].map(n => `<b class="${n <= rating ? 'on' : ''}" data-asset-star="${escapeHtml(node.dataset.nodeId)}" data-asset-star-value="${n}" title="评 ${n} 星">★</b>`).join('');
         const meta = ASSET_TYPE_META[node.dataset.node] || { icon: '▢', label: '节点' };
         const assetId = node.dataset.previewAsset || '';
         const name = assetNodeName(node);
+        if (picking) {
+          const status = canvasReferenceStatus(picking.target, node, pickContext);
+          return `<button type="button" class="asset-item canvas-ref-item" data-asset-locate="${escapeHtml(node.dataset.nodeId)}" aria-pressed="${status.connected}" aria-disabled="${!status.eligible}" title="${escapeHtml(status.reason || name)}"><span class="asset-thumb"${assetId ? ` data-asset-id="${escapeHtml(assetId)}"` : ''}>${assetNodeThumb(node)}</span><span class="asset-copy"><strong>${escapeHtml(name)}</strong><small>${escapeHtml(meta.label)}</small></span><span class="canvas-ref-check" aria-hidden="true">${status.connected ? '✓' : ''}</span></button>`;
+        }
         return `<div class="asset-item${node.classList.contains('selected') ? ' is-active' : ''}" data-asset-locate="${escapeHtml(node.dataset.nodeId)}" role="button" tabindex="0" title="${escapeHtml(name)}"><span class="asset-thumb"${assetId ? ` data-asset-id="${escapeHtml(assetId)}"` : ''}>${assetNodeThumb(node)}</span><span class="asset-copy"><strong>${escapeHtml(name)}</strong><small>${escapeHtml(meta.label)}</small></span><span class="asset-stars">${stars}</span></div>`;
       };
       const groupedIds = new Set(nodes.filter(node => node.dataset.groupId).map(node => node.dataset.nodeId));
@@ -26207,7 +29544,10 @@ const active=currentWorkspace();
         const members = nodes.filter(node => node.dataset.groupId === group.id && matches(node));
         if (!members.length) return '';
         const collapsed = state.assetGroupCollapsed.has(group.id);
-        return `<div class="asset-group"><div class="asset-group-head" data-asset-group="${escapeHtml(group.id)}" role="button" tabindex="0"><span class="asset-group-caret">${collapsed ? '▸' : '▾'}</span><span class="asset-group-name">${escapeHtml(group.name || '分组')}</span><span class="asset-group-count">${members.length} 节点</span></div><div class="asset-group-body"${collapsed ? ' hidden' : ''}>${members.map(itemHtml).join('')}</div></div>`;
+        const overlay = picking && stage.querySelector(`.group-frame[data-group-id="${CSS.escape(group.id)}"] > .canvas-ref-overlay`);
+        const checked = overlay?.dataset.pickState === 'connected';
+        const check = overlay ? `<button type="button" class="canvas-ref-group-check" data-ref-group="${escapeHtml(group.id)}" aria-label="${escapeHtml(overlay.getAttribute('aria-label'))}" aria-pressed="${checked}" ${overlay.dataset.pickState === 'blocked' ? 'disabled' : ''}>${checked ? '✓' : ''}</button>` : '';
+        return `<div class="asset-group"><div class="asset-group-header"><button type="button" class="asset-group-head" data-asset-group="${escapeHtml(group.id)}" aria-expanded="${!collapsed}"><span class="asset-group-caret">${collapsed ? '▸' : '▾'}</span><span class="asset-group-name">${escapeHtml(group.name || '分组')}</span><span class="asset-group-count">${members.length} 节点</span></button>${check}</div><div class="asset-group-body"${collapsed ? ' hidden' : ''}>${members.map(itemHtml).join('')}</div></div>`;
       }).join('');
       list.classList.toggle('is-grid', state.assetView === 'grid');
       list.innerHTML = `${loose.map(itemHtml).join('')}${groupHtml}` || `<div class="asset-empty">${query || ratingFilter !== 'all' ? '没有匹配的资产' : '画布上还没有节点'}</div>`;
@@ -26299,6 +29639,17 @@ const active=currentWorkspace();
     $('#assetSearchInput')?.addEventListener('input', event => { state.assetQuery = event.target.value; renderAssetPanel(); });
     // 列表项是 div/b（不是 button），走不了全局那条「closest('button')」委托，单独在这里接。
     $('#assetList')?.addEventListener('click', event => {
+      if (canvasReferencePicker) {
+        const groupToggle = event.target.closest('[data-ref-group]');
+        if (groupToggle) return stage.querySelector(`.group-frame[data-group-id="${CSS.escape(groupToggle.dataset.refGroup)}"] > .canvas-ref-overlay`)?.click();
+        const row = event.target.closest('[data-asset-locate]');
+        if (row) {
+          if (row.getAttribute('aria-disabled') === 'true') return showToast(row.title, 'ⓘ');
+          const source = stage.querySelector(`.flow-node[data-node-id="${CSS.escape(row.dataset.assetLocate)}"]`);
+          if (source) pickReferenceNodes([source], row.getAttribute('aria-pressed') === 'true');
+          return;
+        }
+      }
       const star = event.target.closest('[data-asset-star]');
       if (star) return rateAsset(star.dataset.assetStar, Number(star.dataset.assetStarValue) || 0);
       const group = event.target.closest('[data-asset-group]');
@@ -26329,7 +29680,7 @@ state.assetFavorites=readAssetFavorites(); state.favoriteItems=[]; return [];
     async function toggleAssetFavorite(id){
 const ids=new Set(state.assetFavorites||readAssetFavorites());
       if(ids.has(id))ids.delete(id);else ids.add(id);
-      state.assetFavorites=[...ids];writeAssetFavorites(state.assetFavorites);renderLibraryManager();
+      state.assetFavorites=[...ids];writeAssetFavorites(state.assetFavorites);renderLibraryManager();renderLibrary();
     }
 
 
@@ -26387,6 +29738,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         return `<div class="lm-card" data-kind="${escapeHtml(asset.kind || 'file')}" data-asset-id="${escapeHtml(asset.id)}" role="button" tabindex="0" title="${escapeHtml(asset.name || '未命名素材')}"><div class="lm-cover">${cover}<button type="button" class="lm-fav${fav ? ' is-fav' : ''}" data-lm-fav="${escapeHtml(asset.id)}" title="${fav ? '取消收藏' : '收藏'}">${fav ? '★' : '☆'}</button>${mineActions}</div><strong class="lm-card-name">${escapeHtml(asset.name || '未命名素材')}</strong><span class="lm-card-meta"><i>${escapeHtml(String(owner).slice(0, 1))}</i>${escapeHtml(owner)} · ${escapeHtml(asset.size || '—')}${shareAction}</span></div>`;
       }).join('') : `<div class="lm-empty">${query || kind !== 'all' || tag !== 'all' || tab !== 'all' ? '没有匹配的素材' : '素材库还是空的，先去「上传」添加'}</div>`;
       hydrateLibraryThumbs(items);
+      if (canvasReferencePicker) syncLibraryReferenceCards();
     }
     function closeLibraryTagMenu() {
       const menu = $('#libraryTagMenu');
@@ -26478,6 +29830,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         return `<div class="library-card" data-kind="${escapeHtml(asset.kind || 'file')}" data-asset-id="${escapeHtml(asset.id)}" role="button" tabindex="0" title="${escapeHtml(asset.name || '未命名素材')}"><span class="asset-thumb">${thumb}</span><button type="button" class="library-card-fav" data-library-fav="${escapeHtml(asset.id)}" title="取消收藏">★</button><strong>${escapeHtml(asset.name || '未命名素材')}</strong><small>${escapeHtml(kindName)} · ${escapeHtml(asset.size || '—')}</small></div>`;
       }).join('') : `<div class="library-empty">${query || kind !== 'all' || tag !== 'all' ? '没有匹配的素材' : '还没有收藏的素材，点「管理」去收藏'}</div>`;
       hydrateLibraryThumbs(items);
+      if (canvasReferencePicker) syncLibraryReferenceCards();
     }
     async function deleteLibraryAsset(assetId) {
       if (!assetId) return;
@@ -26610,6 +29963,14 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     });
     document.addEventListener('keydown', event => { if (event.key === 'Escape' && !$('#uploadDialog')?.hidden) closeUploadDialog(); });
     $('#librarySearchInput')?.addEventListener('input', event => { state.libraryQuery = event.target.value; renderLibrary(); });
+    for (const panel of [$('#libraryList'), $('#lmGrid')]) {
+      panel?.addEventListener('keydown', event => {
+        if (!canvasReferencePicker || !['Enter',' '].includes(event.key) || !event.target.matches('.lm-card,.library-card')) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.target.click();
+      });
+    }
     $('#libraryList')?.addEventListener('click', event => {
       const fav = event.target.closest('[data-library-fav]');
       if (fav) return toggleAssetFavorite(fav.dataset.libraryFav);
@@ -26664,7 +30025,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       const edit = event.target.closest('[data-lm-edit]');
       if (edit) return openAssetEditDialog(edit.dataset.lmEdit);
       const card = event.target.closest('.lm-card');
-      if (card) { closeLibraryManager(); insertAssetNode(card); }
+      if (card) { if (!canvasReferencePicker) closeLibraryManager(); insertAssetNode(card); }
     });
     $('#lmTagBtn')?.addEventListener('click', () => {
       const menu = $('#lmTagMenu');
@@ -26682,11 +30043,11 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     state.assetFavorites = readAssetFavorites();
     syncAssetToolbarButtons();
     applyEdgeVisibility();
-    $('#shortcutsBtn')?.addEventListener('click', () => { $('#shortcutsBackdrop')?.classList.add('open'); });
+    $('#shortcutsBtn')?.addEventListener('click', () => setShortcutDialog($('#shortcutsBackdrop'), true, $('#shortcutsBtn')));
     $('#roleLibraryBtn')?.addEventListener('click', () => openRoleLibrary());
     $('#shortcutsClose')?.addEventListener('click', closeShortcuts);
     $('#shortcutsBackdrop')?.addEventListener('pointerdown', event => { if (event.target.id === 'shortcutsBackdrop') closeShortcuts(); });
-    function closeShortcuts() { $('#shortcutsBackdrop')?.classList.remove('open'); }
+    function closeShortcuts() { setShortcutDialog($('#shortcutsBackdrop'), false, $('#shortcutsBtn')); }
     bindGroupFrames();
     bindGroupToolbar();
     bindMiniMap();
@@ -26702,7 +30063,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     function finishMarqueeSelect(event, moved) {
       const d = state.drag; state.drag = null;
       marqueeBox?.remove(); marqueeBox = null;
-      if (!moved) { clearNodeSelection(); return; }
+      if (!moved) { if (!canvasReferencePicker) clearNodeSelection(); return; }
       // 节点 getBoundingClientRect 是客户端坐标，框也必须用客户端坐标，否则漏选。
       const box = {
         l: Math.min(d.startX, event.clientX),
@@ -26714,30 +30075,31 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         const r = n.getBoundingClientRect();
         return !(r.right < box.l || r.left > box.r || r.bottom < box.t || r.top > box.b);
       });
+      if (canvasReferencePicker) {
+        pickReferenceNodes(hits.filter(node => node.offsetWidth), false);
+        return;
+      }
       hits.length ? setMultiSelection(hits) : clearNodeSelection();
     }
+    function beginCanvasPan(event) {
+      event.preventDefault();
+      event.stopPropagation();
+      state.drag = {type:'canvas', pointerId:event.pointerId, startX:event.clientX, startY:event.clientY, panX:state.panX, panY:state.panY};
+      wrap.setPointerCapture(event.pointerId);
+      wrap.classList.add('is-panning');
+    }
+    // Resolve the hand gesture before group selection, node dragging or a port can claim the pointer.
     wrap.addEventListener('pointerdown', event => {
-
-
-
-
-
-
-
-
-
-
-      if (event.target.closest('.flow-node, .canvas-toolbar, .mini-map, #deleteSelectedBtn, .group-frame, #promptDock, .asset-panel, .library-panel, #nodeQuickToolbar, #ftvTransformToolbar, #multiAngleEditor, #relightEditor, #canvasEmptyState, #filmWorkbenchBtn')) return;
+      if (state.spaceHeld && event.button === 0 && event.target.closest('.group-frame, .flow-node')) {
+        beginCanvasPan(event);
+      }
+    }, true);
+    wrap.addEventListener('pointerdown', event => {
+      if (event.target.closest('.flow-node, .canvas-toolbar, .mini-map, #deleteSelectedBtn, .group-frame, #promptDock, .canvas-ref-banner, .asset-panel, .library-panel, #nodeQuickToolbar, #ftvTransformToolbar, #multiAngleEditor, #relightEditor, #canvasEmptyState, #filmWorkbenchBtn')) return;
       if (event.button !== 0) return;
 
 
-      if (state.spaceHeld) {
-        state.drag = { type: 'canvas', startX: event.clientX, startY: event.clientY, panX: state.panX, panY: state.panY };
-        wrap.setPointerCapture?.(event.pointerId);
-        // 左键按下 = 抓住（grabbing），拖动即平移画布；抓手 grab 已由空格按下的 space-pan 类呈现
-        wrap.classList.add('is-panning');
-        return;
-      }
+      if (state.spaceHeld) return beginCanvasPan(event);
       state.drag = { type: 'marquee', startX: event.clientX, startY: event.clientY, moved: false };
       wrap.setPointerCapture?.(event.pointerId);
       marqueeBox = document.createElement('div');
@@ -26747,6 +30109,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     });
     wrap.addEventListener('pointermove', event => {
       if (state.drag?.type === 'canvas') {
+        if (state.drag.pointerId !== event.pointerId) return;
         state.panX = state.drag.panX + event.clientX - state.drag.startX;
         state.panY = state.drag.panY + event.clientY - state.drag.startY;
         updateTransform();
@@ -26757,10 +30120,20 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         positionMarquee(state.drag.startX, state.drag.startY, event.clientX, event.clientY);
       }
     });
+    function finishCanvasPan(event) {
+      if (state.drag?.type !== 'canvas' || state.drag.pointerId !== event.pointerId) return;
+      state.drag = null;
+      wrap.classList.remove('is-panning');
+      scheduleSave();
+    }
     wrap.addEventListener('pointerup', event => {
-      if (state.drag?.type === 'canvas') { state.drag = null; wrap.classList.remove('is-panning'); scheduleSave(); return; }
       if (state.drag?.type === 'marquee') finishMarqueeSelect(event, state.drag.moved);
+      else finishCanvasPan(event);
     });
+    wrap.addEventListener('lostpointercapture', event => {
+      if (event.target === wrap) finishCanvasPan(event);
+    });
+    wrap.addEventListener('pointercancel', finishCanvasPan);
 
 
     function wheelHitsScrollableNode(target) {
@@ -26774,7 +30147,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
 
     wrap.addEventListener('wheel', event => {
       // Dock 内（提示词多行、参考图列表、设置面板）滚动时滚动自身内容，不能带动画布平移。
-      if (event.target.closest('#promptDock')) return;
+      if (event.target.closest('#promptDock, #multiAngleEditor, #relightEditor')) return;
       // 卡片内部可滚动区域优先：滚它自己，而不是平移画布。
       if (wheelHitsScrollableNode(event.target)) return;
       if (event.ctrlKey || event.metaKey) { event.preventDefault(); setZoom(state.zoom * (event.deltaY > 0 ? .92 : 1.08), event); return; }
@@ -26790,28 +30163,43 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       ['4', 'image-studio', '图片生成台'], ['5', 'video-studio', '视频生成台'],
     ];
     const shortcutGroups = [
-      ['创作', [
-        ['框选节点', '左键拖拽空白处'], ['加选或减选节点', 'Alt + 点击节点'],
-        ['将选中的多个节点成组', 'Ctrl + G'], ['复制选中节点', 'Ctrl + D'],
-        ['连接节点', '依次点击输出和输入端口'],
+      ['节点与连线', [
+        ['添加节点', '双击画布空白处'], ['框选节点', '在空白处按住左键拖动'],
+        ['加选或减选单个节点', 'Alt + 点击节点'],
+        ['将多个选中节点成组', 'Ctrl + G'], ['复制选中节点', 'Ctrl + D'],
+        ['连接两个节点', '从输出端口拖到输入端口 / 依次点击两个端口'],
       ]],
       ['移动与缩放', [
-        ['抓手平移', '空格 + 左键拖拽'], ['滚动平移', '鼠标滚轮'],
-        ['缩放画布', 'Ctrl + 滚轮'], ['放大或缩小', 'Ctrl + = / Ctrl + −'],
-        ['适应全部节点', 'Ctrl + 0'], ['自动整理布局', '画布工具栏 ▦'],
+        ['平移画布（组内同样有效）', '空格 + 左键拖动'], ['滚动画布', '滚轮或触控板滑动'],
+        ['围绕指针缩放', 'Ctrl + 滚轮'], ['放大画布', 'Ctrl + ='], ['缩小画布', 'Ctrl + −'],
+        ['适配全部节点', 'Ctrl + 0'], ['自动整理布局', '画布工具栏的「自动整理布局」'],
+      ]],
+      ['画布参考', [
+        ['开始选择参考', '在图片或视频节点点击「画布参考」'],
+        ['添加或移除单个参考', '点击素材，再次点击可移除'],
+        ['批量添加参考', '点击组框或从空白处框选'],
+        ['退出并保留已选参考', 'Esc'],
       ]],
       ['编辑与生成', [
         ['撤销', 'Ctrl + Z'], ['重做', 'Ctrl + Shift + Z / Ctrl + Y'],
-        ['删除选中节点或连线', 'Backspace / Delete'], ['生成画布中的视频', 'Ctrl + Enter'],
-        ['关闭弹窗或菜单', 'Esc'],
+        ['删除选中节点或连线', 'Delete / Backspace'], ['打开预设（提示词为空时）', '/'],
+        ['提交视频生成', 'Ctrl + Enter'], ['关闭当前帮助', 'Esc'],
       ]],
       ['切换页面', viewShortcuts.map(([key, , title]) => [title, key]).concat([['显示或隐藏侧栏', 'Ctrl + B']])],
     ];
-    $('#canvasShortcutList').innerHTML = shortcutGroups.map(([title, items]) =>
-      `<section class="shortcuts-col"><h4>${escapeHtml(title)}</h4><div class="shortcuts-list">${items.map(([label, keys]) =>
-        `<div class="shortcuts-item"><span>${escapeHtml(label)}</span><span class="shortcuts-keys"><kbd>${escapeHtml(keys)}</kbd></span></div>`).join('')}</div></section>`).join('');
-    $('#helpShortcutList').innerHTML = shortcutGroups.flatMap(([, items]) => items.map(([label, keys]) =>
-      `<div><kbd>${escapeHtml(keys)}</kbd><span>${escapeHtml(label)}</span></div>`)).join('');
+    const macKeys = /Mac|iPhone|iPad/i.test(navigator.userAgentData?.platform || navigator.platform);
+    function shortcutKeycap(token) {
+      if (!/^(?:Ctrl|Alt|Shift|Enter|Delete|Backspace|Esc|空格|[A-Z0-9=−/])$/.test(token)) return escapeHtml(token);
+      const key = macKeys ? ({Ctrl:'⌘',Alt:'⌥'}[token] || token) : token;
+      return '<kbd>' + escapeHtml(key) + '</kbd>';
+    }
+    const shortcutsMarkup = shortcutGroups.map(([title, items]) =>
+      `<section class="shortcuts-col"><h4>${escapeHtml(title)}</h4><dl class="shortcuts-list">${items.map(([label, keys]) => {
+        const alternatives = keys.split(' / ').map(combo =>
+          '<span>' + combo.split(' + ').map(shortcutKeycap).join(' <i>+</i> ') + '</span>');
+        return `<div class="shortcuts-item"><dt>${escapeHtml(label)}</dt><dd class="shortcuts-keys">${alternatives.join(' <em>或</em> ')}</dd></div>`;
+      }).join('')}</dl></section>`).join('');
+    for (const list of [$('#canvasShortcutList'), $('#helpShortcutList')]) list.innerHTML = shortcutsMarkup;
 
     const isTyping = () => {
       const el = document.activeElement;
@@ -26825,8 +30213,47 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     document.addEventListener('keydown', event => {
       // 输入法组合态（中文打字中间态）不触发任何画布快捷键：数字键/撤销在打「你好2」时绝不切视图。
       if (event.isComposing || event.keyCode === 229) return;
-      if ($('#helpBackdrop.open, #shortcutsBackdrop.open')) {
-        if (event.key === 'Escape') { hideHelp(); closeShortcuts(); }
+      const shortcutDialog = $('#helpBackdrop.open, #shortcutsBackdrop.open');
+      if (shortcutDialog) {
+        if (event.key === 'Escape') { event.preventDefault(); hideHelp(); closeShortcuts(); }
+        if (event.key === 'Tab') {
+          const stops = shortcutDialog.querySelectorAll('button,[tabindex="0"]');
+          const first = stops[0], last = stops[stops.length - 1];
+          if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+          else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+        }
+        return;
+      }
+      if (event.key === 'Escape' && !event.defaultPrevented && $('.audio-spec-popover')) {
+        event.preventDefault();
+        closeAudioSpecPanel();
+        $('#audioSpecSelectBtn')?.focus({preventScroll:true});
+        return;
+      }
+      if (isDockExpanded()) {
+        if (event.defaultPrevented || $('dialog[open], .ftv-emotion-dialog-layer, .ftv-prompt-preset__layer, .pm-menu')) return;
+        const frame = dockExpandHome.frame;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          if ($('#choiceMenu:not([hidden])')) closeChoiceMenu();
+          else if ($('#audioParameterMenu')) closeAudioParameterMenu();
+          else if ($('#roleLibraryModal')) closeRoleLibrary();
+          else if ($('#dockToolMenu')) closeDockToolMenu();
+          else if ($('.script-popover')) closeScriptPopover();
+          else if ($('.image-settings-popover, .video-spec-popover')) $('.image-settings-popover, .video-spec-popover').remove();
+          else if ($('#audioAdvancedPopover:not([hidden])')) closeAudioAdvanced();
+          else if ($('#dockPanel:not([hidden])')) { setDockPanelOpen(false); $('#dockSettingsBtn')?.focus(); }
+          else setDockExpanded(false, true);
+        } else if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && frame.contains(event.target)) {
+          event.preventDefault();
+          Array.from(frame.querySelectorAll('.dock-send')).find(button => button.offsetWidth && !button.disabled)?.click();
+        } else if (event.key === 'Tab' && frame.contains(event.target)) {
+          const stops = Array.from(frame.querySelectorAll('button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), [contenteditable="true"], [tabindex="0"]')).filter(el => el.offsetWidth && !el.closest('[inert]') && !el.matches('.pm-active #promptInput'));
+          if (stops.length && document.activeElement === (event.shiftKey ? stops[0] : stops.at(-1))) {
+            event.preventDefault();
+            (event.shiftKey ? stops.at(-1) : stops[0]).focus();
+          }
+        }
         return;
       }
       const onCanvas = !wrap.classList.contains('view-hidden');
@@ -26840,9 +30267,10 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       }
       const workspaceDelete = event.target?.closest?.('[data-delete-workspace]');
       if (workspaceDelete && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); return void deleteWorkspace(workspaceDelete.dataset.deleteWorkspace); }
-      // 放大编辑态优先响应 Esc：先收起大弹层，不牵连其它浮层。
-      if (event.key === 'Escape') closeAudioAdvanced();
-      if (event.key === 'Escape' && isDockExpanded()) { event.preventDefault(); setDockExpanded(false); return; }
+      if (event.key === 'Escape') {
+        closeAudioAdvanced();
+        if ($('#dockPanel:not([hidden])')) { setDockPanelOpen(false); $('#dockSettingsBtn')?.focus(); }
+      }
       if (event.key === 'Escape') { closeLegalDocument(); closeCommunityPreview(); $('.video-lightbox-backdrop')?.remove(); $('.image-lightbox-backdrop')?.remove(); $('.asset-preview-backdrop')?.remove(); closeModal(); hideHelp(); closeShortcuts(); closeNodeMenu(); closeChoiceMenu(); closePortMenu(); closeDockToolMenu(); $('#workspacePopover')?.classList.remove('open'); $('#profileMenu')?.classList.remove('open'); }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b' && !isTyping()) { event.preventDefault(); return setSidebarHidden(!$('.app-shell')?.classList.contains('sidebar-hidden')); }
       if (!isTyping() && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
@@ -26853,7 +30281,12 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         }
       }
       if (!onCanvas) return;
-      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); generateVideo(); return; }
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+        event.preventDefault();
+        if (singleSelectedNode()?.dataset.node === 'script') return $('#generateScriptBtn')?.click();
+        generateVideo();
+        return;
+      }
 
       if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'd' && !isTyping()) { event.preventDefault(); const selected = $('.flow-node.selected'); if (selected) return void duplicateNode(selected); return; }
       if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'g' && !isTyping()) { event.preventDefault(); if (state.multiSelection && state.multiSelection.size > 1) return void createGroupFromSelection(); return; }
@@ -27110,6 +30543,11 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
 
     // 每个工具一张卡片：图标 + 三个阶段文案。新增工具只要在这里加一行。
     const AGENT_TOOL_META = {
+      list_canvas_projects: {icon:'▦',label:'查找画布',running:'正在查找项目',done:'已查询项目'},
+      get_project_context: {icon:'▤',label:'核对项目',running:'正在核对画布和工具',done:'已核对项目'},
+      open_canvas_project: {icon:'↗',label:'定位画布',running:'正在核对项目',done:'已定位画布'},
+      edit_storyboard: {icon:'▤',label:'分镜表',running:'正在处理分镜',done:'分镜表已读取或更新'},
+      manage_groups: {icon:'▦',label:'画布分组',running:'正在处理分组',done:'分组已读取或更新'},
       read_film: {icon:'▤',label:'读取当前成片',running:'正在读取时间轴',done:'已读取成片'},
       list_film_materials: {icon:'▧',label:'查找剪辑素材',running:'正在查看工作区素材',done:'素材已找到'},
       import_film_materials: {icon:'＋',label:'导入剪辑素材',running:'正在导入',done:'素材已导入'},
@@ -27121,6 +30559,10 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       publish_film_output: {icon:'▧',label:'保存成片输出',running:'正在加入工作区',done:'输出已保存'},
       read_canvas: { icon: '▤', label: '读取画布', running: '正在查看画布', done: '已读取画布' },
       list_models: { icon: '◈', label: '查看可用模型', running: '正在查询模型', done: '已查到可用模型' },
+      get_model: { icon: '◈', label: '查看模型参数', running: '正在读取参数', done: '已读取模型参数' },
+      previs_scene: {icon:'◩',label:'3D 预演场景',running:'正在处理导演台工程',done:'已处理预演场景'},
+      inspect_blender: {icon:'◈',label:'检查 Blender',running:'正在读取本机任务',done:'已查询建模任务'},
+      model_with_blender: {icon:'◈',label:'Blender 建模',running:'正在提交本地建模任务',done:'已提交建模任务'},
       create_node: { icon: '＋', label: '创建节点', running: '正在创建节点', done: '节点已创建' },
       update_node: { icon: '✎', label: '修改节点', running: '正在修改节点', done: '节点已修改' },
       delete_node: { icon: '⌫', label: '删除节点', running: '正在删除节点', done: '节点已删除' },
@@ -27128,6 +30570,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       focus_node: { icon: '⌖', label: '定位节点', running: '正在定位', done: '已定位到节点' },
       generate_text: { icon: '✦', label: '生成文案', running: '正在生成文案', done: '文案已生成' },
       generate_image: { icon: '▧', label: '生成图片', running: '正在生成图片（可能要几十秒）', done: '图片已生成' },
+      generate_audio: { icon: '♫', label: '生成音频', running: '正在提交音频任务', done: '已提交音频任务' },
       analyze_image: { icon: '◎', label: '分析图片', running: '正在分析图片', done: '图片分析完成' },
       submit_video_job: { icon: '▶', label: '提交视频任务', running: '正在提交视频任务', done: '视频任务已提交' },
       propose_plan: { icon: '☰', label: '执行计划', running: '正在拟定计划', done: '计划已产出' },
@@ -27182,7 +30625,25 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
 
 
     const AGENT_SKILL_TOKEN_RE = /\[\[技能:([^\]\n]{1,60})\]\]/g;
-    const agentSkillForToken = value => agentAllSkills().find(s=>s.id===String(value).trim()) || agentAllSkills().find(s=>s.title===String(value).trim());
+    function agentSkillForToken(value) {
+      const key = String(value).trim();
+      const skills = agentAllSkills();
+      const exact = skills.find(s => s.id === key);
+      if (exact) return exact;
+      // Older releases stored the catalog namespace in project tokens and local favorites.
+      const suffix = /^[a-z]+-([a-f0-9]{32}|use|to-treatment|blender-live-action)$/.exec(key)?.[1];
+      const prior = suffix && skills.find(s => s.details?.templateUuid === suffix ||
+        s.creationRoute && s.id === 'canvasflow-' + suffix);
+      return prior || skills.find(s => s.title === key);
+    }
+    let favoriteIdInput, favoriteIds;
+    function agentFavoriteIds() {
+      if (favoriteIdInput !== agentState.favSkills) {
+        favoriteIdInput = agentState.favSkills;
+        favoriteIds = [...new Set(favoriteIdInput.map(id => agentSkillForToken(id)?.id || id))];
+      }
+      return favoriteIds;
+    }
     const agentReferencedSkills = text => [...new Set([...String(text||'').matchAll(AGENT_SKILL_TOKEN_RE)].map(match=>agentSkillForToken(match[1])).filter(Boolean))];
     const agentPrepareSkillTokens = async text => {
       if(/\[\[技能:(community|app)-/.test(String(text)))await window.CanvasFlowCommunitySkills.sync();
@@ -27230,6 +30691,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
 
     function agentRenderEmpty() {
       agentState.cancelSkillIntake?.();
+      agentHideNotice();
       if (!agentEls.messages) return;
       agentEls.messages.innerHTML = '';
       const hero = agentEl('div', 'agent-empty agent-hero');
@@ -27845,7 +31307,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       const query = agentState.skillQuery.trim().toLowerCase();
       let items;
       if (agentState.skillTab === 'mine') items = agentState.userSkills.slice();
-      else if (agentState.skillTab === 'fav') items = agentAllSkills().filter(s => agentState.favSkills.includes(s.id));
+      else if (agentState.skillTab === 'fav') { const favorites = new Set(agentFavoriteIds()); items = agentAllSkills().filter(s => favorites.has(s.id)); }
       else items = agentAllSkills().filter(s => !s.owned);
       if (query) items = items.filter(s => `${s.title} ${s.desc} ${s.cat || ''} ${s.id}`.toLowerCase().includes(query));
       if (!items.length) {
@@ -27855,7 +31317,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         list.append(agentEl('div', 'agent-sheet-empty', empty));
       }
       for (const skill of items) {
-        const fav = agentState.favSkills.includes(skill.id);
+        const fav = agentFavoriteIds().includes(skill.id);
         const row = agentEl('div', 'agent-row');
         row.title = '点一下把提示词填进输入框';
         row.addEventListener('click', () => agentUseSkill(skill.id));
@@ -27973,7 +31435,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       if(!generationContextActive(context))return false;
       const result=await api('/api/agent/skills/'+encodeURIComponent(skill.id),{method:'DELETE',headers:context.headers,throwOnError:true});
       if(!generationContextActive(context)||!result?.deleted)return false;
-      agentState.favSkills=agentState.favSkills.filter(id=>id!==skill.id);
+      agentState.favSkills=agentFavoriteIds().filter(id=>id!==skill.id);
       try{localStorage.setItem('canvasflow-agent-skill-fav',JSON.stringify(agentState.favSkills));}catch{}
       await agentLoadUserSkills();window.dispatchEvent(new Event('canvasflow:skills-changed'));return true;
     }
@@ -28266,7 +31728,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     }
 
     function agentToggleFavSkill(id) {
-      const set = new Set(agentState.favSkills);
+      const set = new Set(agentFavoriteIds());
       if (set.has(id)) set.delete(id); else set.add(id);
       agentState.favSkills = [...set];
       try { localStorage.setItem('canvasflow-agent-skill-fav', JSON.stringify(agentState.favSkills)); } catch { /* 忽略 */ }
@@ -28416,11 +31878,8 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     }
 
     // ----- 通知条 -----
-    // 只在「出错 + 用户自己能修」时出现（模型/供应商没配好这类），右侧把人送到设置面板。
-    // 常驻的横幅没人看，所以这里不做。
-    const AGENT_NOTICE_HINT = /模型|API\s*Key|密钥|供应商|分组|未配置|没有可用|连不上/;
+    const AGENT_NOTICE_HINT = /未配置|没有可用.{0,12}模型|模型.{0,10}(?:未启用|不存在|配置不完整)|API\s*Key|密钥|HTTP\s*401/i;
 
-    // kind: 'notify' = 引导开浏览器通知（对齐参考图那条横幅）；'settings' = 模型出错，去设置
     function agentShowNotice(text, actionLabel, kind = 'settings') {
       const slot = kind === 'notify' ? 'notify' : 'error';
       if (!agentEls.notice || agentState.noticeMuted[slot]) return;
@@ -28430,6 +31889,8 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         agentEls.noticeAction.hidden = !actionLabel;
         agentEls.noticeAction.textContent = actionLabel || '';
         agentEls.noticeAction.dataset.action = actionLabel ? kind : '';
+        agentEls.noticeAction.dataset.sessionId = kind === 'continue' ? agentState.sessionId : '';
+        agentEls.noticeAction.disabled = kind === 'continue' && agentState.running;
       }
       agentEls.notice.hidden = false;
     }
@@ -28442,12 +31903,15 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       if (agentEls.notice) agentEls.notice.hidden = true;
     }
 
-    // 出错文案里命中这些关键词 → 顺带弹通知条。命中不了就只留对话里的错误气泡，
-    // 免得把「这个工具参数写错了」这种用户改不了的事也糊到脸上。
-    function agentNoticeFromError(message) {
-      const text = String(message || '');
-      if (!AGENT_NOTICE_HINT.test(text)) return;
-      agentShowNotice('AI 助手暂时连不上模型', '去设置', 'settings');
+    function agentReportError(message) {
+      const text = String(message || '出错了');
+      const legacyEof = /UNEXPECTED_EOF_WHILE_READING|EOF occurred in violation of protocol/i.test(text);
+      agentAppendSystemText(legacyEof ? '与语言模型的 TLS 连接中断，本轮未收到完整回复。' : text, true);
+      if (legacyEof || /TLS\s*(握手|连接)[^。\n]*中断/i.test(text)) {
+        if (agentState.sessionId) agentShowNotice('可以在当前对话中继续未完成的步骤。', '继续对话', 'continue');
+      } else if (AGENT_NOTICE_HINT.test(text)) {
+        agentShowNotice('请检查模型与供应商配置', '去设置', 'settings');
+      }
     }
 
 
@@ -28462,12 +31926,34 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       return typeof text === 'string' ? text.replace(/\n*<<[\s\S]*?>>\s*$/, '') : '';
     }
 
+    function textNodeCreationReference(text) {
+      // History stores the full model input. Render its reference as the same chip as a new turn.
+      const prefix = TEXT_NODE_CREATION_PROMPT + TEXT_NODE_REFERENCE_SEPARATOR;
+      if (typeof text !== 'string' || !text.startsWith(prefix)) return null;
+      try {
+        const ref = JSON.parse(text.slice(prefix.length));
+        return typeof ref?.id === 'string' && typeof ref.title === 'string' && typeof ref.text === 'string' ? ref : null;
+      } catch { return null; }
+    }
+
     function agentAppendUser(text) {
       agentClearHero();
       const row = agentEl('div', 'agent-msg agent-msg-user');
       const edit=String(text||'').match(/^更新我的 Skill「([^\n]+)」\n\n/);
-      const bubble=agentEl('div','agent-bubble',edit?'更新我的 Skill':agentVisibleText(text));
-      if(edit){const chip=agentEl('span','agent-skill-chip',edit[1]);chip.title=edit[1];bubble.append(document.createTextNode(' '),chip);}
+      const bubble=agentEl('div','agent-bubble');
+      const ref = textNodeCreationReference(text);
+      if (ref) {
+        const chip = agentEl('span', 'agent-node-reference');
+        chip.title = ref.title;
+        chip.append(agentNode(AGENT_ICON.doc), agentEl('span', '', ref.title));
+        bubble.append(chip, ' ' + TEXT_NODE_CREATION_PROMPT);
+      } else if (edit) {
+        const chip = agentEl('span', 'agent-skill-chip', edit[1]);
+        chip.title = edit[1];
+        bubble.append('更新我的 Skill ', chip);
+      } else {
+        bubble.textContent = agentVisibleText(text);
+      }
       row.append(bubble);
       agentEls.messages.append(row);
       agentCloseTextRow();
@@ -28552,13 +32038,64 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       if (!card) return;
       const meta = agentToolMeta(event.name);
       card.classList.remove('is-running');
-      card.classList.add(event.ok ? 'is-done' : 'is-error');
+      const unconfirmed = event.status === 'unconfirmed';
+      if (!unconfirmed) card.classList.add(event.ok ? 'is-done' : 'is-error');
       const phase = card.querySelector('.agent-tool-phase');
-      if (phase) phase.textContent = event.ok ? meta.done : '没有成功';
+      if (phase) phase.textContent = unconfirmed ? '结果待确认' : event.ok ? meta.done : '没有成功';
       if (event.summary) {
         let detail = card.querySelector('.agent-tool-detail');
         if (!detail) { detail = agentEl('div', 'agent-tool-detail'); card.querySelector('.agent-tool-body')?.append(detail); }
         detail.textContent = event.summary;
+      }
+      const appendDownload = (url, label, filename) => {
+        const link = agentEl('a', 'agent-tool-detail', label);
+        link.href = url;
+        link.download = filename;
+        link.addEventListener('click', async e => {
+          e.preventDefault();
+          try {
+            const response = await fetch(url, { headers:workspaceHeader() });
+            if (!response.ok) throw new Error('无法下载该工作区的文件');
+            startBrowserDownload(await response.blob(), link.download);
+          } catch (error) {
+            showToast(error.message);
+          }
+        });
+        card.querySelector('.agent-tool-body')?.append(link);
+      };
+      if (event.name === 'open_canvas_project' && event.ok && event.openProject?.id && event.openProject.id !== 'new') {
+        const target = event.openProject;
+        const button = agentEl('button','agent-tool-detail','打开画布 · '+target.name);
+        button.type = 'button';
+        button.addEventListener('click',async () => {
+          if (button.disabled) return;
+          if (agentState.running) return showToast('请在当前 Agent 回答完成后打开画布','⚠');
+          const headers = workspaceHeader();
+          if (currentWorkspaceId()!==target.workspaceId) return showToast('请先切换到此项目所属的工作区','⚠');
+          button.disabled = true;
+          const epoch = state.canvasEpoch;
+          try {
+            clearTimeout(state.saveTimer);
+            if (state.projectId && !state.projectLoadPending && await saveProject()===false) throw Error('当前画布尚未保存成功');
+            if (epoch!==state.canvasEpoch || JSON.stringify(headers)!==JSON.stringify(workspaceHeader())) return;
+            await openProject(target.id);
+            if (state.projectId===target.id && currentWorkspaceId()===target.workspaceId) agentStartNewConversation();
+          } catch(error) { showToast(error.message || '打开项目失败','×'); }
+          finally { button.disabled = false; }
+        });
+        card.querySelector('.agent-tool-body')?.append(button);
+      }
+      if (event.name === 'export_treatment' && event.ok &&
+          /^\/api\/agent\/treatment\/[^/?#]+\/[a-f0-9]{64}$/.test(event.downloadUrl || '')) {
+        appendDownload(event.downloadUrl, '下载导演提案 ZIP', 'CanvasFlow-Treatment.zip');
+      }
+      if (event.name === 'inspect_blender' && event.ok) {
+        for (const format of ['blend','glb']) {
+          const url = event.downloads?.[format];
+          if (typeof url === 'string' && /^\/api\/blender\/jobs\/blend-[a-f0-9]{32}\/download\?workspace=[\w.%-]+&format=(blend|glb)$/.test(url)) {
+            appendDownload(url, '下载 ' + format.toUpperCase(), 'CanvasFlow-Model.' + format);
+          }
+        }
       }
       agentScrollToEnd();
     }
@@ -28591,6 +32128,16 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       const card = agentEl('div', 'agent-ask');
       card.dataset.toolCallId = event.toolCallId || '';
       card.append(agentEl('div', 'agent-ask-q', event.question || ''));
+      const args = event.generationApproval?.args;
+      if (args?.modelId) {
+        const model = agentState.models?.find(item => item.id === args.modelId);
+        card.append(agentEl('div', 'agent-ask-context', `模型：${model?.name || args.modelId}`));
+      }
+      const refs = args?.referenceNodeIds || (args?.referenceImageNodeId ? [args.referenceImageNodeId] : []);
+      if (Array.isArray(refs) && refs.length) {
+        const names = refs.map(id => { const node = agentFindNode(id); return node ? nodeLabel(node) : id; });
+        card.append(agentEl('div', 'agent-ask-context', `参考：${names.join('、')}`));
+      }
       const options = Array.isArray(event.options) ? event.options : [];
       const picked = answered ? String(answered) : '';
       if (options.length) {
@@ -28691,64 +32238,227 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       return $$('.flow-node', stage).find(node => node.dataset.nodeId === nodeId) || null;
     }
 
+    // Adler-32 over UTF-8, shared with agent_production.scene_revision.
+    function directorSceneRevision(raw) {
+      let a = 1, b = 0;
+      for (const byte of new TextEncoder().encode(raw || '')) {
+        a = (a + byte) % 65521;
+        b = (b + a) % 65521;
+      }
+      return String(b * 65536 + a);
+    }
+
     function agentCanvasPayload() {
-      const nodes = $$('.flow-node', stage).map(node => ({
+      const cards = $$('.flow-node', stage);
+      const nodes = cards.map(node => ({
         id: node.dataset.nodeId,
         type: node.dataset.node,
         title: nodeLabel(node),
         copy: node.dataset.mediaPrompt ?? textNodeText(node),
+        ...(node.dataset.node === 'script' ? {shots:scriptShots(node),
+          scriptAssets:scriptAssets(node).map(({id,name,kind})=>({id,name,kind}))} : {}),
+        ...(node.dataset.groupId ? {groupId:node.dataset.groupId} : {}),
         // ★ 判定要认全三个句柄：Agent 自己生成的图刷新后只剩 previewMedia，
         //   以前这里只读 previewData → Agent 会以为那张卡是空的，转头又去重新生成一张。
         hasImage: Boolean(node.querySelector('.media-preview')?.dataset.previewData
           || node.dataset.previewData || nodeHasUsableImage(node)),
         jobStatus: node.dataset.jobStatus || '',
+        ...(node.dataset.node === 'director' ? {directorRevision:directorSceneRevision(node.dataset.directorProject)} : {}),
+        ...(node.dataset.modelId ? {modelId: node.dataset.modelId} : {}),
+        ...(node.dataset.modelName ? {modelName: node.dataset.modelName} : {}),
+        ...(node.dataset.previewAsset ? {previewAsset: node.dataset.previewAsset} : {}),
+        ...(node.dataset.audioUrl?.startsWith('/media/') ? {audioUrl: node.dataset.audioUrl} : {}),
+        ...(node.dataset.videoUrl?.startsWith('/media/') ? {videoUrl: node.dataset.videoUrl} : {}),
       }));
       const edges = (window.CanvasFlowConnections?.getEdges?.() || []).map(edge => ({ source: edge.source, target: edge.target }));
-      // 图片数据只在服务端要「看图」时才有用（analyze_image），但整包不能撑爆 8MB 请求体：
-      // 最多带 3 张、单张不超过 ~1.2MB，并且优先带上用户当前选中的那张。
+      // 已落盘的图片传短句柄；未落盘的内嵌图片控制总量，优先发送当前选中项。
       const images = {};
       const selectedId = state.activeNodeId || '';
-      const ordered = [...$$('.flow-node', stage)].sort((a, b) => {
+      const ordered = [...cards].sort((a, b) => {
         const rank = node => (node.dataset.nodeId === selectedId ? 0 : 1);
         return rank(a) - rank(b);
       });
       let count = 0;
       for (const node of ordered) {
-        if (count >= 3) break;
-        const data = node.querySelector('.media-preview')?.dataset.previewData || '';
-        if (!data.startsWith('data:image/') || data.length > 1200000) continue;
-        images[node.dataset.nodeId] = data;
-        count += 1;
+        const {previewMedia, previewData} = nodeImageHandles(node);
+        if (previewMedia.startsWith('/media/')) images[node.dataset.nodeId] = previewMedia;
+        else if (count < 3 && previewData.startsWith('data:image/') && previewData.length <= 1200000) {
+          images[node.dataset.nodeId] = previewData;
+          count += 1;
+        }
       }
-      return { projectId: state.projectIsDraft ? '' : (state.projectId || ''), nodes, edges, images };
+      const roleLibrary = characterStorage.get().map(role => ({
+        id: role.id, name: role.name, value: String(role.value || '').slice(0, 4000), tags: role.tags,
+        images: (role.images || []).slice(0, 4).map(src =>
+          roleMediaImage.test(src) || /^\/?(?:role-library|_[a-z0-9-]+_roles)\/web\/\d{3}-[1-4]\.jpg$/.test(src) ? src : ''),
+      }));
+      const groups = (state.groups || []).map(({id,name}) => ({id,name}));
+      return { projectId: state.projectIsDraft ? '' : (state.projectId || ''), nodes, edges, images, roleLibrary, groups };
+    }
+
+    function agentApplyStoryboard(effect) {
+      const node = agentFindNode(effect.nodeId);
+      if (node?.dataset.node !== 'script') return false;
+      const rows = scriptShots(node);
+      const current = new Map(rows.map(row => [row.id,row]));
+      const key = value => JSON.stringify(value, (_, item) => item && typeof item === 'object' && !Array.isArray(item)
+        ? Object.fromEntries(Object.keys(item).sort().map(k => [k,item[k]])) : item);
+      const pending = [];
+      for (const change of effect.changes) {
+        const row = current.get(change.id) || null;
+        if (key(row) === key(change.after)) continue;
+        if (key(row) !== key(change.before)) {
+          showToast('分镜已被编辑，保留了画布上的修改。请重新读取分镜。', '⚠');
+          return false;
+        }
+        pending.push(change);
+      }
+      if (!pending.length) return false;
+      const edits = new Map(pending.map(c => [c.id,c]));
+      const next = rows.flatMap(row => edits.has(row.id) ? [edits.get(row.id).after].filter(Boolean) : [row]);
+      for (const change of pending) if (!change.before && change.after) next.push(change.after);
+      if (!next.length && rows.length) return false;
+      remember();
+      setScriptShots(node,next);
+      updateScriptShotCount(node);
+      if (scriptPanelCtx?.node === node) renderScriptPanel();
+      return true;
+    }
+
+    function agentApplyGroup(effect) {
+      const groups = state.groups || [];
+      const group = groups.find(g => g.id === effect.groupId);
+      const members = Object.entries(effect.members);
+      const matches = side => {
+        const expected = effect[side];
+        if (expected ? !group || group.name !== expected.name : Boolean(group)) return false;
+        if (groupMembers(effect.groupId).some(node => !Object.hasOwn(effect.members,node.dataset.nodeId))) return false;
+        return members.every(([id,change]) => {
+          const node = agentFindNode(id);
+          return node && (node.dataset.groupId || '') === change[side];
+        });
+      };
+      if (matches('after')) return false;
+      if (!matches('before')) {
+        showToast('分组已被编辑，保留了画布上的修改。请重新读取分组。', '⚠');
+        return false;
+      }
+      remember();
+      if (!effect.after) state.groups = groups.filter(g => g.id !== effect.groupId);
+      else if (group) group.name = effect.after.name;
+      else state.groups = [...groups,{...effect.after,color:GROUP_COLORS[groups.length % GROUP_COLORS.length],collapsed:false}];
+      for (const [id,change] of members) {
+        const node = agentFindNode(id);
+        if (change.after) node.dataset.groupId = change.after;
+        else delete node.dataset.groupId;
+        node.style.display = state.groups.some(g => g.id === change.after && g.collapsed) ? 'none' : '';
+      }
+      pruneGroups();
+      if (state.activeGroupId && !state.groups.some(g => g.id === state.activeGroupId)) state.activeGroupId = null;
+      renderGroups();
+      syncNodeOverlays();
+      return true;
     }
 
     function agentApplyImageEffect(node, effect) {
       if (!effect.image) return;
       if (String(effect.image).startsWith('/media/')) {
-        setMediaNodeImageUrl(node, effect.image, effect.imageName || '', effect.assetId || '', '成片导出');
+        if (node.dataset.previewMedia === effect.image) return;
+        setMediaNodeImageUrl(node, effect.image, effect.imageName || '', effect.assetId || '', effect.modelId ? 'AI 生成' : '成片导出', Boolean(effect.modelId));
       } else {
-        setMediaNodeImage(node, effect.image, effect.imageName || '', effect.assetId || '', 'AI 生成');
+        if (nodeImageHandles(node).previewData === effect.image) return;
+        setMediaNodeImage(node, effect.image, effect.imageName || '', effect.assetId || '', 'AI 生成', Boolean(effect.modelId));
         if (String(effect.image).startsWith('data:image/')) attachMediaToImageNode(node, effect.image, effect.imageName || 'AI 生成');
       }
+    }
+
+    function agentApplyMediaEffect(node, effect) {
+      const prepared = effect.preparedGeneration;
+      if (prepared?.kind === 'audio') {
+        const mode = prepared.mode || 'speech';
+        const fields = {modelId: prepared.modelId || '', requiredAudioReferences:prepared.boundMediaSlots?.audio || 0};
+        node.dataset.audioComposer = JSON.stringify({mode, byMode:{[mode]:fields}});
+      } else if (prepared && (prepared.kind === 'image' || prepared.kind === 'video') && prepared.modelId) {
+        node.dataset.generationProfile = JSON.stringify({
+          model:effect.modelName || prepared.modelId, modelId:prepared.modelId,
+          specs:[prepared.kind === 'image' ? '1张' : '1个'], mode:prepared.videoMode || '',
+          boundMediaSlots:prepared.boundMediaSlots || {},
+        });
+      }
+      if (effect.modelId) {
+        node.dataset.modelId = effect.modelId;
+        node.dataset.modelName = effect.modelName || effect.modelId;
+      }
+      if (['image', 'audio', 'model', 'output'].includes(node.dataset.node) && typeof effect.copy === 'string') {
+        node.dataset.mediaPrompt = effect.copy;
+        delete node.dataset.mediaPromptAbsent;
+      }
+      if (effect.image && effect.modelId) node.dataset.generated = 'true';
+      agentApplyImageEffect(node, effect);
+      if (effect.video && node.dataset.videoUrl !== effect.video) setOutputVideoPreview(node, effect.video);
+      if (effect.audio && node.dataset.audioUrl !== effect.audio) {
+        const track = saveAudioToLibrary(effect.audioName || effect.title || '成片音频', effect.audio, { duration: '' });
+        if (track) applyAudioTrack(node, track);
+      }
+    }
+
+    function agentPlaceImageResult(node, refs) {
+      // 同一提示词和同一组参考图的多模型结果按行排列，保留已有节点的位置。
+      const edges = window.CanvasFlowConnections?.getEdges?.() || [];
+      const siblings = $$('.image-node', stage).filter(other => {
+        if (other === node || !other.dataset.modelId || other.dataset.modelId === node.dataset.modelId
+            || other.dataset.mediaPrompt !== node.dataset.mediaPrompt) return false;
+        const incoming = edges.filter(edge => edge.target === other.dataset.nodeId);
+        return incoming.length === refs.length && incoming.every((edge, index) => edge.source === refs[index]);
+      });
+      if (!siblings.length) { placeNewNode(node); return; }
+      const previous = nodeBlockBounds(siblings);
+      const box = { left: previous.right + 36, top: previous.top, width: node.offsetWidth || NODE_SLOT_W, height: node.offsetHeight || NODE_SLOT_H };
+      for (const obstacle of nodeBoxesInFlow([node]).sort((a, b) => a.left - b.left)) {
+        if (rectsIntersect(box, obstacle, 16)) box.left = obstacle.left + obstacle.width + 36;
+      }
+      node.style.left = `${box.left}px`;
+      node.style.top = `${box.top}px`;
+      const bounds = nodeBlockBounds([...siblings, node]);
+      const viewport = wrap.getBoundingClientRect();
+      const drawer = agentEls.drawer;
+      const freeWidth = drawer && !drawer.hidden
+        ? Math.min(viewport.width, drawer.getBoundingClientRect().left - viewport.left) : viewport.width;
+      if (freeWidth >= 200 && viewport.height >= 200) {
+        const zoom = Math.min(state.zoom || 1, (freeWidth - 40) / (bounds.right - bounds.left),
+          (viewport.height - 100) / (bounds.bottom - bounds.top));
+        animateViewport(zoom, freeWidth / 2 - (bounds.left + bounds.right) * zoom / 2,
+          viewport.height / 2 - (bounds.top + bounds.bottom) * zoom / 2);
+      } else revealBounds(bounds);
+      refreshCanvasAfterNodeMove();
+      pulseNodes([node]);
     }
 
     function agentApplyEffects(effects) {
       if (!Array.isArray(effects) || !effects.length) return 0;
       const created = [];
+      const positioned = new Set();
       let touched = false;
       for (const effect of effects) {
         if (!effect || typeof effect.op !== 'string') continue;
+        if (effect.op === 'refresh_character_library') {
+          loadGlobalRoles().catch(() => showToast('角色已保存，重新打开角色库可刷新列表', 'ⓘ'));
+          continue;
+        }
         if (effect.op === 'create_node') {
+          if (agentFindNode(effect.nodeId)) continue;
           const node = appendNode(effect.type, {
             id: effect.nodeId,
             title: effect.title || undefined,
+            titleCustom: Boolean(effect.title),
             copy: effect.copy || undefined,
           });
           if (!node) continue;
-          agentApplyImageEffect(node, effect);
-          if (effect.video) setOutputVideoPreview(node,effect.video);
-          if (effect.audio) {const track=saveAudioToLibrary(effect.audioName||effect.title||'成片音频',effect.audio,{duration:''});if(track)applyAudioTrack(node,track);}
+          agentApplyMediaEffect(node, effect);
+          if (effect.type === 'image' && effect.modelId && Array.isArray(effect.referenceNodeIds)) {
+            agentPlaceImageResult(node, effect.referenceNodeIds);
+            positioned.add(node);
+          }
           created.push(node);
           touched = true;
         } else if (effect.op === 'update_node') {
@@ -28756,10 +32466,8 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
           if (!node) continue;
           if (typeof effect.title === 'string' && effect.title) applyNodeContent(node, { title: effect.title, titleCustom: true });
           if (typeof effect.copy === 'string') applyNodeContent(node, { copy: effect.copy });
-          agentApplyImageEffect(node, effect);
+          agentApplyMediaEffect(node, effect);
           touched = true;
-          if (effect.video) setOutputVideoPreview(node,effect.video);
-          if (effect.audio) {const track=saveAudioToLibrary(effect.audioName||effect.title||'成片音频',effect.audio,{duration:''});if(track)applyAudioTrack(node,track);}
         } else if (effect.op === 'delete_node') {
           const node = agentFindNode(effect.nodeId);
           if (node && deleteNode(node, { silent: true })) touched = true;
@@ -28778,21 +32486,56 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
             window.CanvasFlowConnections?.setEdges?.(merged);
             touched = true;
           }
+        } else if (effect.op === 'edit_storyboard') {
+          if (agentApplyStoryboard(effect)) touched = true;
+        } else if (effect.op === 'manage_groups') {
+          if (agentApplyGroup(effect)) touched = true;
         } else if (effect.op === 'focus_node') {
           const node = agentFindNode(effect.nodeId);
           if (node) revealNode(node);
         } else if (effect.op === 'bind_job') {
           const node = agentFindNode(effect.nodeId);
           if (node && effect.jobId) {
+            agentApplyMediaEffect(node, effect);
+            if (node.dataset.jobId === effect.jobId && (node.dataset.generated === 'true'
+                || state.jobBindings?.some(item => item.jobId === effect.jobId))) continue;
             node.dataset.jobId = effect.jobId;
             state.jobBindings = [...(state.jobBindings || []), { jobId: effect.jobId, outputId: effect.nodeId, done: false }];
             watchPendingJobs({ silent: false });
+            touched = true;
           }
+        } else if (effect.op === 'apply_previs') {
+          const node = agentFindNode(effect.nodeId);
+          if (node?.dataset.node !== 'director' || node.dataset.directorProject === effect.project) continue;
+          if (directorSceneRevision(node.dataset.directorProject) !== effect.before) {
+            showToast('预演场景已发生更改，请让 Agent 重新读取后再编辑', 'ⓘ');
+            continue;
+          }
+          node.dataset.directorProject = effect.project;
+          node.querySelector('.director-node-preview')?.remove();
+          node.querySelector('.director-node-stage')?.classList.remove('has-preview');
+          delete node.dataset.previewMedia;
+          touched = true;
+        } else if (effect.op === 'bind_audio_job') {
+          const node = agentFindNode(effect.nodeId);
+          if (node?.dataset.node !== 'audio' || !effect.jobId || node.dataset.appliedGenerationJobId === effect.jobId) continue;
+          agentApplyMediaEffect(node, effect);
+          if (node.dataset.generationJobId !== effect.jobId) delete node.dataset.mediaReplaced;
+          node.dataset.generationJobId = effect.jobId;
+          if (node.dataset.mediaReplaced === 'true') continue;
+          if (effect.status === 'completed' && effect.audioUrl?.startsWith('/media/')) {
+            applyGeneratedAudio(node, effect, node.dataset.mediaPrompt, effect.mode);
+          } else {
+            void resumeGenerationJobs();
+          }
+          touched = true;
         }
       }
       if (created.length) {
         // 新建的卡片统一铺到视口空白处；多张按一整块处理，避免互相压住
-        placeNewNode(created.length === 1 ? created[0] : created);
+        const unplaced = created.filter(node => !positioned.has(node));
+        if (unplaced.length) placeNewNode(unplaced);
+        if (created.some(node => node.dataset.groupId)) renderGroups();
         touched = true;
       }
       if (touched) {
@@ -28867,8 +32610,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
             errorCode = String(body.error || '');
           } catch { /* 忽略非 JSON 响应 */ }
           if (!active()) return;
-          agentAppendSystemText(detail, true);
-          agentNoticeFromError(detail);
+          agentReportError(detail);
           // 反问状态跟服务端对不上了（刷新后点到旧卡片就会这样）：重新拉一次会话，
           // 让界面回到服务端的真实状态 —— 否则用户会盯着一张「已答」但什么都没发生的卡片。
           if ((errorCode === 'stale_resume' || errorCode === 'nothing_to_resume') && agentState.sessionId) {
@@ -28917,6 +32659,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     }
 
     function agentHandleEvent(event) {
+      if (event.sessionId) agentState.sessionContext = generationContext(null);
       switch (event.type) {
         case 'billing_quote':agentState.quoteView?.refresh(true);break;
         case 'session':
@@ -28955,8 +32698,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
           if (agentEls.orbDot && !agentState.open) agentEls.orbDot.hidden = false;
           break;
         case 'error':
-          agentAppendSystemText(event.message || '出错了', true);
-          agentNoticeFromError(event.message || '');
+          agentReportError(event.message);
           break;
         case 'done':
           if (event.sessionId) agentState.sessionId = event.sessionId;
@@ -29358,6 +33100,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       const context = generationContext(null);
       const requestId = agentState.sessionSelectionRequest = (agentState.sessionSelectionRequest || 0) + 1;
       state.activeAgentRun?.abort();
+      agentHideNotice();
       const result = await api(`/api/agent/sessions/${encodeURIComponent(sessionId)}`, { headers: context.headers });
       if (!generationContextActive(context) || requestId !== agentState.sessionSelectionRequest) return;
       const session = result?.session;
@@ -29368,15 +33111,19 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         return;
       }
       agentState.sessionId = session.id;
+      agentState.sessionContext = context;
+      agentState.noticeMuted.error = false;
       if (agentEls.title) agentEls.title.textContent = session.title || '新对话';
       agentRenderHistory(session.messages || [], session.pendingAsk);
-      agentSyncContextRing(session.messageCount, session.contextLimit);
+      agentSyncContextRing(session.contextUsed ?? session.messageCount, session.contextLimit);
       agentCloseSessions();
       agentRenderSessions();
     }
 
     // 把历史消息重放成界面：user 气泡 / assistant 正文 / 工具卡片（有结果就显示结果）/ 待回答的反问卡
     function agentRenderHistory(messages, pendingAsk) {
+      agentHideNotice();
+      agentState.pendingAsk = null;
       agentEls.messages.innerHTML = '';
       agentState.toolCards = new Map();
       agentCloseTextRow();
@@ -29404,18 +33151,20 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
               agentRenderPlan({ title: args.title, summary: args.summary, steps: args.steps || [] });
               continue;
             }
-            const card = agentAppendToolCard({ id: call.id, name, args });
+            agentAppendToolCard({ id: call.id, name, args });
             const raw = results.get(call.id);
             if (raw) {
-              let ok = true, summary = '';
+              let ok = true, summary = '', downloadUrl, downloads, openProject, status;
               try {
                 const parsed = JSON.parse(raw);
+                status = parsed.status;
+                downloadUrl = parsed.downloadUrl;
+                openProject = parsed.openProject;
+                downloads = parsed.downloads;
                 ok = parsed.ok !== false;
                 summary = ok ? '' : (parsed.reason || '');
               } catch { /* 保留原状 */ }
-              agentResolveToolCard({ id: call.id, name, ok, summary });
-              // 历史重放时 effects 不再重放：画布上的结果是当时就落好的，重放会重复建节点
-              card?.classList.add('is-done');
+              agentResolveToolCard({ id: call.id, name, ok, summary, status, downloadUrl, downloads, openProject });
             }
           }
         }
@@ -29426,10 +33175,13 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       if (pendingAsk && pendingAsk.toolCallId) {
         if (pendingAsk.generationApproval) agentRenderAsk({
           toolCallId:pendingAsk.toolCallId,
+          generationApproval:pendingAsk.generationApproval,
           question:'此操作会调用模型生成内容并按配置计费，是否继续？',
           options:[{key:'confirm',label:'确认生成'},{key:'cancel',label:'取消'}],allowMultiple:false
         });
         agentState.pendingAsk = { toolCallId: pendingAsk.toolCallId, name: pendingAsk.name };
+      } else if (messages.at(-1)?.role === 'tool') {
+        agentShowNotice('上次对话已保存工具结果，可继续未完成的步骤。', '继续对话', 'continue');
       }
     }
 
@@ -29450,7 +33202,13 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       // 跑的时候输入框是禁用的，引用/模式按钮跟着一起禁 —— 不然点了只会往禁用输入框里塞字
       if (agentEls.refBtn) agentEls.refBtn.disabled = running;
       if (agentEls.modeBtn) agentEls.modeBtn.disabled = running;
-      if (running) agentClosePopovers();
+      if (running) {
+        agentClosePopovers();
+        agentHideNotice();
+        agentState.noticeMuted.error = false;
+      } else if (agentEls.noticeAction?.dataset.action === 'continue') {
+        agentEls.noticeAction.disabled = false;
+      }
       agentSyncAskButtons();
     }
 
@@ -29491,9 +33249,13 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       agentEls.input.style.height = '';
       agentRenderHighlight();
       agentSyncSendState();   // 清空输入后发送键回到灰态
+      agentSendMessage(text, agentVisibleSkillNames(raw));
+    }
+
+    function agentSendMessage(text, visibleText) {
       agentState.cancelSkillIntake?.();
       agentClosePopovers();
-      agentAppendUser(agentVisibleSkillNames(raw));
+      agentAppendUser(visibleText);
       agentSetRunning(true);
       if (agentState.filmContext && window.CanvasFlowFilm?.externalSelected()) {
         state.activeAgentRun={abort:()=>void window.CanvasFlowFilm.stopExternal()};
@@ -29501,7 +33263,9 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
           .catch(error=>agentAppendSystemText(error.message||'外部 Agent 运行失败',true)).finally(()=>agentSetRunning(false));
         return;
       }
-      void agentRequest(agentPayload({ message: text }));
+      const sessionId = agentState.sessionContext && generationContextActive(agentState.sessionContext)
+        ? agentState.sessionId : undefined;
+      void agentRequest(agentPayload({ message: text, sessionId }));
     }
 
     function agentToggle(open) {
@@ -29618,6 +33382,23 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       });
       agentEls.noticeAction?.addEventListener('click', () => {
         const kind = agentEls.noticeAction?.dataset.action || '';
+        if (kind === 'continue') {
+          if (agentState.running || agentState.pendingAsk || !agentState.sessionId
+              || agentEls.noticeAction.dataset.sessionId !== agentState.sessionId
+              || !agentState.sessionContext || !generationContextActive(agentState.sessionContext)) return;
+          if (agentState.filmContext && window.CanvasFlowFilm?.externalSelected()) {
+            showToast('请切回内置 AI 助手继续这段对话', 'ⓘ');
+            return;
+          }
+          if (agentEls.input.value.trim()) {
+            agentEls.input.focus();
+            showToast('可发送输入框中的内容继续此对话', 'ⓘ');
+            return;
+          }
+          agentEls.input.value = '沿用本次对话的计划和工具结果，继续未完成的步骤。已有生成任务请先核对状态。';
+          agentSubmit();
+          return;
+        }
         if (kind === 'notify') {
           // 开了就收掉横幅；被拒的话 agentToggleNotify 自己会 toast 说明
           agentToggleNotify(true).then(() => { if (agentState.notifyOn) agentHideNotice(); });

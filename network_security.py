@@ -4,7 +4,9 @@ from urllib import request, error
 from contextvars import ContextVar
 from contextlib import contextmanager
 import ipaddress
+import time
 import socket
+import ssl
 import http.client
 
 _network_access = ContextVar('canvasflow_network_access', default=None)
@@ -59,14 +61,83 @@ def check_connected_peer(connection,url):
         connection.close();raise error.URLError('拒绝连接未经授权的本机或局域网地址')
 
 
+class LoopbackConnectTimeout(ConnectionError):
+    """The TCP handshake timed out before the HTTP request was written."""
+
+
+def provider_socket(address, timeout, source_address):
+    host, _ = address
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host.rstrip('.').lower() == 'localhost'
+    if not loopback or not isinstance(timeout, (float, int)) or timeout <= 0:
+        return socket.create_connection(address, timeout, source_address)
+
+    # Local TCP connects normally complete immediately. A stalled first socket
+    # gets a short budget, leaving time for a fresh socket before any HTTP write.
+    deadline = time.monotonic() + timeout
+    connect_timeout = min(2.0, timeout / 2)
+    for attempt in range(2):
+        try:
+            sock = socket.create_connection(address, connect_timeout, source_address)
+        except OSError as exc:
+            if not isinstance(exc, TimeoutError) and getattr(exc, 'winerror', None) != 10060:
+                raise
+            connect_timeout = deadline - time.monotonic()
+            if attempt or connect_timeout <= 0:
+                raise LoopbackConnectTimeout('本机模型服务连接超时，本轮请求尚未发送。') from exc
+        else:
+            sock.settimeout(timeout)
+            return sock
+
+
 class CheckedHTTPConnection(http.client.HTTPConnection):
-    def __init__(self,host,*,url,via_proxy=False,**options):super().__init__(host,**options);self.url=url;self.via_proxy=via_proxy
+    def __init__(self, host, *, url, via_proxy=False, **options):
+        super().__init__(host, **options)
+        self.url = url
+        self.via_proxy = via_proxy
+        self._create_connection = provider_socket
+
     def connect(self):super().connect();check_connected_peer(self,self.url)
+
+
+def is_tls_eof(exc):
+    if isinstance(exc, error.URLError):
+        exc = exc.reason
+    return isinstance(exc, ssl.SSLEOFError) or (
+        isinstance(exc, ssl.SSLError) and getattr(exc, 'reason', '') == 'UNEXPECTED_EOF_WHILE_READING'
+    )
+
+
+class TLSHandshakeEOF(ConnectionError):
+    pass
 
 
 class CheckedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self,host,*,url,via_proxy=False,**options):super().__init__(host,**options);self.url=url;self.via_proxy=via_proxy
-    def connect(self):super().connect();check_connected_peer(self,self.url)
+    def __init__(self, host, *, url, via_proxy=False, **options):
+        super().__init__(host, **options)
+        self.url = url
+        self.via_proxy = via_proxy
+        self._create_connection = provider_socket
+
+    def connect(self):
+        # http.client calls connect before sending origin request headers or body.
+        # Retrying here rebuilds the same tunnel/TLS session without replaying a POST.
+        for attempt in range(2):
+            try:
+                super().connect()
+                break
+            except ssl.SSLError as exc:
+                if not is_tls_eof(exc):
+                    raise
+                # close() on the HTTPConnection itself would reset its pending-request state.
+                if self.sock is not None:
+                    self.sock.close()
+                    self.sock = None
+                if attempt == 1:
+                    raise TLSHandshakeEOF('TLS 握手连续两次中断，本轮请求尚未发送。') from exc
+        check_connected_peer(self, self.url)
 
 
 class CheckedHTTPHandler(request.HTTPHandler):

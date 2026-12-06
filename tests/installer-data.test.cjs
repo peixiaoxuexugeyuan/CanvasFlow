@@ -62,7 +62,7 @@ test('production NSIS cannot enter legacy uninstall through the UAC branch that 
   assert.doesNotMatch(hooks,/UAC_IsInnerInstance/);
   assert.match(hooks,/!ifndef CANVASFLOW_HAS_UPGRADE_PREFLIGHT\s+!error/);
   const prepare=hooks.match(/!macro customCheckAppRunning\b([\s\S]*?)!macroend/)[1];
-  assert.match(prepare,/-Mode Prepare\b/);
+  assert.match(prepare,/canvasflow-7za\.exe" i -bso0[\s\S]*?-Mode Prepare\b/);
   assert.match(prepare,/\$\{If\} \$R0 != 0[\s\S]*?SetErrorLevel 2\s+Quit/);
 });
 
@@ -157,3 +157,34 @@ test('configured internal data and desktop config override an old package owners
   assert.match(ini,/count=2\r?\n/);
   assert.match(ini,/path\d=resources\\runtime/);
 });
+
+test('two successful updates release only the current backup and preserve recovered user data', {skip:process.platform!=='win32'}, t => {
+  const f=fixture(t); oldFiles(f);
+  const earlier=f.old+'.CanvasFlow-upgrade-backup-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  write(earlier,'files/original.txt','historical');
+  const custom='userdata/project.json';
+  for (let run=1; run<=2; run++) {
+    const current={...f,state:path.join(f.root,'state-'+run+'.json')};
+    write(f.old,custom,'project '+run);
+    ok(prepare(current));
+    const record=JSON.parse(fs.readFileSync(current.state)).installations[0];
+    fs.unlinkSync(path.join(f.old,custom));
+    ok(runHelper(current,'Restore',['-InstallDirectory',f.old,'-CleanupAfterRestore']));
+    assert.equal(fs.readFileSync(path.join(f.old,custom),'utf8'),'project '+run);
+    assert.equal(fs.existsSync(record.backup),false);
+    assert.deepEqual(fs.readdirSync(f.root).filter(name=>name.includes('.CanvasFlow-upgrade-backup-')), [path.basename(earlier)]);
+    assert.equal(fs.readFileSync(path.join(earlier,'files/original.txt'),'utf8'),'historical');
+  }
+});
+
+test('successful restore keeps a recovery folder that has acquired additional user files', {skip:process.platform!=='win32'}, t => {
+  const f=fixture(t); oldFiles(f);
+  write(f.old,'saved.txt','saved');
+  ok(prepare(f));
+  const backup=JSON.parse(fs.readFileSync(f.state)).installations[0].backup;
+  write(backup,'files/added.txt','keep this too');
+  ok(runHelper(f,'Restore',['-InstallDirectory',f.old,'-CleanupAfterRestore']));
+  assert.equal(fs.readFileSync(path.join(backup,'files/added.txt'),'utf8'),'keep this too');
+  assert.equal(fs.readFileSync(path.join(backup,'files/saved.txt'),'utf8'),'saved');
+});
+

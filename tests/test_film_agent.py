@@ -8,6 +8,15 @@ import test_security_audit as fixture
 
 
 class FilmAgentToolsTests(unittest.TestCase):
+    def test_media_rejects_misplaced_or_empty_reference_lists_before_dispatch(self):
+        callback = Mock()
+        for args in ({'action':'generate','verb':'image','srcs':['assets/ref.png']},
+                     {'action':'translate','language':'en','srcs':['assets/a.wav']},
+                     {'action':'transcribe','srcs':[]}):
+            with self.assertRaisesRegex(agent.ToolError, 'srcs'):
+                agent.execute_tool('generate_film_media', args, {'film_call':callback})
+        callback.assert_not_called()
+
     def test_media_generation_waits_for_approval_and_script_mode_cannot_call_it(self):
         callback=Mock()
         def chat(messages,tools):

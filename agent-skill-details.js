@@ -1,4 +1,4 @@
-/* Public LibTV Skill detail snapshot. Contents are data, not executable code. */
+/* Public Skill detail snapshot. Contents are data, not executable code. */
 window.CanvasFlowSkillDetails = {
   "cover-1": {
     "templateUuid": "8a9e8bac7b0146f3a770749838f94495",
@@ -9,13 +9,13 @@ window.CanvasFlowSkillDetails = {
     "inputType": "导入爆款视频和替换的内容",
     "outputContent": "同款视频",
     "ownerName": "江户川阿伟",
-    "ownerAvatar": "https://libtv-res.liblib.art/upload-images/ae93620a110f4bebbf8932e6a045ec4d/2dc2380394e49fc504a133480c6bc7f06e9d16bf.png",
+    "ownerAvatar": "https://video.zzzapi.xyz/catalog-media/upload-images/ae93620a110f4bebbf8932e6a045ec4d/2dc2380394e49fc504a133480c6bc7f06e9d16bf.png",
     "primarySkillFilePath": "",
     "files": [],
     "examples": [
-      "https://libtv-res.liblib.art/upload-images/3fdf06a4c10a4f96b98f779e197578c8/2e2f6a50d105edbba2891cbb526905809be5a020.mp4",
-      "https://libtv-res.liblib.art/upload-images/3fdf06a4c10a4f96b98f779e197578c8/72cd2c981ac75f6ebe763743ca6047b9b51dd4be.mp4",
-      "https://libtv-res.liblib.art/upload-images/3fdf06a4c10a4f96b98f779e197578c8/77225ff499f1ffefa92d778ffa86bad4b8ff0325.mp4"
+      "https://video.zzzapi.xyz/catalog-media/upload-images/3fdf06a4c10a4f96b98f779e197578c8/2e2f6a50d105edbba2891cbb526905809be5a020.mp4",
+      "https://video.zzzapi.xyz/catalog-media/upload-images/3fdf06a4c10a4f96b98f779e197578c8/72cd2c981ac75f6ebe763743ca6047b9b51dd4be.mp4",
+      "https://video.zzzapi.xyz/catalog-media/upload-images/3fdf06a4c10a4f96b98f779e197578c8/77225ff499f1ffefa92d778ffa86bad4b8ff0325.mp4"
     ],
     "sourceUrl": "https://www.liblib.tv/skill",
     "capturedAt": "2026-11-13"
@@ -51,7 +51,7 @@ window.CanvasFlowSkillDetails = {
     "primarySkillFilePath": "",
     "files": [],
     "examples": [
-      "https://libtv-res.liblib.art/upload-images/ae93620a110f4bebbf8932e6a045ec4d/fb643a0b6725b6fd5a3592fb05c0d3d47dd89624.mp4"
+      "https://video.zzzapi.xyz/catalog-media/upload-images/ae93620a110f4bebbf8932e6a045ec4d/fb643a0b6725b6fd5a3592fb05c0d3d47dd89624.mp4"
     ],
     "sourceUrl": "https://www.liblib.tv/skill",
     "capturedAt": "2026-11-13"
@@ -69,10 +69,10 @@ window.CanvasFlowSkillDetails = {
     "primarySkillFilePath": "",
     "files": [],
     "examples": [
-      "https://libtv-res.liblib.art/upload-images/9d8925c591a643bbad8ca8cfbb87922c/557e9b80642bface4f498697a3e2d2894feac74d.png",
-      "https://libtv-res.liblib.art/upload-images/9d8925c591a643bbad8ca8cfbb87922c/f0c955c21091570b71a321d5d6160eb185ba25c7.png",
-      "https://libtv-res.liblib.art/upload-images/9d8925c591a643bbad8ca8cfbb87922c/b9f078a421893a4e2c8871f4e21d9a3835998d3e.png",
-      "https://libtv-res.liblib.art/upload-images/9d8925c591a643bbad8ca8cfbb87922c/7d18f7a21f6622166d519833114cded5fef294c8.png"
+      "https://video.zzzapi.xyz/catalog-media/upload-images/9d8925c591a643bbad8ca8cfbb87922c/557e9b80642bface4f498697a3e2d2894feac74d.png",
+      "https://video.zzzapi.xyz/catalog-media/upload-images/9d8925c591a643bbad8ca8cfbb87922c/f0c955c21091570b71a321d5d6160eb185ba25c7.png",
+      "https://video.zzzapi.xyz/catalog-media/upload-images/9d8925c591a643bbad8ca8cfbb87922c/b9f078a421893a4e2c8871f4e21d9a3835998d3e.png",
+      "https://video.zzzapi.xyz/catalog-media/upload-images/9d8925c591a643bbad8ca8cfbb87922c/7d18f7a21f6622166d519833114cded5fef294c8.png"
     ],
     "sourceUrl": "https://www.liblib.tv/skill",
     "capturedAt": "2026-11-13"
@@ -86,7 +86,7 @@ window.CanvasFlowSkillDetails = {
     "inputType": "精细控制角色面部表情与情绪转换——中文情绪→微表情动作库(悲伤/震惊/愤怒克制/羞怯/爱意克制等)、长镜头表情演化时间线、FAC",
     "outputContent": "视频文件",
     "ownerName": "像素炼金师",
-    "ownerAvatar": "https://libtv-res.liblib.art/upload-images/ae93620a110f4bebbf8932e6a045ec4d/124b3f177b8f46e9ee291b9caef60ac4022eed0a.jpg",
+    "ownerAvatar": "https://video.zzzapi.xyz/catalog-media/upload-images/ae93620a110f4bebbf8932e6a045ec4d/124b3f177b8f46e9ee291b9caef60ac4022eed0a.jpg",
     "primarySkillFilePath": "",
     "files": [],
     "examples": [],
@@ -106,7 +106,7 @@ window.CanvasFlowSkillDetails = {
     "primarySkillFilePath": "",
     "files": [],
     "examples": [
-      "https://libtv-res.liblib.art/upload-images/ae93620a110f4bebbf8932e6a045ec4d/f8b828c2bd3772dab25d612dfbfaaf142db35a81.mp4"
+      "https://video.zzzapi.xyz/catalog-media/upload-images/ae93620a110f4bebbf8932e6a045ec4d/f8b828c2bd3772dab25d612dfbfaaf142db35a81.mp4"
     ],
     "sourceUrl": "https://www.liblib.tv/skill",
     "capturedAt": "2026-11-13"
@@ -143,7 +143,7 @@ window.CanvasFlowSkillDetails = {
       }
     ],
     "examples": [
-      "https://libtv-res.liblib.art/upload-images/cca409ade58949f1ac4e6dae6d804d3d/703c2045c5cc751dfa85950c94068c8cff57dc1e.mp4"
+      "https://video.zzzapi.xyz/catalog-media/upload-images/cca409ade58949f1ac4e6dae6d804d3d/703c2045c5cc751dfa85950c94068c8cff57dc1e.mp4"
     ],
     "sourceUrl": "https://www.liblib.tv/skill",
     "capturedAt": "2026-11-13"
@@ -157,14 +157,14 @@ window.CanvasFlowSkillDetails = {
     "inputType": "输入剧本、人物表、角色描述",
     "outputContent": "高质量面部特写图、全身图、表情九宫格、人物三视图",
     "ownerName": "苏打绿豆",
-    "ownerAvatar": "https://libtv-res.liblib.art/upload-images/ae93620a110f4bebbf8932e6a045ec4d/60dad1892347bc2061f9276947dbbc4b0a1f4ac0.png",
+    "ownerAvatar": "https://video.zzzapi.xyz/catalog-media/upload-images/ae93620a110f4bebbf8932e6a045ec4d/60dad1892347bc2061f9276947dbbc4b0a1f4ac0.png",
     "primarySkillFilePath": "",
     "files": [],
     "examples": [
-      "https://libtv-res.liblib.art/upload-images/ad7396f8e0a5497ab352f403f290c82f/4a46c7df4214493b101c64790864ca5f5ab7911d.png",
-      "https://libtv-res.liblib.art/upload-images/ad7396f8e0a5497ab352f403f290c82f/3e1e44cd6c5925bfb2ded1578e8bfeb6f743ccb6.png",
-      "https://libtv-res.liblib.art/upload-images/ad7396f8e0a5497ab352f403f290c82f/bb976228244984f6ce9aae085c81ef2f0c90fa31.png",
-      "https://libtv-res.liblib.art/upload-images/ad7396f8e0a5497ab352f403f290c82f/b924d0697cf69def044342f98be4e882bf68564d.png"
+      "https://video.zzzapi.xyz/catalog-media/upload-images/ad7396f8e0a5497ab352f403f290c82f/4a46c7df4214493b101c64790864ca5f5ab7911d.png",
+      "https://video.zzzapi.xyz/catalog-media/upload-images/ad7396f8e0a5497ab352f403f290c82f/3e1e44cd6c5925bfb2ded1578e8bfeb6f743ccb6.png",
+      "https://video.zzzapi.xyz/catalog-media/upload-images/ad7396f8e0a5497ab352f403f290c82f/bb976228244984f6ce9aae085c81ef2f0c90fa31.png",
+      "https://video.zzzapi.xyz/catalog-media/upload-images/ad7396f8e0a5497ab352f403f290c82f/b924d0697cf69def044342f98be4e882bf68564d.png"
     ],
     "sourceUrl": "https://www.liblib.tv/skill",
     "capturedAt": "2026-11-13"
@@ -182,8 +182,8 @@ window.CanvasFlowSkillDetails = {
     "primarySkillFilePath": "",
     "files": [],
     "examples": [
-      "https://libtv-res.liblib.art/upload-images/588cc5e197c24e928ad033c0b70d0d09/0a3acd8a71daa178cec363a16c1c7ca8e8a05d95.png",
-      "https://libtv-res.liblib.art/upload-images/588cc5e197c24e928ad033c0b70d0d09/2bcdd485b20a4189970cb1d8351ce3da229ccd66.png"
+      "https://video.zzzapi.xyz/catalog-media/upload-images/588cc5e197c24e928ad033c0b70d0d09/0a3acd8a71daa178cec363a16c1c7ca8e8a05d95.png",
+      "https://video.zzzapi.xyz/catalog-media/upload-images/588cc5e197c24e928ad033c0b70d0d09/2bcdd485b20a4189970cb1d8351ce3da229ccd66.png"
     ],
     "sourceUrl": "https://www.liblib.tv/skill",
     "capturedAt": "2026-11-13"
@@ -214,7 +214,7 @@ window.CanvasFlowSkillDetails = {
       }
     ],
     "examples": [
-      "https://libtv-res.liblib.art/upload-images/a2d8eb2fd4984b249b57a71943ff8aee/8d1d374ada19694c91b7bcd1e5151aeee120376a.png"
+      "https://video.zzzapi.xyz/catalog-media/upload-images/a2d8eb2fd4984b249b57a71943ff8aee/8d1d374ada19694c91b7bcd1e5151aeee120376a.png"
     ],
     "sourceUrl": "https://www.liblib.tv/skill",
     "capturedAt": "2026-11-13"
@@ -232,7 +232,7 @@ window.CanvasFlowSkillDetails = {
     "primarySkillFilePath": "",
     "files": [],
     "examples": [
-      "https://libtv-res.liblib.art/upload-images/b64ed659cc764b0595b151bf49d5b868/b7f3b41aedc033bb01005baa8ef22ea9419d84cc.mp4"
+      "https://video.zzzapi.xyz/catalog-media/upload-images/b64ed659cc764b0595b151bf49d5b868/b7f3b41aedc033bb01005baa8ef22ea9419d84cc.mp4"
     ],
     "sourceUrl": "https://www.liblib.tv/skill",
     "capturedAt": "2026-11-13"
@@ -250,8 +250,8 @@ window.CanvasFlowSkillDetails = {
     "primarySkillFilePath": "",
     "files": [],
     "examples": [
-      "https://libtv-res.liblib.art/upload-images/0bfcda928d704e8da3d20977029a31b8/8a9978939d3e8e2c9359bfaacde83389c68fd5c9.png",
-      "https://libtv-res.liblib.art/upload-images/0bfcda928d704e8da3d20977029a31b8/517f117b2391302d9bf72c84e7cbc0feab964781.png"
+      "https://video.zzzapi.xyz/catalog-media/upload-images/0bfcda928d704e8da3d20977029a31b8/8a9978939d3e8e2c9359bfaacde83389c68fd5c9.png",
+      "https://video.zzzapi.xyz/catalog-media/upload-images/0bfcda928d704e8da3d20977029a31b8/517f117b2391302d9bf72c84e7cbc0feab964781.png"
     ],
     "sourceUrl": "https://www.liblib.tv/skill",
     "capturedAt": "2026-11-13"
@@ -269,7 +269,7 @@ window.CanvasFlowSkillDetails = {
     "primarySkillFilePath": "",
     "files": [],
     "examples": [
-      "https://libtv-res.liblib.art/upload-images/020b92eb952140af9a99e594358a115b/fc828bf5183200caac2d3403d9b599c6185be567.mp4"
+      "https://video.zzzapi.xyz/catalog-media/upload-images/020b92eb952140af9a99e594358a115b/fc828bf5183200caac2d3403d9b599c6185be567.mp4"
     ],
     "sourceUrl": "https://www.liblib.tv/skill",
     "capturedAt": "2026-11-13"

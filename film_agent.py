@@ -36,7 +36,7 @@ FILM_TOOL_SCHEMAS += [
     fn('publish_film_output','把本次成片输出/工程媒体登记到当前工作区素材，并可返回画布节点。token 必须来自 film_author 的 outputs/asset_output。不会发布到互联网。',
        {'token':{'type':'string'},'addToCanvas':{'type':'boolean'}},('token',)),
     fn('generate_film_media','使用 CanvasFlow 已配置的模型在成片工程内生成图片、视频、配音、音乐、音效，或转写/翻译字幕。会按供应商计费，先征得用户确认。先读 media 技能了解 options，用 film_author services 查询模型能力、voices 查询音色；遮罩/标注需搭配参考图，视频参考需模型支持上传。使用明确模型ID，不猜音色或切换模型。',
-       {'action':{'type':'string','enum':['generate','transcribe','translate']},'verb':{'type':'string','enum':['image','video','tts','music','sfx','asr']},'model':{'type':'string'},'options':{'type':'object'},'language':{'type':'string'},'srcs':{'type':'array','items':{'type':'string'}}},('action',)),
+       {'action':{'type':'string','enum':['generate','transcribe','translate']},'verb':{'type':'string','enum':['image','video','tts','music','sfx','asr']},'model':{'type':'string'},'options':{'type':'object','description':'生成参数。图片参考放入 ref（工程内图片路径数组），视频图片参考使用 input-reference。各备选使用独立 out 文件名。'},'language':{'type':'string'},'srcs':{'type':'array','items':{'type':'string'},'minItems':1,'description':'仅在 transcribe 时限制要转写的时间线素材；省略处理待转写素材。'}},('action',)),
 ]
 FILM_TOOL_NAMES = {item['function']['name'] for item in FILM_TOOL_SCHEMAS}
 FILM_DIRECTIVE = '''当前用户正在成片工作台，右侧对话与左侧 OpenFilm 是同一个成片工程。
@@ -57,6 +57,12 @@ def execute_film(name, args, ctx):
     if not schema: raise ValueError('未识别的成片工具')
     allowed = schema['parameters']['properties'].get('action', {}).get('enum')
     if allowed and args.get('action') not in allowed: raise ValueError('此工具不允许执行该操作')
+    if name == 'generate_film_media' and 'srcs' in args:
+        if args['action'] != 'transcribe':
+            raise ValueError('srcs 仅用于转写字幕。图片参考使用 options.ref，视频参考使用 options["input-reference"]')
+        srcs = args['srcs']
+        if not isinstance(srcs, list) or not srcs or not all(isinstance(src, str) and src.strip() for src in srcs):
+            raise ValueError('srcs 需要至少一个有效的工程素材路径')
     result = callback(name,args)
     if not isinstance(result,dict): raise ValueError('成片工具返回格式无效')
     result.setdefault('ok', True)

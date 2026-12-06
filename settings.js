@@ -136,16 +136,14 @@
     // ★ 统一媒体端点：有些平台把生图 / 生视频 / 音频收敛到**同一个** `POST /v1/media/generate`。
     //   音频模型选它 —— 这类平台**没有** `/v1/audio/*`（实测 api.lk888.ai），
     //   音乐生成模型（suno-v4.5 等）只从 media/generate 收，走 audio/speech 是路由级 404。
-    { value: 'media-generate', label: '统一媒体端点（media/generate）' },
-    { value: 'zhongheng-video', label: '特惠1 · 纵横视频接口' },
-    { value: 'sanyuan-video', label: '特惠2 · 视频工作流接口' }
+    { value: 'media-generate', label: '统一媒体端点（media/generate）' }
   ];
 
 
   function requestProfileOptionsFor(kind) {
     const allowed = new Set(['auto']);
     if (kind === 't2i') allowed.add('chat-image');
-    if (kind === 'video') { allowed.add('async-video-task'); allowed.add('media-generate'); allowed.add('zhongheng-video'); allowed.add('sanyuan-video'); }
+    if (kind === 'video') { allowed.add('async-video-task'); allowed.add('media-generate'); }
     if (kind === 'tts') {
       allowed.add('openai-audio-speech');
       allowed.add('openai-audio-generation');
@@ -384,10 +382,11 @@
     { id: 'mainProviders', label: '供应商设置', roles: ['admin'], icon: '<path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/>' },
     { id: 'providers', label: '供应商设置', roles: ['admin', 'vip'], icon: '<rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/>' },
     { id: 'previsModels', label: '预演台模型设置', roles: null, icon: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9 5 3-5 3Z"/>' },
-    // 模型管理：画布所有选项面板的「登记表」都在这儿维护（音频规格 / 视频规格 / 摄像机库）。
+    // 模型管理维护音频、视频和图片规格。
     // ★ 全局一套、只有管理员 —— 它决定**所有人**看到的面板长什么样，VIP 也不能改。
     { id: 'modelRegistry', label: '模型管理', roles: ['admin'], icon: '<path d="M4 6.5h9M17.5 6.5H20M4 12h4M12.5 12H20M4 17.5h11M19.5 17.5H20"/><circle cx="15" cy="6.5" r="2.2"/><circle cx="10" cy="12" r="2.2"/><circle cx="17" cy="17.5" r="2.2"/>' },
     { id: 'reversePrompt', label: '提示词反推模型配置', roles: null, icon: '<path d="M20 11V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h4"/><circle cx="8" cy="8" r="1.5"/><path d="m3 15 4-4 4 4m5 1-3 3 3 3m-3-3h6a2 2 0 0 0 2-2v-3"/>' },
+    { id: 'shotBreakdown', label: '逐帧拉片模型配置', roles: null, icon: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16m10-16v16M3 9h4m10 0h4M3 15h4m10 0h4"/>' },
     { id: 'mediaKit', label: '深度动作捕捉', roles: null, icon: '<path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3"/><path d="m7 14 5-7 5 7-5 3z"/>' },
     // 模型定价（r884，用户需求）：**位置由用户指定** —— 「模型管理下面、提示词编辑上面」。
     // 与「模型管理」同一条纪律：全局一套、只有管理员（它决定**所有人**被扣多少积分）。
@@ -517,6 +516,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     else if (activeTab === 'prompts') renderPromptsPane(pane);
     else if (activeTab === 'modelRegistry') renderModelRegistryPane(pane);
     else if (activeTab === 'reversePrompt') renderReversePromptPane(pane);
+    else if (activeTab === 'shotBreakdown') renderShotBreakdownPane(pane);
     else if (activeTab === 'mediaKit') renderMediaKitPane(pane);
     else if (activeTab === 'pricing') renderPricingPane(pane);
     else renderGeneralPane(pane);
@@ -597,55 +597,202 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     }
   }
 
-  async function renderMediaKitPane(pane) {
+  async function renderShotBreakdownPane(pane) {
     pane.innerHTML = `<div class="settings-pane-head"><div>
-      <h2 class="settings-pane-title">深度动作捕捉</h2>
-      <p class="settings-pane-sub">配置火山引擎 AI MediaKit 凭据，供画布的视频节点提取深度视频。</p>
+      <h2 class="settings-pane-title">逐帧拉片模型配置</h2>
+      <p class="settings-pane-sub">本机当前浏览器中的所有项目都会使用此模型分析视频的分镜、动态和音乐。</p>
       </div></div>
-      <form class="settings-mediakit" aria-label="MediaKit 凭据">
-        <label class="settings-label" for="settingsMediaKitKey">MediaKit API Key</label>
-        <input id="settingsMediaKitKey" type="password" required disabled maxlength="4096" placeholder="输入火山引擎 AI MediaKit 密钥" autocomplete="off" spellcheck="false">
-        <p class="settings-hint" role="status">正在读取配置…</p>
-        <button class="settings-add-btn" type="submit" disabled>保存密钥</button>
+      <form class="settings-reverse" aria-label="逐帧拉片模型配置">
+        <div><label class="settings-label" for="shotBreakdownModel">拉片分析模型</label>
+          <select id="shotBreakdownModel" disabled aria-describedby="shotBreakdownHelp"><option>正在读取模型…</option></select>
+          <p class="settings-hint" id="shotBreakdownHelp">仅列出已启用且支持整段视频理解的模型。</p></div>
+        <div class="settings-reverse-save"><button class="settings-add-btn" type="submit" disabled>保存配置</button>
+          <span class="settings-hint" role="status"></span></div>
       </form>`;
     const form = pane.querySelector('form');
-    const field = form.querySelector('input');
+    const select = form.querySelector('select');
     const save = form.querySelector('button');
     const status = form.querySelector('[role=status]');
-    const endpoint = '/api/media-tools/depth/settings';
-    function showConfigured(configured) {
-      status.textContent = configured ? '已配置 MediaKit 凭据' : '尚未配置 MediaKit 凭据';
-      field.placeholder = configured ? '输入新密钥可替换现有密钥' : '输入火山引擎 AI MediaKit 密钥';
-    }
     try {
-      const result = await deps.api(endpoint, {throwOnError:true});
-      if (typeof result?.configured !== 'boolean') throw new Error('请通过本地服务打开项目');
-      showConfigured(result.configured);
-    } catch (error) {
-      status.textContent = '读取配置失败：' + error.message;
-    }
-    if (!form.isConnected) return;
-    field.disabled = false;
-    function updateSave() { save.disabled = !field.value.trim() || field.disabled; }
-    updateSave();
-    field.addEventListener('input', updateSave);
-    form.addEventListener('submit', async event => {
-      event.preventDefault();
-      if (save.disabled) return;
-      const apiKey = field.value.trim();
-      save.disabled = field.disabled = true;
-      try {
-        const result = await deps.api(endpoint, {method:'POST', throwOnError:true, body:JSON.stringify({apiKey})});
-        if (!result?.configured) throw new Error('凭据未保存');
-        field.value = '';
-        showConfigured(true);
-      } catch (error) {
-        status.textContent = '保存失败：' + error.message;
-      } finally {
-        field.disabled = false;
-        updateSave();
+      const result = await deps.api('/api/ai/models', {throwOnError:true});
+      if (!form.isConnected) return;
+      const models = result?.models?.videoUnderstanding;
+      if (!Array.isArray(models)) throw new Error('模型列表不可用');
+      const saved = window.CanvasShotBreakdown.readModelId();
+      select.replaceChildren(new Option(models.length ? '请选择拉片分析模型' : '暂无兼容模型', ''));
+      for (const model of models) {
+        const label = [model.name || model.id, model.provider].filter(Boolean).join(' · ');
+        select.add(new Option(label, model.id));
       }
-    });
+      if (models.some(model => model.id === saved)) select.value = saved;
+      else if (saved) status.textContent = '原模型已停用或移除，请重新选择。';
+      if (!models.length) {
+        form.querySelector('#shotBreakdownHelp').textContent = '请先在供应商设置中启用支持整段视频理解的模型。';
+      }
+      select.disabled = !models.length;
+      save.disabled = !models.length && !saved;
+      select.onchange = () => { status.textContent = ''; };
+      form.onsubmit = event => {
+        event.preventDefault();
+        try {
+          window.CanvasShotBreakdown.saveModelId(select.value);
+          status.textContent = '配置已保存';
+        } catch (error) { status.textContent = '保存失败：' + error.message; }
+      };
+    } catch (error) {
+      if (!form.isConnected) return;
+      select.replaceChildren(new Option('模型列表读取失败', ''));
+      status.textContent = '读取模型失败：' + error.message;
+    }
+  }
+
+  const DEPTH_PROVIDERS = {
+    volcengine: {name:'火山引擎 AI MediaKit', keyLabel:'MediaKit API Key',
+      hint:'支持 MediaKit 专用密钥或已授权 AI MediaKit 的火山引擎 IAM 通用密钥。', docs:'https://docs.volcengine.com/docs/intelligent-processing/submit-deep-motion-capture-task-api?lang=zh'},
+    wavespeed: {name:'WaveSpeedAI · Depth Anything V3 Video', keyLabel:'WaveSpeedAI API Key',
+      hint:'使用 WaveSpeedAI 账号的密钥，按输入视频时长计费。', docs:'https://wavespeed.ai/docs/docs-api/wavespeed-ai/depth-anything-v3/video'},
+    fal: {name:'fal · Depth Anything Video', keyLabel:'fal API Key',
+      hint:'使用 fal 账号的密钥，按输入视频时长计费。', docs:'https://fal.ai/models/fal-ai/depth-anything-video/api'},
+    'video-depth-anything': {name:'Video Depth Anything Small', hint:'结合连续帧估计深度，适合保留动作和镜头运动。Small 权重采用 Apache 2.0 许可。',
+      weights:[['Small 权重', 'https://huggingface.co/depth-anything/Video-Depth-Anything-Small/tree/main', 'checkpoints/video_depth_anything_vits.pth']],
+      docs:'https://github.com/DepthAnything/Video-Depth-Anything'},
+    'depth-anything-v2': {name:'Depth Anything V2 Small', hint:'逐帧估计深度，适合轻量预览；相邻帧的灰度可能波动。Small 权重采用 Apache 2.0 许可。',
+      weights:[['Small 权重', 'https://huggingface.co/depth-anything/Depth-Anything-V2-Small/tree/main', 'checkpoints/depth_anything_v2_vits.pth']],
+      docs:'https://github.com/DepthAnything/Depth-Anything-V2'},
+    depthcrafter: {name:'腾讯 DepthCrafter', hint:'适合生成连续深度视频。公开许可限学术、研究和教育用途，生产或商业使用须另获授权。',
+      weights:[['DepthCrafter 模型', 'https://huggingface.co/tencent/DepthCrafter/tree/main', 'checkpoints/DepthCrafter/'],
+        ['基础模型', 'https://huggingface.co/stabilityai/stable-video-diffusion-img2vid-xt', 'checkpoints/stable-video-diffusion-img2vid-xt/']],
+      docs:'https://github.com/Tencent/DepthCrafter'}
+  };
+
+  async function renderMediaKitPane(pane) {
+    const endpoint = '/api/media-tools/depth/settings';
+    pane.innerHTML = `<div class="settings-pane-head"><div>
+      <h2 class="settings-pane-title">深度动作捕捉</h2>
+      <p class="settings-pane-sub">选择画布提取灰度深度视频的默认方式。</p>
+      </div></div>
+      <form class="settings-depth" aria-label="深度动作捕捉配置">
+        <fieldset disabled>
+          <div><label class="settings-label" for="depthProvider">默认提取方式</label>
+            <select id="depthProvider" name="provider"></select>
+            <p class="settings-hint" data-depth-processing></p></div>
+          <div class="settings-depth-fields" data-depth-details></div>
+          <button class="settings-add-btn" type="submit">保存配置</button>
+        </fieldset>
+        <p class="settings-hint" role="status">正在读取配置…</p>
+        <button type="button" class="settings-add-btn is-ghost" data-depth-retry hidden>重新读取</button>
+      </form>`;
+    const form = pane.querySelector('form');
+    const fields = form.querySelector('fieldset');
+    const select = form.elements.provider;
+    const details = form.querySelector('[data-depth-details]');
+    const processing = form.querySelector('[data-depth-processing]');
+    const status = form.querySelector('[role=status]');
+    const retry = form.querySelector('[data-depth-retry]');
+    for (const [label, cloud] of [['云端服务', true], ['本机模型', false]]) {
+      const group = document.createElement('optgroup');
+      group.label = label;
+      for (const [id, provider] of Object.entries(DEPTH_PROVIDERS)) {
+        if (Boolean(provider.keyLabel) === cloud) group.append(new Option(provider.name, id));
+      }
+      select.add(group);
+    }
+    let saved;
+    function renderDetails() {
+      const id = select.value;
+      const provider = DEPTH_PROVIDERS[id];
+      const config = saved.providers[id];
+      processing.textContent = provider.keyLabel
+        ? '开始提取时会上传所选视频或片段，费用由云服务商收取。' : '视频在本机处理，无需 API Key 或云端调用费。';
+      const docLink = `<a class="provider-docs-link" href="${provider.docs}" target="_blank" rel="noopener noreferrer">${provider.keyLabel ? '查看服务文档' : '查看官方安装说明'} ↗</a>`;
+      if (provider.keyLabel) {
+        details.innerHTML = `<div><label class="settings-label" for="settingsMediaKitKey">${provider.keyLabel}</label>
+          <input id="settingsMediaKitKey" name="apiKey" type="password" maxlength="4096" autocomplete="off" spellcheck="false"
+            placeholder="${config.configured ? '已保存 · 输入新密钥可替换' : '输入服务商的 API Key'}" aria-describedby="depthKeyHint">
+          <p class="settings-hint" id="depthKeyHint">${provider.hint} ${docLink}</p></div>
+          ${id === 'fal' ? `<div><label class="settings-label" for="depthFalModel">模型规格</label>
+            <select id="depthFalModel" name="model"><option>VDA-Small</option><option>VDA-Base</option><option>VDA-Large</option></select></div>` : ''}`;
+        if (id === 'fal') form.elements.model.value = config.model || 'VDA-Small';
+        form.elements.apiKey.required = saved.legacy === true;
+      } else {
+        details.innerHTML = `<div><label class="settings-label" for="depthLocalPreset">推理设置</label>
+          <select id="depthLocalPreset" name="preset" aria-describedby="depthLocalHint">
+            <option value="default">标准</option><option value="low">节省显存</option></select>
+          <p class="settings-hint" id="depthLocalHint">${provider.hint} 节省显存会降低推理分辨率。</p></div>
+          <div class="settings-depth-install"><span class="settings-label">本机模型目录</span>
+            <code>${esc(config.directory || '当前服务未提供安装目录')}</code>
+            <p class="settings-hint" data-depth-local-status></p>
+            <details ${config.configured ? '' : 'open'}><summary>安装与检测</summary>
+              <p class="settings-hint">将官方仓库安装到上方目录，在仓库内创建 .venv 环境并安装依赖。将下列权重放到对应位置后，重新检测。${docLink}</p>
+              <ul>${provider.weights.map(([label, url, path]) => `<li><a class="provider-docs-link" href="${url}" target="_blank" rel="noopener noreferrer">${label} ↗</a> <code>${path}</code></li>`).join('')}</ul>
+              <p class="settings-hint">可在启动 CanvasFlow 前设置 CANVASFLOW_DEPTH_MODELS_DIR，更改所有本机模型的安装根目录。</p>
+            </details>
+            <button type="button" class="settings-add-btn is-ghost" data-depth-check>重新检测</button></div>`;
+        form.elements.preset.value = config.preset || 'default';
+        details.querySelector('[data-depth-local-status]').textContent = config.message || (config.configured ? '本机模型已就绪' : '尚未检测到本机模型');
+      }
+    }
+    function receive(result) {
+      if (result && !result.providers && !result.provider && typeof result.configured === 'boolean') {
+        saved = {legacy:true, provider:'volcengine', configured:result.configured,
+          providers:{volcengine:{configured:result.configured}}};
+        for (const option of select.options) option.disabled = option.value !== 'volcengine';
+        return;
+      }
+      if (!result?.providers || !Object.hasOwn(DEPTH_PROVIDERS, result.provider)
+          || !Object.keys(DEPTH_PROVIDERS).every(id => typeof result.providers[id]?.configured === 'boolean')) {
+        throw new Error('当前服务未返回完整的深度提取配置，请检查本地服务版本');
+      }
+      for (const option of select.options) option.disabled = false;
+      saved = result;
+    }
+    async function load(recheck = false) {
+      const pendingPreset = form.elements.preset?.value;
+      fields.disabled = true;
+      retry.hidden = true;
+      status.textContent = recheck ? '正在检测本机模型…' : '正在读取配置…';
+      try {
+        const result = await deps.api(endpoint, {throwOnError:true});
+        if (!form.isConnected) return;
+        receive(result);
+        if (!recheck) select.value = saved.provider;
+        renderDetails();
+        if (recheck && pendingPreset) form.elements.preset.value = pendingPreset;
+        fields.disabled = false;
+        status.textContent = saved.legacy ? '当前服务仅支持火山引擎，更新并重启本地服务可配置其他提取方式。' : (recheck ? '检测已完成' : '');
+      } catch (error) {
+        if (!form.isConnected) return;
+        status.textContent = '读取配置失败：' + error.message;
+        retry.hidden = false;
+      }
+    }
+    retry.onclick = () => load(Boolean(form.elements.preset));
+    select.onchange = () => { renderDetails(); status.textContent = ''; };
+    details.onclick = event => { if (event.target.closest('[data-depth-check]')) load(true); };
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (fields.disabled) return;
+      const payload = {provider:select.value};
+      if (form.elements.apiKey?.value.trim()) payload.apiKey = form.elements.apiKey.value.trim();
+      if (form.elements.model) payload.model = form.elements.model.value;
+      if (form.elements.preset) payload.preset = form.elements.preset.value;
+      fields.disabled = true;
+      status.textContent = '正在保存…';
+      try {
+        const result = await deps.api(endpoint, {method:'POST', throwOnError:true, body:JSON.stringify(payload)});
+        if (!form.isConnected) return;
+        receive(result);
+        select.value = saved.provider;
+        renderDetails();
+        status.textContent = saved.configured ? '配置已保存' :
+          (DEPTH_PROVIDERS[saved.provider].keyLabel ? '配置已保存，填写密钥后即可提取。' : '配置已保存，完成本机模型安装后即可提取。');
+      } catch (error) {
+        if (form.isConnected) status.textContent = '保存失败：' + error.message;
+      } finally {
+        fields.disabled = false;
+      }
+    };
+    await load();
   }
 
   async function renderPrevisModelsPane(pane) {
@@ -1228,15 +1375,9 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
   const MODEL_IMAGE_RESOLUTIONS = ['1024x1024', '1024x1536', '1536x1024'];
   const MODEL_VIDEO_RESOLUTIONS = ['480P', '720P', '768P', '1080P', '4K'];
   const MODEL_VIDEO_MODES = [{ value: 'text-to-video', label: '文生视频' }, { value: 'image-to-video', label: '图生视频' }];
-  // ★ r872：时长档位从固定 4 项扩成 1~30 秒全档 —— 接入的模型区间差异很大
-  //   （Grok 1~15 / 快乐马 3~15 / 万相3.0 与 Seedance2.5 2~30 / vo3.1 固定 8），
-  //   只给 4 项会让「最短/最长」根本表达不出真实区间。
-  const MODEL_DURATIONS = Array.from({ length: 30 }, (_, i) => `${i + 1} 秒`);
+  const MODEL_DURATIONS = Array.from({ length: 27 }, (_, index) => `${index + 4} 秒`);
   const MODEL_QUALITIES = [{ value: 'low', label: '低画质' }, { value: 'standard', label: '标准画质' }, { value: 'high', label: '高画质' }];
   const MODEL_COUNTS = ['1', '2', '3', '4'];
-  // 「可用档位」chips 的可选集：与 MODEL_DURATIONS 同源，但数值形态（1~30）。
-  const MODEL_DURATION_STEP_VALUES = Array.from({ length: 30 }, (_, i) => String(i + 1));
-  const parseDurationStepList = raw => String(raw || '').split(/[,，\s]+/).map(t => t.replace(/[^\d]/g, '')).filter(Boolean);
   // ★ r872：计费方式必须与 server.py 的 `BILLING_MODES` 一致。
   //   「按次 / 按 Token / 按秒」在成本上差一个量级（视频尤其：按秒 = 时长×单价），
   //   以前这个字段**只能显示、不能改**（服务端注释写了"管理员可在面板里改"但没建）→
@@ -1261,12 +1402,6 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
       { key: 'count', kind: 'select', label: '默认数量', options: MODEL_COUNTS }
     ],
     video: [
-      { key: 'minDuration', kind: 'select', label: '最短时长', options: MODEL_DURATIONS },
-      { key: 'maxDuration', kind: 'select', label: '最长时长', options: MODEL_DURATIONS },
-      // ★ r872：上游只认固定档的模型（vo3.1 只认 8s、即梦3.5Pro 只认 4/8/12）在这里勾。
-      //   勾了 → 画布规格面板显示**档位按钮**且滑杆只吸附到这些值（防「面板 7s、成片 8s」）。
-      //   不勾 → 沿用滑杆（最短~最长区间），适合上游接受任意秒数的模型。
-      { key: 'durationSteps', kind: 'durationOption', label: '可用档位', hint: '勾选 = 该模型只认这几个秒数（画布会锁档）；不勾 = 用上面区间自由拖' },
       { key: 'aspectRatio', kind: 'select', label: '默认比例', options: MODEL_ASPECT_VALUES },
       { key: 'resolution', kind: 'select', label: '默认分辨率', options: MODEL_VIDEO_RESOLUTIONS },
       { key: 'mode', kind: 'select', label: '默认模式', options: MODEL_VIDEO_MODES },
@@ -1502,7 +1637,8 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
   function renderProviderModelCard(model) {
     const hint = model.apiKeySet ? `密钥已设置 ${esc(model.apiKeyHint || '')}` : esc(model.apiKeyHint || '未设置密钥');
     const usages = modelUsages(model);
-    const profile = REQUEST_PROFILE_OPTIONS.some(option => option.value === model.requestProfile) ? (model.requestProfile || 'auto') : 'auto';
+    const profile = model.requestProfile || 'auto';
+    const savedProfileOnly = !REQUEST_PROFILE_OPTIONS.some(option => option.value === profile);
     return `<div class="provider-model-card ${model.enabled ? 'is-checked' : ''}" data-model-id="${esc(model.id)}">
       <label class="provider-model-check" title="${model.enabled ? '取消选择' : '选择'}">
         <input type="checkbox" ${model.enabled ? 'checked' : ''} data-model-check="${esc(model.id)}" aria-label="${esc(model.name || model.model || '模型')} 启用" />
@@ -1524,7 +1660,10 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
       <small class="provider-model-sub">${esc(model.model || '—')} · ${hint}${billingBadge(model.billing)}</small>
       <div class="provider-model-controls">
         <select class="provider-select provider-model-billing" data-model-billing="${esc(model.id)}" aria-label="${esc(model.model || '模型')} 计费方式" title="计费方式：按次 / 按 Token / 按秒">${BILLING_MODES.map(value => `<option value="${esc(value)}" ${String(model.billing || 'per-call') === value ? 'selected' : ''}>${esc(BILLING_LABEL[value] || value)}</option>`).join('')}</select>
-        <select class="provider-select provider-model-profile" data-model-profile="${esc(model.id)}" aria-label="${esc(model.model || '模型')} 请求形态">${REQUEST_PROFILE_OPTIONS.map(option => `<option value="${esc(option.value)}" ${profile === option.value ? 'selected' : ''}>${esc(option.label)}</option>`).join('')}</select>
+        <select class="provider-select provider-model-profile" data-model-profile="${esc(model.id)}" aria-label="${esc(model.model || '模型')} 请求形态">
+          ${savedProfileOnly ? '<option value="" selected disabled>沿用已保存的接口配置</option>' : ''}
+          ${REQUEST_PROFILE_OPTIONS.map(option => `<option value="${esc(option.value)}" ${profile === option.value ? 'selected' : ''}>${esc(option.label)}</option>`).join('')}
+        </select>
         <button class="provider-model-btn is-danger" type="button" title="删除模型" data-model-delete="${esc(model.id)}">${svgIcon('close')}</button>
       </div>
     </div>`;
@@ -1773,11 +1912,6 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
           const value = String(modelParamValue(model, usage, field.key) || 'auto');
           return `<div class="provider-params-row"><span>${esc(field.label)}</span><div class="provider-params-choice" data-param-choice="${esc(field.key)}" data-param-usage="${esc(usage)}">${field.options.map(option => `<button type="button" class="${value === option.value ? 'is-active' : ''}" data-param-choice-value="${esc(option.value)}" aria-pressed="${value === option.value}">${esc(option.label)}</button>`).join('')}</div></div>`;
         }
-        // ★ r872「可用档位」：多选 chips（可多选、可全不选）。值以逗号串存进 modelParams。
-        if (field.kind === 'durationOption') {
-          const picked = new Set(parseDurationStepList(modelParamValue(model, usage, field.key)));
-          return `<div class="provider-params-row provider-params-row--block"><span>${esc(field.label)}${field.hint ? `<i class="provider-params-hint" title="${esc(field.hint)}"></i>` : ''}</span><div class="provider-params-chips" data-param-chips="${esc(field.key)}" data-param-usage="${esc(usage)}">${MODEL_DURATION_STEP_VALUES.map(sec => `<button type="button" class="${picked.has(sec) ? 'is-active' : ''}" data-param-chip-value="${sec}" aria-pressed="${picked.has(sec)}">${sec}s</button>`).join('')}</div><div class="provider-params-chipline" data-param-chip-summary="${esc(field.key)}">${picked.size ? `已选 ${Array.from(picked).sort((a, b) => a - b).join(' / ')} 秒` : '未限制（用上面的区间）'}</div></div>`;
-        }
         const value = String(modelParamValue(model, usage, field.key) || '');
         const options = [{ value: '', label: field.inherit || '不设置' }, ...field.options.map(option => typeof option === 'string' ? { value: option, label: option } : option)];
         return `<label class="provider-params-row"><span>${esc(field.label)}</span><select class="provider-select" data-param-field="${esc(field.key)}" data-param-usage="${esc(usage)}">${options.map(option => `<option value="${esc(option.value)}" ${value === option.value ? 'selected' : ''}>${esc(option.label)}</option>`).join('')}</select></label>`;
@@ -1824,14 +1958,9 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
       const usage = group.dataset.paramUsage;
       const active = group.querySelector('button.is-active');
       if (!params[usage]) params[usage] = {};
-      params[usage][group.dataset.paramChoice] = active ? active.dataset.paramChoiceValue : '';
-    });
-    // ★ r872：多选 chips → 逗号串（按数值升序，存"8,12,16"这种形态）。
-    layer?.querySelectorAll('[data-param-chips]').forEach(group => {
-      const usage = group.dataset.paramUsage;
-      const picked = Array.from(group.querySelectorAll('button.is-active')).map(b => b.dataset.paramChipValue).filter(Boolean).sort((a, b) => Number(a) - Number(b));
-      if (!params[usage]) params[usage] = {};
-      params[usage][group.dataset.paramChips] = picked.join(',');
+      params[usage][group.dataset.paramChoice] = active
+        ? active.dataset.paramChoiceValue
+        : modelParamValue(model, usage, group.dataset.paramChoice);
     });
     return params;
   }
@@ -1853,21 +1982,6 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
         });
       });
     });
-    // ★ r872：档位 chips 是**多选**（点一下 toggle），并实时刷新下方汇总行。
-    layer.querySelectorAll('[data-param-chips]').forEach(group => {
-      group.addEventListener('click', event => {
-        const chip = event.target.closest('[data-param-chip-value]');
-        if (!chip || !group.contains(chip)) return;
-        const active = !chip.classList.contains('is-active');
-        chip.classList.toggle('is-active', active);
-        chip.setAttribute('aria-pressed', String(active));
-        const summary = layer.querySelector(`[data-param-chip-summary="${group.dataset.paramChips}"]`);
-        if (summary) {
-          const picked = Array.from(group.querySelectorAll('button.is-active')).map(b => b.dataset.paramChipValue).filter(Boolean).sort((a, b) => Number(a) - Number(b));
-          summary.textContent = picked.length ? `已选 ${picked.join(' / ')} 秒` : '未限制（用上面的区间）';
-        }
-      });
-    });
     layer.querySelectorAll('.provider-params-check input').forEach(box => {
       box.addEventListener('change', () => box.closest('.provider-params-check')?.classList.toggle('is-checked', box.checked));
     });
@@ -1887,7 +2001,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
 
   async function setModelProfile(modelId, value) {
     const result = await providerApi(`/api/admin/ai-models/${encodeURIComponent(modelId)}`, {
-      method: 'PUT', body: JSON.stringify({ requestProfile: value === 'auto' ? '' : value })
+      method: 'PUT', body: JSON.stringify({ requestProfile: value })
     });
     if (!result || result.error) { panelToast(result?.message || '保存失败'); return; }
     providerCache = null;
@@ -3361,7 +3475,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
 
   // ---------------------------------------------------------------- 通用设置
 
-  function releaseNotesMarkup(id, version = '1.0.3') {
+  function releaseNotesMarkup(id, version = '1.0.4') {
     return `<dialog class="about-updates-dialog" id="${esc(id)}" aria-labelledby="${esc(id)}Title">
         <header class="about-updates-heading"><h3 id="${esc(id)}Title"><span aria-hidden="true">✧</span> 近期更新</h3>
           <button type="button" class="about-dismiss" aria-label="关闭近期更新" data-updates-close>×</button>
@@ -3369,6 +3483,16 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
         <div class="about-updates-scroll" tabindex="0" aria-label="版本更新记录">
           <section class="about-release">
             <header><h4>v${esc(version)}</h4><span class="about-release-status">当前版本</span></header>
+            <ul>
+              <li><span class="about-change-type">新增</span><span>在影视指导中预览风格、配色、构图、节奏和相机，编辑每项应用到生成请求的提示词。</span></li>
+              <li><span class="about-change-type">新增</span><span>可从画布选择参考素材，在提示词中插入带缩略图的引用。图片节点可切换同次生成的多张结果。</span></li>
+              <li><span class="about-change-type">新增</span><span>脚本节点支持从剧本或角色生成分镜，生成后可逐镜调整画面、运镜与对白。</span></li>
+              <li><span class="about-change-type">改进</span><span>Agent 可按要求用同一提示词和参考图比较指定的图片模型，并汇总结果。普通单图请求使用一个模型。</span></li>
+              <li><span class="about-change-type">修复</span><span>多画布可同时使用 Agent。Windows 升级会核对程序文件，成功恢复用户数据后自动清理本次临时备份。</span></li>
+            </ul>
+          </section>
+          <section class="about-release">
+            <header><h4>v1.0.3</h4></header>
             <ul>
               <li><span class="about-change-type">新增</span><span>角色库可编辑角色造型、选择图片模型、修改生成提示词，并为角色预览自动抠除背景。</span></li>
               <li><span class="about-change-type">新增</span><span>画布支持图片和视频提示词反推。视频可选整段提交或截取最多 30 个画面，并可配置深度动作捕捉。</span></li>
@@ -3516,7 +3640,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
         <div class="about-product">
           <div class="about-identity">
             <span class="about-logo" aria-hidden="true"><span class="brand-orb"></span></span>
-            <div><h3 class="cf-brand-prism">CanvasFlow</h3><p class="about-version" data-desktop-version>版本 1.0.3 · 浏览器预览</p></div>
+            <div><h3 class="cf-brand-prism">CanvasFlow</h3><p class="about-version" data-desktop-version>版本 1.0.4 · 浏览器预览</p></div>
           </div>
           <a class="about-link about-link-primary" href="https://video.zzzapi.xyz/" target="_blank" rel="noopener noreferrer">官方网站 <span aria-hidden="true">↗</span></a>
         </div>
@@ -3821,12 +3945,6 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
   }
 
   // ============================================================ 模型管理（r858）
-  // 画布所有选项面板的「登记表」：音频规格（按上游模型）/ 视频规格（全局）/ 摄像机库。
-  // ★ 2026-09-25 从 `app.js` 的 AUDIO_SPEC_SCHEMAS / VIDEO_SPEC_* 与 `camera-library.js`
-  //   迁到服务端（`server-data/model-specs.json`），画布改读 `/api/model-specs`。
-  //   这里就是那份数据的编辑器 —— 改完保存，画布**不用改代码、不用发版**就跟着变。
-  // ★★ 保存按 kind 局部提交（服务端 `PUT /api/admin/model-specs` 也是按 kind 替换）：
-  //    整份替换的写法会让「改音频」顺手把摄像机库清空 —— 本项目在别处踩过这类覆盖。
   // ★★★ r865：模型来源从「手输上游名」改成**从已启用模型里选**（用户需求）——
   //    手输要求用户记得住上游标识（`seed-audio-1.0` 这种），还得与「供应商设置」里的
   //    「模型标识」逐字一致，错一个字符就报错且看不出原因。现在直接列已启用的模型，
@@ -3843,7 +3961,6 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
   //   每条 `{model, name, kind, modelId, registered}`；由 `loadEnabledModels()` 填充。
   let specEnabledModels = [];
   let specEnabledLoaded = false;
-  let specCameraGroup = 'camera';
   const SPEC_WILDCARD = '*';
   const SPEC_WILDCARD_LABEL = '默认（未登记的模型）';
   // 「已启用模型」选择器里一行的显示文案：展示名（上游名）。展示名可能与上游名相同 → 去重。
@@ -3875,8 +3992,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     video: '比例 / 清晰度 / 数量 是画布底栏控件的键；写别的 key 就是「模型专有参数」，取这里的默认值合并进请求体（当前只对 <code>openai-video</code> 系协议的模型生效 —— 可灵 / 百炼的字段名与层级是平台钉死的，不能改名）。',
   };
 
-  const SPEC_KINDS = [['audio', '音频规格'], ['video', '视频规格'], ['camera', '摄像机库'], ['image', '图片规格']];
-  const SPEC_CAMERA_GROUPS = [['camera', '相机'], ['lens', '镜头'], ['focal', '焦距'], ['aperture', '光圈']];
+  const SPEC_KINDS = [['audio', '音频规格'], ['video', '视频规格'], ['image', '图片规格']];
 
   function specDeepCopy(value) {
     return JSON.parse(JSON.stringify(value ?? null));
@@ -3887,7 +4003,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     pane.innerHTML = `<header class="settings-pane-head">
       <div>
         <h2 class="settings-pane-title">模型管理</h2>
-        <p class="settings-pane-sub">画布上所有选项面板的内容都在这里维护 —— 音频规格 / 视频规格 / 摄像机库 / 图片规格。<strong>改动立即对本地所有项目生效</strong>，不需要改前端代码。</p>
+        <p class="settings-pane-sub">管理画布上音频、视频和图片模型的生成参数。保存后对本机所有项目生效。</p>
       </div>
       <button class="settings-add-btn" type="button" id="specSaveBtn"><span>保存修改</span></button>
     </header>
@@ -3938,8 +4054,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     }));
     const body = $id('specPaneBody');
     if (!body) return;
-    if (specKind === 'camera') renderCameraSpecEditor(body);
-    else renderSpecModelEditor(body, specKind);
+    renderSpecModelEditor(body, specKind);
   }
 
   function specMarkDirty(kind) {
@@ -4076,7 +4191,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
       ${semantic.length ? `<div class="settings-hint">画布认识的键：${semantic.map(key => `<code>${key}</code>`).join(' / ')} —— 从上游拉回来的 key 是<strong>上游的参数名</strong>；如果它其实就是画布的比例 / 清晰度，请把「属性名」改成上面这几个键，上游字段名留在右边那一栏。</div>` : ''}
       <div class="spec-rows">
         ${rows.length ? rows.map((row, index) => specRowHtml(row, index, semantic)).join('')
-                      : `<div class="settings-empty">${isWildcard ? '兜底行是空的 —— 未登记的模型会用画布内置默认。' : '这个模型没有登记任何规格行 —— 画布上它的面板会是空的（与 LibTV 的 <code>settings: null</code> 同义，这是合法的）。'}</div>`}
+                      : `<div class="settings-empty">${isWildcard ? '兜底行是空的 —— 未登记的模型会用画布内置默认。' : '这个模型没有登记规格行，画布上的规格面板将显示为空。'}</div>`}
       </div>
       <button type="button" class="spec-btn spec-btn--wide" id="specAddRow"${model ? '' : ' disabled'}>+ 添加规格行</button>`;
 
@@ -4262,70 +4377,6 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     specModels[kind] = key;
     renderSpecBody();
     panelToast(`已拉取 ${rows.length} 行，确认无误后点右上角「保存修改」`, '✓');
-  }
-
-  // ---------------------------------------------------------- 摄像机库
-  function renderCameraSpecEditor(body) {
-    const camera = specDraft.camera && typeof specDraft.camera === 'object' ? specDraft.camera : (specDraft.camera = {});
-    if (!SPEC_CAMERA_GROUPS.some(([id]) => id === specCameraGroup)) specCameraGroup = 'camera';
-    const items = Array.isArray(camera[specCameraGroup]) ? camera[specCameraGroup] : [];
-    body.innerHTML = `
-      <div class="settings-desc">图片节点的「摄像机」开关会把这些条目的 <strong>prompt 正文</strong>拼进提示词。带「默认」的那一条是首次打开时的选中项。</div>
-      <div class="settings-scope-tabs spec-tabs">
-        ${SPEC_CAMERA_GROUPS.map(([id, label]) => `<button type="button" class="settings-scope-tab${specCameraGroup === id ? ' is-active' : ''}" data-camera-group="${id}">${label}（${(camera[id] || []).length}）</button>`).join('')}
-      </div>
-      <div class="spec-cam-list">
-        ${items.length ? items.map((item, index) => `<article class="spec-cam-item" data-cam-row="${index}">
-          <div class="spec-row-head">
-            <input class="spec-input spec-input--label" data-cam-field="name" value="${esc(item.name || '')}" placeholder="显示名（如 Sony Venice）" spellcheck="false" />
-            <input class="spec-input spec-input--key" data-cam-field="key" value="${esc(item.key || '')}" placeholder="标识（留空自动生成）" spellcheck="false" />
-            <input class="spec-input spec-input--key" data-cam-field="type" value="${esc(item.type || '')}" placeholder="分类（Digital / Film…）" spellcheck="false" />
-            <label class="spec-default"><input type="radio" name="specCamDefault" data-cam-default="${index}"${item.default ? ' checked' : ''} />默认</label>
-            <button type="button" class="spec-btn spec-btn--danger" data-cam-drop="${index}">删除</button>
-          </div>
-          <textarea class="spec-textarea" data-cam-field="prompt" rows="2" spellcheck="false" placeholder="拼进提示词的正文，如「, Hollywood movie style」">${esc(item.prompt || '')}</textarea>
-        </article>`).join('') : '<div class="settings-empty">这一组还是空的。</div>'}
-      </div>
-      <button type="button" class="spec-btn spec-btn--wide" id="specAddCameraItem">+ 添加条目</button>`;
-
-    body.querySelectorAll('[data-camera-group]').forEach(btn => btn.addEventListener('click', () => {
-      specCameraGroup = btn.dataset.cameraGroup;
-      renderSpecBody();
-    }));
-    body.querySelectorAll('[data-cam-field]').forEach(input => {
-      input.addEventListener('input', () => {
-        const rowEl = input.closest('[data-cam-row]');
-        if (!rowEl || !Array.isArray(camera[specCameraGroup])) return;
-        const item = camera[specCameraGroup][Number(rowEl.dataset.camRow)];
-        if (!item) return;
-        item[input.dataset.camField] = input.value;
-        specMarkDirty('camera');
-      });
-    });
-    body.querySelectorAll('[data-cam-default]').forEach(radio => {
-      radio.addEventListener('change', () => {
-        if (!Array.isArray(camera[specCameraGroup])) return;
-        camera[specCameraGroup].forEach((item, index) => {
-          if (Number(radio.dataset.camDefault) === index) item.default = true;
-          else delete item.default;
-        });
-        specMarkDirty('camera');
-      });
-    });
-    body.querySelectorAll('[data-cam-drop]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        if (!Array.isArray(camera[specCameraGroup])) return;
-        camera[specCameraGroup].splice(Number(btn.dataset.camDrop), 1);
-        specMarkDirty('camera');
-        renderSpecBody();
-      });
-    });
-    $id('specAddCameraItem')?.addEventListener('click', () => {
-      if (!Array.isArray(camera[specCameraGroup])) camera[specCameraGroup] = [];
-      camera[specCameraGroup].push({ key: '', name: '', prompt: '', thumb: '', type: '' });
-      specMarkDirty('camera');
-      renderSpecBody();
-    });
   }
 
   // ---------------------------------------------------------- 保存

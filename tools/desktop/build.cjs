@@ -10,7 +10,8 @@ const out = path.resolve(process.argv.slice(2).find(arg => !arg.startsWith('--')
 const appDir = path.join(out,'CanvasFlow-win32-x64');
 const isDevelopment = process.argv.includes('--current-project');
 const protectedBuild = process.argv.includes('--protect');
-const nativeBackend = path.join(root,`build-private/native-v${version}/backend_entry.dist`);
+const nativeBuildDir = process.env.CANVASFLOW_NATIVE_BUILD_DIR || `build-private/native-v${version}`;
+const nativeBackend = path.resolve(root,nativeBuildDir,'backend_entry.dist');
 const runtimePython = process.env.CANVASFLOW_PYTHON_RUNTIME || path.join(root,'.runtime/python');
 const runtimeBlender = process.env.CANVASFLOW_BLENDER_RUNTIME || path.join(root,'.runtime/blender');
 if (out === root || !out.startsWith(root + path.sep)) throw Error('Desktop output must be a new directory inside the workspace');

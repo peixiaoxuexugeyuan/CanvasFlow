@@ -25,6 +25,18 @@
     return {id:'hub-'+id,title,desc:details?.description||desc,cat,kind,cover:`assets/agent-skills/cover-${cover}.png`,prompt:instructions,details,icon:'wand'};
   }));
   const drafts = new Map();
+  const creationRoutes = [
+    ['canvasflow-use','画布创作','根据创作目标选用模型、专项技能和画布工具，交付可继续编辑的结果。','通用技能','文本',8],
+    ['canvasflow-to-treatment','导演阐述与提案','把创意简报、参考图和分镜整理成可展示的导演提案。','专业影视','文本',5],
+    ['canvasflow-blender-live-action','真人动作与 Blender 预演','把角色、场景和动作拆成机位与调度，再将预演作为生成参考。','专业影视','视频',9],
+    ['music-driven-product-ad','音乐驱动产品广告','先确定配乐段落和节拍，再围绕产品安排镜头与剪辑。','商业广告','视频',2],
+  ].map(([id,title,desc,cat,kind,cover]) => ({
+    id, slug:id, tokenName:id, title, desc, cat, kind, icon:'wand',
+    cover:`assets/agent-skills/cover-${cover}.png`, creationRoute:true,
+    details:{templateUuid:id, ownerName:publisher}, fileCount:1, prompt:'', documentsLoaded:false,
+    bundleUrl:`assets/agent-skills/canvasflow/${id}/bundle.bin`,
+  }));
+  presets.unshift(...creationRoutes);
   let dispose = null;
   const icon = (name) => {
     const paths = {plus:'M12 5v14M5 12h14',cube:'m12 3 9 5v8l-9 5-9-5V8l9-5Zm0 10 9-5M12 13 3 8m9 5v8',file:'M14 3H5v18h14V8l-5-5Zm0 0v5h5M8 13h8M8 17h5',search:'M21 21l-5-5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0',arrow:'M12 19V5m-6 6 6-6 6 6',star:'m12 3 2.8 5.8 6.4.9-4.6 4.5 1.1 6.3-5.7-3-5.7 3 1.1-6.3L2.8 9.7l6.4-.9L12 3Z',close:'m6 6 12 12M6 18 18 6',history:'M3 11a9 9 0 1 1 2.6 7.4M3 4v7h7m2-5v6l4 2'};
@@ -121,7 +133,7 @@
         mine.hidden=browseTab!=='mine';body.querySelector('.cah-filterbar').hidden=browseTab==='mine';
         let items=browseTab==='mine'?skills.filter(s=>s.owned):browseTab==='fav'?skills.filter(s=>deps.favorites().includes(s.id)):skills.filter(s=>!s.owned);
         if(browseTab!=='mine'&&!['推荐','发现'].includes(browseCategory))items=items.filter(s=>browseCategory==='社区'?(s.communityId||s.inCommunity):s.cat===browseCategory);
-        const q=search.value.trim().toLowerCase();if(q)items=items.filter(s=>`${s.title} ${s.desc} ${s.cat||''}`.toLowerCase().includes(q));
+        const q=search.value.trim().toLowerCase().replace(/^\//,'');if(q)items=items.filter(s=>`${s.title} ${s.desc} ${s.cat||''} ${s.slug||''}`.toLowerCase().includes(q));
         empty.hidden=!!items.length;empty.textContent=q?'没有找到相关 Skill，试试其他关键词':browseTab==='fav'?'还没有收藏的 Skill':'当前暂无Skill';paintCards(list,items);
       }
       search.addEventListener('input',paint);panel.addEventListener('cancel',e=>{e.preventDefault();closeLibrary();});panel.addEventListener('click',e=>{if(e.target!==panel)return;const r=panel.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)closeLibrary();});
@@ -166,7 +178,7 @@
       const author=skill.communityId?skill.author:publisher;
       meta.append(el('span','cah-avatar',author.slice(0,1)),el('span','',author),el('span','','·'),el('span','',skill.cat||'通用技能'));
       if(data.version)meta.append(el('span','','·'),el('span','',`v${data.version}`));
-      if(webUrl(data.sourceUrl)){const source=el('a','cah-detail-source',skill.communityId?'来自 CanvasFlow 社区 ↗':'来自 LibTV ↗');source.href=webUrl(data.sourceUrl);source.target='_blank';source.rel='noopener noreferrer';meta.append(source);}
+      if(webUrl(data.sourceUrl)){const source=el('a','cah-detail-source',skill.communityId?'来自 CanvasFlow 社区 ↗':'查看原始来源 ↗');source.href=webUrl(data.sourceUrl);source.target='_blank';source.rel='noopener noreferrer';meta.append(source);}
       heading.append(el('h2','',skill.title),meta);
       const actions=el('div','cah-detail-actions');
       const share=button('','cah-detail-icon',()=>{
@@ -227,7 +239,7 @@
       for(const label of categories){const b=button(label,`cah-category${label===category?' is-active':''}`,()=>{category=label;save();render();});b.setAttribute('aria-pressed',String(label===category));cats.append(b);}
       let items=tab==='mine'?skills.filter(s=>s.owned):tab==='fav'?skills.filter(s=>deps.favorites().includes(s.id)):skills.filter(s=>!s.owned);
       if(tab!=='mine'&&!['推荐','发现'].includes(category))items=items.filter(s=>category==='社区'?(s.communityId||s.inCommunity):s.cat===category);
-      const needle=tab==='mine'?'':query.trim().toLowerCase();if(needle)items=items.filter(s=>`${s.title} ${s.desc} ${s.cat||''}`.toLowerCase().includes(needle));
+      const needle=tab==='mine'?'':query.trim().toLowerCase().replace(/^\//,'');if(needle)items=items.filter(s=>`${s.title} ${s.desc} ${s.cat||''} ${s.slug||''}`.toLowerCase().includes(needle));
       grid.replaceChildren();status.hidden=items.length>0;
       status.textContent=needle?'没有找到相关 Skill，试试其他关键词':tab==='fav'?'还没有收藏，点击技能卡片上的星标即可收藏':tab==='mine'?'当前暂无Skill':'这个分类暂时没有技能';
       if(tab==='mine'&&!items.length){const folder=el('div','cah-empty-folder');folder.innerHTML='<svg viewBox="0 0 80 70" aria-hidden="true"><path fill="#505050" d="M16 8h27l10 10v37H16z"/><path fill="#8c8c8c" d="M10 20h24l7 8h30l-4 35H14z"/><path fill="#c4c5c7" d="M10 25h25l8 8h30l-4 32H14z"/><path stroke="white" stroke-width="3" d="M58 38h7"/></svg>';status.prepend(folder);}

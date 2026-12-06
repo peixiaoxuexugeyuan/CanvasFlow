@@ -59,11 +59,11 @@ test('role image generation uses chosen model, uploaded clothing and official im
   assert.equal(registered.maxReferences, 4);
   const progress = [];
   const result = await api.generate({modelId:model.id, prompt:'蓝色衣服', slot:1, preview:'half',
-    referenceImages:['/media/outfit.png', 'role-library/web/001-1.jpg', 'file:///C:/old/_libtv_roles/web/002-1.jpg', image],
+    referenceImages:['/media/outfit.png', 'role-library/web/001-1.jpg', 'file:///C:/old/_legacy_roles/web/002-1.jpg', image],
     onProgress:job => progress.push(job.status)});
   assert.equal(result, '/media/generated.png');
   assert.deepEqual(progress, ['running', 'completed']);
-  assert.deepEqual(reads, [origin + '/role-library/web/001-1.jpg', origin + '/_libtv_roles/web/002-1.jpg']);
+  assert.deepEqual(reads, [origin + '/role-library/web/001-1.jpg', origin + '/_legacy_roles/web/002-1.jpg']);
   assert.equal(uploads.length, 0);
   const submits = requests.filter(r => r.options.method === 'POST');
   assert.equal(submits.length, 1);
@@ -172,7 +172,7 @@ function rendererFixture(savedRole, officialAdditions = []) {
 }
 
 test('half view uses the original paired close-up and respects confirmed frames', async () => {
-  const full = 'role-library/web/024-1.jpg', portrait = '/_libtv_roles/web/024-2.jpg?v=2';
+  const full = 'role-library/web/024-1.jpg', portrait = '/_legacy_roles/web/024-2.jpg?v=2';
   const {renderer, input} = rendererFixture({images:[full, portrait]});
   const view = slot => renderer.viewFrame(slot, input.controls, input.outfitUrl);
   assert.deepEqual({...view(0)}, {url:full, crop:false, rendered:false});

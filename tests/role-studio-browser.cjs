@@ -60,7 +60,7 @@ async function exercise(page, origin, access, dataDir) {
   await require('./role-studio-prompt-flow.cjs')({page,modal,api,generated,historical});
   const entry=page.locator('#roleLibraryMain [data-role-style]');
   const source=await entry.getAttribute('data-role-style');
-  assert.ok(source.startsWith('libtv-'));
+  assert.ok(source.startsWith('preset-'));
   await require('./role-studio-editing-flow.cjs')({page,modal,openLibrary});
   await entry.click();
   await modal.waitFor();
@@ -81,7 +81,7 @@ async function exercise(page, origin, access, dataDir) {
   await blemish.uncheck();
   const portrait=modal.getByRole('img',{name:'角色预览'});
   const originalPortrait=await portrait.getAttribute('src');
-  assert.equal(source,'libtv-024');
+  assert.equal(source,'preset-024');
   assert.ok(originalPortrait.endsWith('role-library/web/024-2.jpg'),'the initial half view uses the matching close-up');
   async function checkOfficialPhoto(slot,width,height) {
     const stem='024-'+slot;

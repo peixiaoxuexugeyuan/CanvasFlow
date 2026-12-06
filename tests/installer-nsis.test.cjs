@@ -5,7 +5,7 @@ const test=require('node:test'), assert=require('node:assert/strict');
 const fs=require('node:fs'), path=require('node:path'), os=require('node:os');
 const {spawnSync}=require('node:child_process');
 const {randomUUID}=require('node:crypto');
-const {prepareInstaller}=require('../tools/desktop/installer-data.cjs');
+const {prepareWindowsInstaller}=require('../tools/desktop/installer-data.cjs');
 const nsis=process.env.CANVASFLOW_NSIS_TEST_DIR;
 const run=(exe,args,env)=>spawnSync(exe,args,{encoding:'utf8',timeout:30000,env:env||process.env,windowsHide:true});
 function runFixture(exe,args) {
@@ -29,7 +29,12 @@ test('real NSIS legacy upgrade, safe uninstall, and pre-uninstall failure keep f
   const stage=path.join(root,'package'), installed=path.join(root,'installed');
   write(stage,'CanvasFlow.exe','new app'); write(stage,'resources/app.asar','new asar');
   write(stage,'resources/runtime/program.dll','new dll');
-  const wrapper=prepareInstaller(stage), old=path.join(root,'old.exe'), next=path.join(root,'new.exe');
+  const deepFile=path.join('resources', 'nested'.repeat(18), 'runtime'.repeat(14), 'preserve-me.js');
+  write(stage,deepFile,'long archive path');
+  const wrapper=await prepareWindowsInstaller(stage), old=path.join(root,'old.exe'), next=path.join(root,'new.exe');
+  const archive=path.join(root,'fixture.7z');
+  ok(run(path.join(process.env.SystemRoot,'System32','tar.exe'), ['--format=7zip','-cf',archive,'-C',stage,'.']));
+  const corruptArchive=path.join(root,'corrupt-archive');
   const dummy=write(root,'old.bin','old app');
   const builderRequire=require('node:module').createRequire(require.resolve('electron-builder',{paths:[path.resolve(__dirname,'../tools/desktop')]}));
   const templates=path.join(path.dirname(builderRequire.resolve('app-builder-lib/package.json')),'templates/nsis');
@@ -91,7 +96,12 @@ ${dispatch[0]}
  CopyFiles /SILENT "$INSTDIR\\Uninstall CanvasFlow.exe" "${q(path.join(root,'run-old.exe'))}"
  ExecWait '"${q(path.join(root,'run-old.exe'))}" /S _?=$INSTDIR' $0
  SetOutPath "$INSTDIR"
- File /r "${q(stage)}\\*.*"
+ File /oname=$PLUGINSDIR\\fixture.7z "${q(archive)}"
+ StrCpy $2 "$PLUGINSDIR\\fixture.7z"
+ IfFileExists "${q(corruptArchive)}" 0 extract
+ StrCpy $2 "${q(corruptArchive)}"
+ extract:
+ !insertmacro customExtract7z "$2"
  WriteUninstaller "$INSTDIR\\Uninstall CanvasFlow.exe"
  !insertmacro customInstall
 SectionEnd
@@ -111,10 +121,11 @@ SectionEnd
   write(installed,'userdata/data/project.json','saved project');
   write(installed,'resources/runtime/custom.png','saved image');
   ok(runFixture(next,['/S']));
+  assert.equal(fs.readFileSync(path.join(installed,deepFile),'utf8'),'long archive path');
   assert.equal(fs.readFileSync(path.join(installed,'CanvasFlow.exe'),'utf8'),'new app');
   assert.equal(fs.readFileSync(path.join(installed,'userdata/data/project.json'),'utf8'),'saved project');
   assert.equal(fs.readFileSync(path.join(installed,'resources/runtime/custom.png'),'utf8'),'saved image');
-  assert(fs.readdirSync(root).some(n=>n.includes('.CanvasFlow-upgrade-backup-')));
+  assert.equal(fs.readdirSync(root).filter(n=>n.includes('.CanvasFlow-upgrade-backup-')).length,0);
   write(installed,'desktop-config.json','{"dataDirectory":"resources/runtime"}');
   const uninstaller=path.join(root,'run-new.exe');
   fs.copyFileSync(path.join(installed,'Uninstall CanvasFlow.exe'),uninstaller);
@@ -123,8 +134,20 @@ SectionEnd
   assert(fs.existsSync(path.join(installed,'userdata/data/project.json')),'userdata is retained');
   assert(fs.existsSync(path.join(installed,'resources/runtime/custom.png')),'custom data under a program directory is retained');
   assert(fs.existsSync(path.join(installed,'resources/runtime/program.dll')),'configured internal data takes precedence over a package filename');
+  // A failed extraction returns an installer error and keeps the pre-upgrade recovery copy.
+  ok(runFixture(old,['/S']));
+  write(installed,'userdata/data/after-corruption.json','recover me');
+  fs.writeFileSync(corruptArchive,'damaged archive');
+  assert.equal(runFixture(next,['/S']).status,2);
+  const recoveries=fs.readdirSync(root).filter(n=>n.includes('.CanvasFlow-upgrade-backup-'));
+  assert.ok(recoveries.some(n=>{
+    const file=path.join(root,n,'files/userdata/data/after-corruption.json');
+    return fs.existsSync(file) && fs.readFileSync(file,'utf8')==='recover me';
+  }));
+  fs.unlinkSync(corruptArchive);
   // Prepare must fail BEFORE the legacy uninstaller can erase anything.
   ok(runFixture(old,['/S']));
+  write(installed,'userdata/data/project.json','saved project');
   const outside=path.join(root,'outside'); write(outside,'important.txt','keep');
   fs.symlinkSync(outside,path.join(installed,'link'),'junction');
   assert.equal(runFixture(next,['/S']).status,2);

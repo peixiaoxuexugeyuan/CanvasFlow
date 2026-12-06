@@ -37,6 +37,7 @@ const contracts = {'vid-model':{
   providerContract:{max_image:2,max_audio:1,max_video:1,apiReferenceModes:['text2video','singleImage2video','frames2video','mixed2video']},
   params:[
     {name:'mode',type:'select',options:['wensheng','shouweizhen','cankaosheng'].map(value=>({value}))},
+    {name:'duration',type:'number',min:4,max:30},
     {name:'images',type:'upload',label:'首尾帧'}, {name:'reference_video',type:'upload'}, {name:'audio',type:'upload'}
   ]
 }, 'vid-ref-model':{
@@ -49,6 +50,281 @@ const assets = [
   {id:'sound',name:'配乐',kind:'audio',url:'/media/sound.wav'},
   {id:'clip',name:'运镜素材',kind:'video',url:'https://assets.example.test/clip.mp4'}
 ];
+
+async function exerciseRelight(page, origin, access, generated) {
+  const models = [
+    {id:'image-a', name:'棚拍模型', model:'studio-image', provider:'供应商甲', imageReferences:{min:0,max:3}},
+    {id:'image-b', name:'棚拍模型', model:'studio-image', provider:'供应商乙', imageReferences:{min:0,max:3}},
+    {id:'single-ref', name:'单图模型', model:'single-image', provider:'供应商甲', imageReferences:{min:1,max:1}},
+    {id:'text-only', name:'文生图模型', model:'no-reference', provider:'供应商甲', imageReferences:{min:0,max:0}}
+  ];
+  catalog.models.t2i = models;
+  const source = '/media/start.png';
+  const response = await page.request.post(origin+'/api/projects', {headers:access.headers, data:{
+    projectName:'打光模型测试', nodes:[{id:'subject', type:'image', left:320, top:150, previewMedia:source, modelId:'single-ref'}], edges:[]
+  }});
+  assert.ok(response.ok());
+  const {project} = await response.json();
+  await page.goto(origin+'/?project='+project.id);
+  await page.locator('[data-node-id=subject] .media-preview').click();
+  await page.locator('#nodeQuickToolbar [data-quick-tool=relight]').click();
+  const panel = page.locator('#relightEditor');
+  const picker = panel.locator('footer select[data-rl-model]');
+  const apply = panel.locator('[data-rl-apply]');
+  for (const model of models.slice(0,2)) {
+    const option = picker.locator('option[value="'+model.id+'"]');
+    await option.waitFor({state:'attached'});
+    const label = await option.textContent();
+    assert.ok(label.includes(model.name) && label.includes(model.provider), label);
+  }
+  assert.equal(await picker.locator('option[value=text-only]').count(), 0);
+  const start = generated.image.length;
+  assert.equal(await picker.inputValue(), 'single-ref');
+  await picker.selectOption(models[1].id);
+  await panel.locator('[data-rl-dir=top]').click();
+  await panel.locator('[data-rl-reset]').click();
+  assert.equal(await picker.inputValue(), models[1].id, 'resetting the lighting preserves the selected model');
+  await picker.selectOption('single-ref');
+  assert.ok(await apply.isDisabled(), 'selecting a model alone must not submit a lighting change');
+  await panel.locator('[data-rl-smart]').click();
+  await panel.locator('[data-rl-ref-file]').setInputFiles(path.join(root, 'assets/agent-skills/cover-2.png'));
+  const ref = panel.locator('[data-rl-ref-img]');
+  await ref.waitFor();
+  const data = await ref.getAttribute('src');
+  assert.ok(data.startsWith('data:image/png;base64,'));
+  assert.equal(await picker.locator('option[value=single-ref]').count(), 0);
+  assert.equal(await picker.inputValue(), '', 'an explicit choice must never fall back silently');
+  assert.ok(await apply.isDisabled());
+  await picker.selectOption(models[0].id);
+  catalog.models.t2i = models.filter(model => model.id !== models[0].id);
+  await apply.click();
+  await picker.locator('option[value="image-a"]').waitFor({state:'detached'});
+  assert.equal(await picker.inputValue(), '', 'a provider disabled after selection requires a new choice');
+  assert.ok(await apply.isDisabled());
+  assert.equal(await page.locator('.flow-node').count(), 1);
+  await picker.selectOption(models[1].id);
+  assert.equal(generated.image.length, start);
+  const request = page.waitForRequest(req => req.method()==='POST' && new URL(req.url()).pathname==='/api/ai/image-generate');
+  await apply.click();
+  const result = (await request).postDataJSON();
+  assert.equal(result.modelId, models[1].id, 'the chosen provider-specific model ID must reach the image task');
+  assert.equal(result.projectId, project.id);
+  assert.ok(result.asyncTask);
+  assert.equal(result.referenceImages.length, 2);
+  assert.equal(result.referenceImages[0], source);
+  assert.ok([data,'/media/uploaded-cover.png'].includes(result.referenceImages[1]), 'the second input is the uploaded lighting reference');
+  await panel.waitFor({state:'hidden'});
+  const output = page.locator('[data-node-id="'+result.outputId+'"]');
+  assert.equal(await output.getAttribute('data-model-id'), models[1].id);
+  assert.ok(await page.evaluate(id => window.CanvasFlowConnections.getEdges().some(e => e.source==='subject' && e.target===id), result.outputId));
+  await page.locator('[data-applied-generation-job-id="image-'+(start+1)+'"]').waitFor({state:'attached'});
+  assert.equal(generated.image.length, start+1);
+  const stored = await page.request.get(origin+'/api/projects/'+project.id, {headers:access.headers});
+  assert.ok(stored.ok());
+  const saved = (await stored.json()).project;
+  assert.equal(saved.nodes.find(node => node.id===result.outputId)?.modelId, models[1].id);
+  assert.equal(saved.edges.filter(edge => edge.target===result.outputId).length, 2);
+}
+
+async function exerciseImageBackground(page, origin, access) {
+  catalog.models.t2i = [imageModel];
+  specs.image[imageModel.model].push(row('background','透明背景',['auto','opaque','transparent']));
+  const created = await page.request.post(origin+'/api/projects', {headers:access.headers, data:{
+    projectName:'背景设置', nodes:[{id:'picture',type:'image',left:300,top:120,mediaPrompt:'一朵花'}], edges:[]
+  }});
+  assert.ok(created.ok());
+  const {project} = await created.json();
+  await page.goto(origin+'/?project='+project.id);
+  const openSettings = async () => {
+    await page.locator('[data-node-id=picture] .node-title').click();
+    await page.locator('#imageAspectSelectBtn').click();
+    return page.getByRole('group', {name:'背景', exact:true});
+  };
+  let options = await openSettings();
+  assert.deepEqual(await options.getByRole('button').allTextContents(), ['自动','保留背景','透明背景']);
+  assert.equal(await page.locator('[data-image-upstream-field=background]').count(), 0);
+  for (const [label, value] of [['保留背景','opaque'], ['自动','auto'], ['透明背景','transparent']]) {
+    const saved = page.waitForResponse(res => res.request().method()==='PUT' && res.url().endsWith('/api/projects/'+project.id)
+      && res.request().postDataJSON()?.imageGenerationSettings?.modelOptions?.background===value);
+    await options.getByRole('button', {name:label, exact:true}).click();
+    assert.ok((await saved).ok());
+  }
+  await page.reload();
+  options = await openSettings();
+  assert.equal(await options.getByRole('button', {name:'透明背景'}).getAttribute('aria-pressed'), 'true');
+  await page.locator('#imageAspectSelectBtn').click();
+  await page.locator('#promptInput').fill('一朵花');
+  const submit = page.waitForRequest(req => req.method()==='POST' && new URL(req.url()).pathname==='/api/ai/image-generate');
+  await page.locator('#generateImageBtn').click();
+  assert.equal((await submit).postDataJSON().modelOptions.background,'transparent');
+  specs.image[imageModel.model].pop();
+  await page.reload();
+  options = await openSettings();
+  assert.ok(await options.getByRole('button', {name:'透明背景'}).isDisabled());
+  assert.equal(await options.getByRole('button', {name:'自动'}).getAttribute('aria-pressed'), 'true');
+}
+
+async function exerciseElementNode(page, origin, access) {
+  page.setDefaultTimeout(8000);
+  const template = {type:'model',top:80,jobStatus:'completed',generated:true};
+  const projectResponse = await page.request.post(origin+'/api/projects', {headers:access.headers, data:{
+    projectName:'元素替换集成测试', nodes:[
+      {...template,id:'clip-a',title:'原片 A',left:150,videoUrl:'/media/clip-a.mp4',trimStart:0.1,trimEnd:0.8},
+      {...template,id:'clip-b',title:'原片 B',left:550,videoUrl:'/media/clip-b.mp4'},
+      {id:'canvas-image',title:'角色图片',type:'image',left:950,top:80,previewMedia:'/media/start.png'}],edges:[]
+  }});
+  assert.ok(projectResponse.ok());
+  const {project} = await projectResponse.json();
+  const clipPath = path.join(root,'tools/openfilm/node_modules/openfilm/library/transitions/wipe/preview.mp4');
+  await page.route(/\/media\/clip-(?:a|b|upload)\.mp4$/, route => route.fulfill({contentType:'video/mp4',path:clipPath}));
+  await page.goto(origin+'/?project='+project.id);
+  await page.locator('[data-node-id=clip-a] .node-title').click();
+  await page.locator('#nodeQuickToolbar').getByRole('button',{name:'元素替换',exact:true}).click();
+  const card = page.locator('.element-replace-node').first();
+  await card.locator('[data-ve=prompt]').waitFor();
+  const id = await card.getAttribute('data-node-id');
+  const sources = () => page.evaluate(id => window.CanvasFlowConnections.getEdges().filter(e=>e.target===id).map(e=>e.source).sort(),id);
+  assert.deepEqual(await sources(), ['clip-a']);
+  const player = card.locator('.ve-source video');
+  assert.equal(await player.getAttribute('src'), '/media/clip-a.mp4');
+  async function choose(kind, title) {
+    await card.locator(kind==='video' ? '[data-ve=source]' : '[data-ve=images]').click();
+    const box = card.locator('[data-ve='+kind+'-picker]');
+    await box.getByRole('button',{name:'从画布选择'}).click();
+    await box.getByRole('button',{name:title,exact:true}).click();
+  }
+  await choose('video','原片 B');
+  await choose('image','角色图片');
+  assert.deepEqual(await sources(), ['canvas-image','clip-b']);
+  await card.locator('[data-ve=images]').click();
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser',{timeout:15000}),
+    card.locator('[data-ve=image-picker]').getByRole('button',{name:'上传图片'}).click()]);
+  await chooser.setFiles(path.join(root,'assets/agent-skills/cover-2.png'));
+  await card.locator('[data-ve=thumbs] img[src="/media/uploaded-cover.png"]').waitFor();
+  const uploadId = await page.locator('.image-node[data-preview-media="/media/uploaded-cover.png"]').getAttribute('data-node-id');
+  const inputIds = ['canvas-image','clip-b',uploadId].sort();
+  assert.deepEqual(await sources(),inputIds);
+  await card.locator('[data-mode=motion]').click();
+  const typed = '按照原片动作让角色移动';
+  const saved = page.waitForResponse(resp => resp.ok() && new URL(resp.url()).pathname==='/api/projects/'+project.id
+    && resp.request().method()==='PUT' && resp.request().postDataJSON().nodes?.find(n=>n.id===id)?.elementDraft?.prompt===typed);
+  await card.locator('[data-ve=prompt]').fill(typed);
+  await saved;
+  await page.reload();
+  await card.locator('[data-ve=prompt]').waitFor();
+  assert.equal(await card.locator('[data-ve=prompt]').inputValue(),'按照原片动作让角色移动');
+  assert.equal(await player.getAttribute('src'),'/media/clip-b.mp4');
+  assert.equal(await card.locator('[data-ve=thumbs] img').count(),2);
+  assert.deepEqual(await sources(),inputIds);
+  await card.locator('.node-title').click({button:'right'});
+  await page.locator('#nodeMenu [data-node-action=duplicate]').click();
+  const copy = page.locator('.element-replace-node').last();
+  assert.equal(await copy.locator('[data-ve=prompt]').inputValue(),'按照原片动作让角色移动');
+  assert.equal(await copy.locator('.ve-source video').getAttribute('src'),'/media/clip-b.mp4');
+  assert.equal(await copy.locator('[data-ve=thumbs] img').count(),2);
+  await page.keyboard.press('Control+z');
+  await page.waitForFunction(() => document.querySelectorAll('.element-replace-node').length === 1);
+  assert.deepEqual(await sources(),inputIds);
+  await card.locator('.node-title').click();
+  await card.locator('[data-ve=source]').click();
+  const [videoFile] = await Promise.all([page.waitForEvent('filechooser'),
+    card.locator('[data-ve=video-picker]').getByRole('button',{name:'上传视频'}).click()]);
+  await videoFile.setFiles(clipPath);
+  const uploadedVideo = page.locator('.flow-node[data-node=model][data-video-url="/media/clip-upload.mp4"]');
+  await uploadedVideo.waitFor({state:'attached'});
+  assert.deepEqual(await sources(),['canvas-image',uploadId,await uploadedVideo.getAttribute('data-node-id')].sort());
+  await card.locator('[data-ve=trim]').click();
+  const trim = page.getByRole('dialog',{name:'截取视频片段'});
+  await trim.locator('.video-trim-start').fill('0.1');
+  await trim.getByRole('button',{name:'应用'}).click();
+  assert.equal(Number(await uploadedVideo.getAttribute('data-trim-start')),0.1);
+  await page.locator('#undoBtn').click();
+  await page.locator('#undoBtn').click();
+  await uploadedVideo.waitFor({state:'detached'});
+  assert.deepEqual(await sources(),inputIds);
+  assert.equal(await player.getAttribute('src'),'/media/clip-b.mp4');
+  await page.locator('#fitBtn').click();
+  await card.locator('[data-ve=source]').click();
+  await card.locator('[data-ve=video-picker]').getByRole('button',{name:'从画布选择'}).click();
+  await page.locator('[data-node-id=clip-a] .node-title').click();
+  assert.equal(await player.getAttribute('src'),'/media/clip-a.mp4');
+  assert.deepEqual(await sources(),['canvas-image','clip-a',uploadId].sort());
+}
+
+async function exerciseVideoDurations(page, origin, access) {
+  const legacy = {id:'duration-range',model:'legacy-range',name:'旧范围模型',
+    params:{video:{minDuration:5,maxDuration:15}}};
+  const discrete = {id:'duration-steps',model:'legacy-steps',name:'旧档位模型'};
+  const options = ['5','10','15'].map(value => ({label:value,value}));
+  const oldContract = {params:[{name:'duration',type:'select',options}],providerContract:{minDuration:5,maxDuration:15}};
+  await page.route('**/api/ai/models',route => route.fulfill({json:{models:{video:[legacy,discrete],t2i:[]}}}));
+  await page.route('**/api/model-specs',route => route.fulfill({json:{
+    specs:{video:{[discrete.model]:[row('duration','时长',['5','10','15'])]}},
+    contracts:{[discrete.id]:oldContract},
+  }}));
+  const created = await page.request.post(origin+'/api/projects',{headers:access.headers,data:{
+    projectName:'时长输入回归',zoom:.7,generationSettings:{modelId:legacy.id,referenceMode:'text2video',duration:'5 秒'},
+    nodes:[{id:'shot',type:'model',title:'镜头',left:260,top:100}],edges:[],
+  }});
+  assert.ok(created.ok());
+  const {project} = await created.json();
+  const url = origin + '/?project=' + project.id;
+  await page.goto(url);
+  const title = page.locator('#canvasStage [data-node-id=shot] .node-title');
+  const canvasPrompt = page.locator('#promptInput');
+  const modelButton = page.locator('#modelSelectBtn');
+  const spec = page.locator('#videoSpecSelectBtn');
+  const slider = page.getByRole('slider',{name:'视频时长',exact:true});
+  async function assertBounds(control) {
+    assert.deepEqual(await control.evaluate(el => [el.min,el.max,el.step]),['4','30','1']);
+  }
+  const seconds = value => parseInt(value,10);
+  async function submit(button, modelId, duration, isStudio) {
+    const submitted = page.waitForRequest(req => new URL(req.url()).pathname === '/api/generate' && req.method() === 'POST');
+    await button.click();
+    const body = (await submitted).postDataJSON();
+    assert.equal(body.generationSettings.modelId || body.modelId,modelId);
+    assert.equal(seconds(body.generationSettings.duration),duration);
+    if (isStudio) assert.equal(seconds(body.studioDraft.settings.duration),duration);
+  }
+  // Return a terminal test error so that the same canvas node can submit the next duration.
+  await page.route('**/api/generate',route=>route.fulfill({status:422,json:{error:'测试已截获提交'}}));
+  await title.click();
+  await canvasPrompt.fill('列车驶过雪地。');
+  for (const [modelId,duration,key] of [[legacy.id,4,'Home'],[discrete.id,7,'Home'],[discrete.id,30,'End']]) {
+    await modelButton.click();
+    await page.locator('[data-choice-group="model"][data-choice-value="'+modelId+'"]').click();
+    await spec.click();
+    await assertBounds(slider);
+    await slider.press(key);
+    if (duration === 7) for (let n=4; n<7; n++) await slider.press('ArrowRight');
+    assert.equal(await slider.inputValue(),String(duration));
+    assert.equal(await page.getByRole('spinbutton',{name:'输入视频时长',exact:true}).inputValue(),String(duration));
+    await spec.click();
+    await submit(page.locator('#generateBtn'),modelId,duration,false);
+  }
+  await page.goto(url);
+  await title.click();
+  await spec.click();
+  assert.equal(await slider.inputValue(),'30','Saved canvas duration survives reopening the project');
+  await spec.click();
+  const studio = page.locator('.generation-studio');
+  const studioTab = page.locator('[data-view="video-studio"]');
+  const durationField = studio.locator('[name=duration]');
+  await studioTab.click();
+  for (const [modelId,duration] of [[legacy.id,4],[discrete.id,7],[discrete.id,30]]) {
+    await studio.locator('[name=model]').selectOption(modelId);
+    await assertBounds(durationField);
+    await durationField.fill(String(duration));
+    await studio.locator('[name=prompt]').fill('午后一列火车驶过。');
+    await submit(studio.locator('button[type=submit]'),modelId,duration,true);
+  }
+  await page.reload();
+  await studioTab.click();
+  await studio.locator('[name=model]:enabled').waitFor();
+  assert.equal(await studio.locator('[name=model]').inputValue(),discrete.id);
+  assert.equal(await durationField.inputValue(),'30','Studio draft restores the submitted seconds');
+}
 
 let browser;
 async function main() {
@@ -73,6 +349,7 @@ async function main() {
     if(endpoint==='/api/agent/community-skills')return route.fulfill({json:{skills:[]}});
     if(req.method()==='POST' && endpoint==='/api/media'){
       uploads.push({type:req.headers()['content-type'], name:req.headers()['x-media-name'], bytes:req.postDataBuffer()});
+      if(req.headers()['content-type']==='video/mp4')return route.fulfill({json:{media:{kind:'video',url:'/media/clip-upload.mp4'}}});
       return route.fulfill({json:{media:{kind:'image',url:uploadUrl}}});
     }
     if(endpoint.startsWith('/media/') && endpoint.endsWith('.png'))return route.fulfill({contentType:'image/png',path:path.join(root,'assets/agent-skills/cover-1.png')});
@@ -81,6 +358,10 @@ async function main() {
       const kind=url.searchParams.get('kind'), status=url.searchParams.get('status');
       const list=(jobs[kind]||[]).filter(j=>!status||j.status===status);
       return route.fulfill({json:{jobs:list,total:list.length,activeCount:0}});
+    }
+    if(endpoint.startsWith('/api/jobs/')){
+      const job = [...jobs.image,...jobs.video].find(job => endpoint === '/api/jobs/'+job.id);
+      if(job)return route.fulfill({json:{job}});
     }
     if(req.method()==='POST' && ['/api/ai/image-generate','/api/generate'].includes(endpoint)){
       const kind=endpoint.endsWith('image-generate')?'image':'video', body=req.postDataJSON();
@@ -121,8 +402,14 @@ async function main() {
     assert.doesNotMatch(await page.locator('#toastText').textContent(), /模板还在加载中/);
     return generated[kind][number-1];
   };
-  await page.goto(require('./local-browser-access.cjs')(root,tempData,origin).link);
+  const access = require('./local-browser-access.cjs')(root,tempData,origin);
+  await page.goto(access.link);
   await page.waitForURL(origin+'/');
+  if (process.argv.includes('--video-duration')) {
+    await exerciseVideoDurations(page,origin,access);
+    console.log('4, 7 and 30 seconds passed on canvas and in the video studio.');
+    return;
+  }
   await open('image');
   assert.equal(await page.locator('.main-area > .topbar').isHidden(), true);
   await studio.locator('.studio-hero-art').evaluate(img => img.decode());
@@ -167,7 +454,8 @@ async function main() {
   await studio.locator('[data-submit-status]').filter({hasText:'尾帧'}).waitFor();
   assert.equal(generated.video.length,0);
   await choose('lastFrame','最后一帧');
-  await studio.locator('[name=duration]').selectOption('10');
+  await studio.locator('[name=duration]').fill('10');
+  await prompt.click();
   await capture('video-frames');
   const frames=await submit('video',1);
   assert.equal(frames.modelId,videoModel.id);
@@ -270,8 +558,12 @@ async function main() {
   assert.equal(reference.generationSettings.referenceMode,'image2video');
   assert.deepEqual(reference.referenceImages,[uploadUrl]);
   assert.equal(reference.studioDraft.refs.imageRefs[0].url,uploadUrl);
+  await exerciseRelight(page, origin, access, generated);
+  await exerciseElementNode(page, origin, access);
+  await exerciseImageBackground(page, origin, access);
+  await exerciseVideoDurations(page,origin,access);
   assert.deepEqual(errors,[]);
-  console.log('Studio app paths passed: image drafts and history, asset picker and binary upload, frame order, mixed reference requests, background image batches, first-frame and ordinary reference shortcuts with picker upload.');
+  console.log('Studio app paths passed: image drafts, video references, model selection, relight requests, element edit uploads, reference graph, trim, save, reload, duplicate, undo.');
 }
 main().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{
   await browser?.close();

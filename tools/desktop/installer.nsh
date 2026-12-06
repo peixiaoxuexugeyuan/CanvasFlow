@@ -102,6 +102,19 @@ Function un.CanvasFlowRemoveOwnedPath
     Pop $R0
 FunctionEnd
 !else
+  !ifndef CANVASFLOW_ARCHIVE_EXTRACTOR
+    !error "Build the Windows installer with prepareWindowsInstaller to include its archive extractor."
+  !endif
+  !macro customExtract7z archive
+    !define CANVASFLOW_HAS_CHECKED_EXTRACT
+    nsExec::ExecToLog '"$PLUGINSDIR\canvasflow-7za.exe" x -y -bso0 -bsp0 "-o$INSTDIR" "${archive}"'
+    Pop $R0
+    ${If} $R0 != 0
+      MessageBox MB_OK|MB_ICONSTOP "CanvasFlow could not extract all program files. Setup stopped. Your verified recovery copy is retained." /SD IDOK
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+  !macroend
   !include "getProcessInfo.nsh"
   Var pid
 
@@ -115,6 +128,14 @@ FunctionEnd
     !insertmacro IS_POWERSHELL_AVAILABLE
     !insertmacro _CHECK_APP_RUNNING
     InitPluginsDir
+    File /oname=$PLUGINSDIR\canvasflow-7za.exe "${CANVASFLOW_ARCHIVE_EXTRACTOR}"
+    nsExec::ExecToLog '"$PLUGINSDIR\canvasflow-7za.exe" i -bso0'
+    Pop $R0
+    ${If} $R0 != 0
+      MessageBox MB_OK|MB_ICONSTOP "CanvasFlow could not start its archive extractor. Setup stopped before removing the existing version." /SD IDOK
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
     Push $OUTDIR
     SetOutPath "$PLUGINSDIR"
     File /oname=canvasflow-upgrade.ps1 "${CANVASFLOW_UPGRADE_HELPER}"
@@ -131,10 +152,13 @@ FunctionEnd
   !macroend
 
   !macro customInstall
+    !ifndef CANVASFLOW_HAS_CHECKED_EXTRACT
+      !error "Missing complete archive extraction. Install the locked desktop build dependencies with pnpm."
+    !endif
     !ifndef CANVASFLOW_HAS_UPGRADE_PREFLIGHT
       !error "Missing mandatory pre-uninstall hook. Install the locked desktop build dependencies with pnpm."
     !endif
-    nsExec::ExecToLog '"$PowerShellPath" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\canvasflow-upgrade.ps1" -Mode Restore -InstallDirectory "$INSTDIR" -StateFile "$PLUGINSDIR\canvasflow-upgrade-state.json"'
+    nsExec::ExecToLog '"$PowerShellPath" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\canvasflow-upgrade.ps1" -Mode Restore -CleanupAfterRestore -InstallDirectory "$INSTDIR" -StateFile "$PLUGINSDIR\canvasflow-upgrade-state.json"'
     Pop $R0
     ${If} $R0 != 0
       MessageBox MB_OK|MB_ICONSTOP "CanvasFlow data could not be restored automatically. Do not delete the CanvasFlow-upgrade-backup folder beside the previous installation; it contains the verified recovery files." /SD IDOK

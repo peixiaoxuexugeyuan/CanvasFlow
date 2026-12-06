@@ -1,11 +1,13 @@
 import io
+import socket
+import ssl
 import unittest
 from urllib.request import Request
 from urllib.error import URLError
 from network_security import SafeRedirect, http_origin, open_http_url
 from network_security import validate_provider_access,network_access,check_network_url,NetworkAccessError
-from unittest.mock import patch
-from network_security import CheckedHTTPConnection
+from unittest.mock import Mock, patch
+from network_security import CheckedHTTPConnection, CheckedHTTPSConnection, TLSHandshakeEOF, LoopbackConnectTimeout
 import http.client
 import threading
 from http.server import HTTPServer,BaseHTTPRequestHandler
@@ -85,6 +87,116 @@ class NetworkSecurityTests(unittest.TestCase):
         try:
             with network_access('admin'),open_http_url(f'http://127.0.0.1:{server.server_port}/'):pass
         finally:server.shutdown();server.server_close();thread.join()
+
+    def test_loopback_post_recovers_from_one_tcp_connect_timeout(self):
+        bodies = []
+
+        class Provider(BaseHTTPRequestHandler):
+            def do_POST(self):
+                bodies.append(self.rfile.read(int(self.headers['Content-Length'])))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'complete')
+
+            def log_message(self, *_):
+                pass
+
+        dial = socket.create_connection
+        dial_timeouts = []
+
+        def transient_timeout(address, timeout, source_address):
+            dial_timeouts.append(timeout)
+            if len(dial_timeouts) == 1:
+                raise TimeoutError('TCP handshake timed out')
+            return dial(address, timeout, source_address)
+
+        with HTTPServer(('127.0.0.1', 0), Provider) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                req = Request(f'http://127.0.0.1:{server.server_port}/generate', data=b'test prompt')
+                with patch('network_security.socket.create_connection', side_effect=transient_timeout):
+                    with open_http_url(req, timeout=10) as response:
+                        self.assertEqual(response.read(), b'complete')
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(bodies, [b'test prompt'])
+        self.assertEqual(len(dial_timeouts), 2)
+        self.assertEqual(dial_timeouts[0], 2)
+        self.assertLessEqual(dial_timeouts[1], 10)
+
+    def test_tcp_retry_is_limited_to_loopback_connect_timeouts(self):
+        targets = [('127.0.0.1', TimeoutError, LoopbackConnectTimeout, 2),
+                   ('[::1]', TimeoutError, LoopbackConnectTimeout, 2),
+                   ('localhost', ConnectionRefusedError, ConnectionRefusedError, 1),
+                   ('example.test', TimeoutError, TimeoutError, 1)]
+        for host, failure, expected, attempts in targets:
+            with self.subTest(host=host), patch('network_security.socket.create_connection', side_effect=failure) as dial:
+                connection = CheckedHTTPConnection(host, url='http://' + host, timeout=10)
+                with self.assertRaises(expected):
+                    connection.request('POST', '/generate', body=b'test')
+                self.assertEqual(dial.call_count, attempts)
+                self.assertIsNone(connection.sock)
+
+    def test_loopback_read_timeout_preserves_read_budget_and_never_reposts(self):
+        connection = CheckedHTTPConnection('localhost', url='http://localhost', timeout=90)
+        sock = Mock()
+        sock.makefile.return_value.readline.side_effect = TimeoutError('reading response')
+        with patch('network_security.socket.create_connection', return_value=sock) as dial:
+            connection.request('POST', '/generate', body=b'test')
+            sock.settimeout.assert_called_once_with(90)
+            with self.assertRaises(TimeoutError):
+                connection.getresponse()
+        dial.assert_called_once()
+        self.assertEqual(sum(call.args == (b'test',) for call in sock.sendall.call_args_list), 1)
+        connection.close()
+
+    def test_handshake_retry_preserves_proxy_tunnel_and_validates_peer_before_post(self):
+        connection = CheckedHTTPSConnection('proxy.example', url='https://origin.example/v1', via_proxy=True)
+        connection.set_tunnel('origin.example', 443)
+        first, second, tls_socket = Mock(), Mock(), Mock()
+        connection._create_connection = Mock(side_effect=[first, second])
+        connection._tunnel = Mock()
+        with (patch.object(connection._context, 'wrap_socket', side_effect=[ssl.SSLEOFError(), tls_socket]) as wrap,
+              patch('network_security.check_connected_peer') as check):
+            connection.request('POST', '/v1', body=b'one prompt')
+            check.assert_called_once_with(connection, 'https://origin.example/v1')
+        self.assertEqual(connection._tunnel.call_count, 2)
+        self.assertEqual([call.kwargs['server_hostname'] for call in wrap.call_args_list], ['origin.example'] * 2)
+        first.close.assert_called_once()
+        first.sendall.assert_not_called()
+        self.assertEqual([call.args[0] for call in tls_socket.sendall.call_args_list].count(b'one prompt'), 1)
+        tls_socket.makefile.return_value = io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK')
+        self.assertEqual(connection.getresponse().read(), b'OK')
+        connection.close()
+
+    def test_repeated_handshake_eof_is_bounded_and_does_not_retry_cert_errors(self):
+        for failure, raised, attempts in ((ssl.SSLEOFError(), TLSHandshakeEOF, 2),
+                                          (ssl.SSLCertVerificationError(), ssl.SSLCertVerificationError, 1)):
+            with self.subTest(raised=raised):
+                connection = CheckedHTTPSConnection('origin.example', url='https://origin.example/v1')
+                sockets = [Mock() for _ in range(attempts)]
+                connection._create_connection = Mock(side_effect=sockets)
+                with patch.object(connection._context, 'wrap_socket', side_effect=failure):
+                    with self.assertRaises(raised):
+                        connection.request('POST', '/v1', body=b'one prompt')
+                connection.close()
+                self.assertEqual(connection._create_connection.call_count, attempts)
+                for sock in sockets:
+                    sock.sendall.assert_not_called()
+
+    def test_send_eof_never_reconnects(self):
+        connection = CheckedHTTPSConnection('origin.example', url='https://origin.example/v1')
+        connection._create_connection = Mock(return_value=Mock())
+        tls_socket = Mock()
+        tls_socket.sendall.side_effect = [None, ssl.SSLEOFError()]
+        with patch.object(connection._context, 'wrap_socket', return_value=tls_socket):
+            with self.assertRaises(ssl.SSLEOFError):
+                connection.request('POST', '/v1', body=b'one prompt')
+        self.assertEqual(tls_socket.sendall.call_count, 2)
+        connection._create_connection.assert_called_once()
+        connection.close()
 
 
 if __name__=='__main__': unittest.main()

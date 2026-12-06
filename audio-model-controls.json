@@ -1,0 +1,1689 @@
+{
+  "mureka-8": {
+    "properties": {
+      "instrumental": {
+        "component": "switch",
+        "default": 1,
+        "displayName": "纯乐器",
+        "originalField": "force_instrumental"
+      },
+      "prompt": {
+        "description": "",
+        "maxLength": 1024,
+        "modeTypeMaxLengths": {
+          "lyrics2audio": 5000
+        },
+        "modeTypePlaceholders": {
+          "lyrics2audio": {
+            "placeholder": "输入歌词，生成的歌曲将演唱这段歌词",
+            "placeholderI18nKey": "schema:lyricsPromptPlaceholder"
+          }
+        },
+        "placeholder": "描述您想要的音乐"
+      },
+      "modeType": {
+        "originalField": "modeType",
+        "items": {
+          "text2audio": [
+            0,
+            0
+          ],
+          "lyrics2audio": [
+            0,
+            0
+          ],
+          "audio2audio": [
+            1,
+            1
+          ],
+          "image2audio": [
+            1,
+            1
+          ],
+          "video2audio": [
+            1,
+            1
+          ]
+        }
+      },
+      "musicStyle": {
+        "displayName": "音乐风格",
+        "enum": [
+          "流行音乐",
+          "摇滚",
+          "爵士",
+          "R&B",
+          "电子舞曲",
+          "氛围音乐",
+          "民谣",
+          "拉丁",
+          "K-POP",
+          "J-POP",
+          "House",
+          "Gospel",
+          "LO-FI"
+        ],
+        "maxSelected": 5
+      }
+    },
+    "config": {
+      "advancedSettings": {
+        "lyrics2audio": [],
+        "text2audio": [
+          "instrumental"
+        ],
+        "audio2audio": [
+          "instrumental"
+        ],
+        "image2audio": [],
+        "video2audio": []
+      },
+      "textModes": [
+        "text2audio",
+        "lyrics2audio"
+      ],
+      "musicFeatures": {
+        "styleTags": true,
+        "lyricsSections": true,
+        "backgroundUsage": true
+      },
+      "musicLimits": {
+        "styleMaxLength": 1024,
+        "lyricsMaxLength": 5000,
+        "combinedMaxLength": {
+          "text2audio": 1024
+        }
+      }
+    },
+    "scene": "Music"
+  },
+  "vocal-v3": {
+    "properties": {
+      "expression": {
+        "component": "singleButton",
+        "default": 0.5,
+        "displayName": "表现力",
+        "enum": [
+          {
+            "displayName": "平静",
+            "value": 1
+          },
+          {
+            "displayName": "自然",
+            "value": 0.5
+          },
+          {
+            "displayName": "丰富",
+            "value": 0
+          }
+        ],
+        "originalField": "stability"
+      },
+      "prompt": {
+        "maxLength": 5000,
+        "placeholder": "描述信息"
+      },
+      "voice": {
+        "component": "singleSelect",
+        "description": "",
+        "displayName": "音色",
+        "layout": "vertical",
+        "originalField": "voice_id"
+      },
+      "language": {
+        "displayName": "语言",
+        "originalField": "language",
+        "component": "singleSelect",
+        "default": "auto",
+        "enum": [
+          {
+            "value": "auto",
+            "displayName": "自动"
+          },
+          {
+            "value": "zh",
+            "displayName": "中文"
+          },
+          {
+            "value": "en",
+            "displayName": "英文"
+          },
+          {
+            "value": "ja",
+            "displayName": "日语"
+          },
+          {
+            "value": "ko",
+            "displayName": "韩语"
+          },
+          {
+            "value": "es-MX",
+            "displayName": "西班牙语（墨西哥）"
+          },
+          {
+            "value": "de",
+            "displayName": "德语"
+          },
+          {
+            "value": "fr",
+            "displayName": "法语"
+          },
+          {
+            "value": "pt-BR",
+            "displayName": "葡萄牙语（巴西）"
+          },
+          {
+            "value": "th",
+            "displayName": "泰语"
+          },
+          {
+            "value": "id",
+            "displayName": "印尼语"
+          },
+          {
+            "value": "vi",
+            "displayName": "越南语"
+          },
+          {
+            "value": "ms",
+            "displayName": "马来语"
+          },
+          {
+            "value": "ar",
+            "displayName": "阿拉伯语"
+          },
+          {
+            "value": "es-ES",
+            "displayName": "西班牙语（西班牙）"
+          },
+          {
+            "value": "pt-PT",
+            "displayName": "葡萄牙语（葡萄牙）"
+          },
+          {
+            "value": "fil",
+            "displayName": "菲律宾语"
+          },
+          {
+            "value": "it",
+            "displayName": "意大利语"
+          },
+          {
+            "value": "ru",
+            "displayName": "俄语"
+          },
+          {
+            "value": "nl",
+            "displayName": "荷兰语"
+          },
+          {
+            "value": "pl",
+            "displayName": "波兰语"
+          },
+          {
+            "value": "tr",
+            "displayName": "土耳其语"
+          }
+        ]
+      }
+    },
+    "config": {
+      "advancedSettings": [
+        "voice",
+        "expression",
+        "language"
+      ]
+    },
+    "scene": "Text-to-Speech"
+  },
+  "vocal-music": {
+    "properties": {
+      "duration": {
+        "component": "singleSelect",
+        "default": 30000,
+        "displayName": "音乐时长",
+        "enum": [
+          {
+            "value": "Auto",
+            "displayName": "自动"
+          },
+          {
+            "displayName": "30秒",
+            "value": 30000
+          },
+          {
+            "displayName": "1分钟",
+            "value": 60000
+          },
+          {
+            "displayName": "2分钟",
+            "value": 120000
+          },
+          {
+            "displayName": "3分钟",
+            "value": 180000
+          },
+          {
+            "displayName": "4分钟",
+            "value": 240000
+          },
+          {
+            "value": 300000,
+            "displayName": "5分钟"
+          }
+        ],
+        "layout": "horizontal",
+        "originalField": "music_length_ms",
+        "tips": "自动使用供应商默认时长；指定时长范围为5秒至5分钟。"
+      },
+      "prompt": {
+        "description": "",
+        "maxLength": 4096,
+        "placeholder": "描述信息",
+        "modeTypePlaceholders": {
+          "lyrics2audio": {
+            "placeholder": "输入歌词，可使用 [Verse]、[Chorus] 等段落标记"
+          }
+        }
+      },
+      "instrumental": {
+        "component": "switch",
+        "default": 1,
+        "displayName": "纯乐器",
+        "originalField": "force_instrumental"
+      },
+      "musicStyle": {
+        "displayName": "音乐风格",
+        "enum": [
+          "片头",
+          "片尾",
+          "转场",
+          "背景乐",
+          "高潮",
+          "氛围铺垫",
+          "燃",
+          "治愈",
+          "悬疑",
+          "悲伤",
+          "欢快",
+          "史诗",
+          "孤独",
+          "电影感",
+          "复古",
+          "赛博",
+          "清透",
+          "粗粝",
+          "梦幻",
+          "钢琴",
+          "弦乐",
+          "电子合成",
+          "吉他",
+          "鼓组",
+          "民乐",
+          "慢板",
+          "中速",
+          "快节奏",
+          "渐强",
+          "无鼓点"
+        ]
+      }
+    },
+    "config": {
+      "advancedSettings": {
+        "text2audio": [
+          "duration",
+          "instrumental"
+        ],
+        "lyrics2audio": [
+          "duration"
+        ]
+      },
+      "textModes": [
+        "text2audio",
+        "lyrics2audio"
+      ],
+      "musicFeatures": {
+        "styleTags": true,
+        "lyricsSections": true,
+        "backgroundUsage": true
+      },
+      "musicLimits": {
+        "combinedMaxLength": {
+          "text2audio": 4096,
+          "lyrics2audio": 4096
+        }
+      }
+    },
+    "scene": "Music"
+  },
+  "speech-2.8-hd": {
+    "properties": {
+      "expression": {
+        "component": "singleSelect",
+        "default": "自然",
+        "displayName": "表现力",
+        "displayNameI18nKey": "canvas:audioExpression",
+        "enum": [
+          {
+            "displayName": "平静",
+            "value": "平静"
+          },
+          {
+            "displayName": "自然",
+            "value": "自然"
+          }
+        ],
+        "originalField": "expression"
+      },
+      "modifyIntensity": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "强度",
+        "layout": "inline",
+        "max": 100,
+        "min": -100,
+        "originalField": "voice_modify_intensity",
+        "step": 1,
+        "tips": "强度调整（力量感/柔和）"
+      },
+      "modifyPitch": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "音高",
+        "layout": "inline",
+        "max": 100,
+        "min": -100,
+        "originalField": "voice_modify_pitch",
+        "step": 1,
+        "tips": "音高调整（低沉/明亮）"
+      },
+      "modifyTimbre": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "音色调节",
+        "layout": "inline",
+        "max": 100,
+        "min": -100,
+        "originalField": "voice_modify_timbre",
+        "step": 1,
+        "tips": "音色调整（磁性/清脆）"
+      },
+      "prompt": {
+        "maxLength": 10000,
+        "placeholder": "输入要合成的文本"
+      },
+      "soundEffects": {
+        "component": "singleButton",
+        "default": "",
+        "displayName": "",
+        "enum": [
+          {
+            "displayName": "无",
+            "value": ""
+          },
+          {
+            "displayName": "空旷回音",
+            "value": "spacious_echo"
+          },
+          {
+            "displayName": "礼堂广播",
+            "value": "auditorium_echo"
+          },
+          {
+            "displayName": "电话失真",
+            "value": "lofi_telephone"
+          },
+          {
+            "displayName": "电音",
+            "value": "robotic"
+          }
+        ],
+        "originalField": "voice_modify_sound_effects"
+      },
+      "speed": {
+        "component": "slider",
+        "default": 1,
+        "displayName": "语速",
+        "layout": "inline",
+        "max": 2,
+        "min": 0.5,
+        "originalField": "voice_setting_speed",
+        "step": 0.01
+      },
+      "voiceCard": {
+        "applicableAudioTools": [
+          "speech"
+        ],
+        "component": "voiceCard",
+        "default": {
+          "gender": "Female",
+          "language": "中文(普通话)",
+          "name": "少女音色",
+          "voiceId": "female-shaonv",
+          "voiceUrl": "https://video.zzzapi.xyz/catalog-media/sd-gen-save-img/genius_playground/audio/26867b52384f44d6ad5f717dbd710ff7/ed4975bb8d702870fb9a00bf1ba5ba423486311139c2e37177ea38751a58c6c9.mp3"
+        },
+        "displayName": "音色设置",
+        "originalField": "voice_setting_voice_id",
+        "voiceConfig": {
+          "allowAuto": false,
+          "filterModelKey": "minimax-speech",
+          "selectionMode": "single",
+          "submitMode": "voiceId"
+        }
+      },
+      "voicePitch": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "声调",
+        "layout": "inline",
+        "max": 12,
+        "min": -12,
+        "originalField": "voice_setting_pitch",
+        "step": 1
+      },
+      "vol": {
+        "component": "slider",
+        "default": 1,
+        "displayName": "音量",
+        "layout": "inline",
+        "max": 10,
+        "min": 0.01,
+        "originalField": "voice_setting_vol",
+        "step": 0.1
+      },
+      "language": {
+        "displayName": "语言",
+        "originalField": "language",
+        "component": "singleSelect",
+        "default": "auto",
+        "enum": [
+          {
+            "value": "auto",
+            "displayName": "自动"
+          },
+          {
+            "value": "zh",
+            "displayName": "中文"
+          },
+          {
+            "value": "en",
+            "displayName": "英文"
+          },
+          {
+            "value": "ja",
+            "displayName": "日语"
+          },
+          {
+            "value": "ko",
+            "displayName": "韩语"
+          },
+          {
+            "value": "es-MX",
+            "displayName": "西班牙语（墨西哥）"
+          },
+          {
+            "value": "de",
+            "displayName": "德语"
+          },
+          {
+            "value": "fr",
+            "displayName": "法语"
+          },
+          {
+            "value": "pt-BR",
+            "displayName": "葡萄牙语（巴西）"
+          },
+          {
+            "value": "th",
+            "displayName": "泰语"
+          },
+          {
+            "value": "id",
+            "displayName": "印尼语"
+          },
+          {
+            "value": "vi",
+            "displayName": "越南语"
+          },
+          {
+            "value": "ms",
+            "displayName": "马来语"
+          },
+          {
+            "value": "ar",
+            "displayName": "阿拉伯语"
+          },
+          {
+            "value": "es-ES",
+            "displayName": "西班牙语（西班牙）"
+          },
+          {
+            "value": "pt-PT",
+            "displayName": "葡萄牙语（葡萄牙）"
+          },
+          {
+            "value": "fil",
+            "displayName": "菲律宾语"
+          },
+          {
+            "value": "it",
+            "displayName": "意大利语"
+          },
+          {
+            "value": "ru",
+            "displayName": "俄语"
+          },
+          {
+            "value": "nl",
+            "displayName": "荷兰语"
+          },
+          {
+            "value": "pl",
+            "displayName": "波兰语"
+          },
+          {
+            "value": "tr",
+            "displayName": "土耳其语"
+          },
+          {
+            "value": "zh-HK",
+            "displayName": "粤语"
+          }
+        ]
+      }
+    },
+    "config": {
+      "advancedSettings": [
+        {
+          "collapsible": false,
+          "displayName": "音色设置",
+          "fields": [
+            "voiceCard"
+          ],
+          "groupKey": "voiceCard"
+        },
+        {
+          "collapsible": true,
+          "defaultCollapsed": false,
+          "displayName": "基础调节",
+          "fields": [
+            "speed",
+            "voicePitch",
+            "vol",
+            "expression",
+            "language"
+          ],
+          "groupKey": "voiceBasic"
+        },
+        {
+          "collapsible": true,
+          "defaultCollapsed": true,
+          "displayName": "音色效果调节",
+          "fields": [
+            "modifyPitch",
+            "modifyIntensity",
+            "modifyTimbre",
+            "soundEffects"
+          ],
+          "groupKey": "voiceEffects"
+        }
+      ],
+      "voiceDesign": {
+        "modes": [
+          "clone"
+        ]
+      }
+    },
+    "scene": "Text-to-Speech"
+  },
+  "speech-2.8-turbo": {
+    "properties": {
+      "expression": {
+        "component": "singleSelect",
+        "default": "自然",
+        "displayName": "表现力",
+        "displayNameI18nKey": "canvas:audioExpression",
+        "enum": [
+          {
+            "displayName": "平静",
+            "value": "平静"
+          },
+          {
+            "displayName": "自然",
+            "value": "自然"
+          }
+        ],
+        "originalField": "expression"
+      },
+      "modifyIntensity": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "强度",
+        "layout": "inline",
+        "max": 100,
+        "min": -100,
+        "originalField": "voice_modify_intensity",
+        "step": 1,
+        "tips": "强度调整（力量感/柔和）"
+      },
+      "modifyPitch": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "音高",
+        "layout": "inline",
+        "max": 100,
+        "min": -100,
+        "originalField": "voice_modify_pitch",
+        "step": 1,
+        "tips": "音高调整（低沉/明亮）"
+      },
+      "modifyTimbre": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "音色调节",
+        "layout": "inline",
+        "max": 100,
+        "min": -100,
+        "originalField": "voice_modify_timbre",
+        "step": 1,
+        "tips": "音色调整（磁性/清脆）"
+      },
+      "prompt": {
+        "maxLength": 10000,
+        "placeholder": "输入要合成的文本"
+      },
+      "soundEffects": {
+        "component": "singleButton",
+        "default": "",
+        "displayName": "音效",
+        "enum": [
+          {
+            "displayName": "无",
+            "value": ""
+          },
+          {
+            "displayName": "空旷回音",
+            "value": "spacious_echo"
+          },
+          {
+            "displayName": "礼堂广播",
+            "value": "auditorium_echo"
+          },
+          {
+            "displayName": "电话失真",
+            "value": "lofi_telephone"
+          },
+          {
+            "displayName": "电音",
+            "value": "robotic"
+          }
+        ],
+        "originalField": "voice_modify_sound_effects"
+      },
+      "speed": {
+        "component": "slider",
+        "default": 1,
+        "displayName": "语速",
+        "layout": "inline",
+        "max": 2,
+        "min": 0.5,
+        "originalField": "voice_setting_speed",
+        "step": 0.01
+      },
+      "voiceCard": {
+        "applicableAudioTools": [
+          "speech"
+        ],
+        "component": "voiceCard",
+        "default": {
+          "gender": "Female",
+          "language": "中文(普通话)",
+          "name": "少女音色",
+          "voiceId": "female-shaonv",
+          "voiceUrl": "https://video.zzzapi.xyz/catalog-media/sd-gen-save-img/genius_playground/audio/26867b52384f44d6ad5f717dbd710ff7/ed4975bb8d702870fb9a00bf1ba5ba423486311139c2e37177ea38751a58c6c9.mp3"
+        },
+        "displayName": "音色设置",
+        "originalField": "voice_setting_voice_id",
+        "voiceConfig": {
+          "allowAuto": false,
+          "filterModelKey": "minimax-speech",
+          "selectionMode": "single",
+          "submitMode": "voiceId"
+        }
+      },
+      "voicePitch": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "声调",
+        "layout": "inline",
+        "max": 12,
+        "min": -12,
+        "originalField": "voice_setting_pitch",
+        "step": 1
+      },
+      "vol": {
+        "component": "slider",
+        "default": 1,
+        "displayName": "音量",
+        "layout": "inline",
+        "max": 10,
+        "min": 0.01,
+        "originalField": "voice_setting_vol",
+        "step": 0.1
+      },
+      "language": {
+        "displayName": "语言",
+        "originalField": "language",
+        "component": "singleSelect",
+        "default": "auto",
+        "enum": [
+          {
+            "value": "auto",
+            "displayName": "自动"
+          },
+          {
+            "value": "zh",
+            "displayName": "中文"
+          },
+          {
+            "value": "en",
+            "displayName": "英文"
+          },
+          {
+            "value": "ja",
+            "displayName": "日语"
+          },
+          {
+            "value": "ko",
+            "displayName": "韩语"
+          },
+          {
+            "value": "es-MX",
+            "displayName": "西班牙语（墨西哥）"
+          },
+          {
+            "value": "de",
+            "displayName": "德语"
+          },
+          {
+            "value": "fr",
+            "displayName": "法语"
+          },
+          {
+            "value": "pt-BR",
+            "displayName": "葡萄牙语（巴西）"
+          },
+          {
+            "value": "th",
+            "displayName": "泰语"
+          },
+          {
+            "value": "id",
+            "displayName": "印尼语"
+          },
+          {
+            "value": "vi",
+            "displayName": "越南语"
+          },
+          {
+            "value": "ms",
+            "displayName": "马来语"
+          },
+          {
+            "value": "ar",
+            "displayName": "阿拉伯语"
+          },
+          {
+            "value": "es-ES",
+            "displayName": "西班牙语（西班牙）"
+          },
+          {
+            "value": "pt-PT",
+            "displayName": "葡萄牙语（葡萄牙）"
+          },
+          {
+            "value": "fil",
+            "displayName": "菲律宾语"
+          },
+          {
+            "value": "it",
+            "displayName": "意大利语"
+          },
+          {
+            "value": "ru",
+            "displayName": "俄语"
+          },
+          {
+            "value": "nl",
+            "displayName": "荷兰语"
+          },
+          {
+            "value": "pl",
+            "displayName": "波兰语"
+          },
+          {
+            "value": "tr",
+            "displayName": "土耳其语"
+          },
+          {
+            "value": "zh-HK",
+            "displayName": "粤语"
+          }
+        ]
+      }
+    },
+    "config": {
+      "advancedSettings": [
+        {
+          "collapsible": false,
+          "displayName": "音色设置",
+          "fields": [
+            "voiceCard"
+          ],
+          "groupKey": "voiceCard"
+        },
+        {
+          "collapsible": true,
+          "defaultCollapsed": false,
+          "displayName": "基础调节",
+          "fields": [
+            "speed",
+            "voicePitch",
+            "vol",
+            "expression",
+            "language"
+          ],
+          "groupKey": "voiceBasic"
+        },
+        {
+          "collapsible": true,
+          "defaultCollapsed": true,
+          "displayName": "音色效果调节",
+          "fields": [
+            "modifyPitch",
+            "modifyIntensity",
+            "modifyTimbre",
+            "soundEffects"
+          ],
+          "groupKey": "voiceEffects"
+        }
+      ],
+      "voiceDesign": {
+        "modes": [
+          "clone"
+        ]
+      }
+    },
+    "scene": "Text-to-Speech"
+  },
+  "minimax-voice-design": {
+    "properties": {
+      "prompt": {
+        "placeholder": "输入要设计的音色",
+        "maxLength": 50000
+      },
+      "previewText": {
+        "displayName": "试听文本",
+        "placeholder": "输入试听音频要朗读的文本，最多 500 字",
+        "default": "你好，很高兴认识你。接下来，我会用自然清晰的声音陪你一起探索更多有趣的内容",
+        "maxLength": 500,
+        "component": "input",
+        "originalField": "preview_text"
+      }
+    },
+    "config": {
+      "advancedSettings": [
+        "previewText",
+        "voiceId"
+      ],
+      "voiceDesign": {
+        "modes": [
+          "text"
+        ]
+      }
+    },
+    "scene": "Voice-Design"
+  },
+  "mureka-9": {
+    "properties": {
+      "prompt": {
+        "description": "",
+        "placeholder": "描述您想要的音乐",
+        "maxLength": 1024
+      },
+      "instrumental": {
+        "displayName": "纯乐器",
+        "default": 1,
+        "component": "switch",
+        "originalField": "force_instrumental"
+      }
+    },
+    "config": {
+      "advancedSettings": [
+        "instrumental"
+      ]
+    },
+    "scene": "Music"
+  },
+  "mureka-9.5": {
+    "properties": {
+      "prompt": {
+        "description": "",
+        "placeholder": "描述您想要的音乐",
+        "maxLength": 1024,
+        "modeTypePlaceholders": {
+          "lyrics2audio": {
+            "placeholder": "输入歌词，生成的歌曲将演唱这段歌词",
+            "placeholderI18nKey": "schema:lyricsPromptPlaceholder"
+          }
+        },
+        "modeTypeMaxLengths": {
+          "lyrics2audio": 5000
+        }
+      },
+      "instrumental": {
+        "displayName": "纯乐器",
+        "default": 1,
+        "component": "switch",
+        "originalField": "force_instrumental"
+      },
+      "modeType": {
+        "originalField": "modeType",
+        "items": {
+          "text2audio": [
+            0,
+            0
+          ],
+          "lyrics2audio": [
+            0,
+            0
+          ],
+          "audio2audio": [
+            1,
+            1
+          ],
+          "image2audio": [
+            1,
+            1
+          ],
+          "video2audio": [
+            1,
+            1
+          ]
+        }
+      },
+      "musicStyle": {
+        "displayName": "音乐风格",
+        "enum": [
+          "流行音乐",
+          "摇滚",
+          "爵士",
+          "R&B",
+          "电子舞曲",
+          "氛围音乐",
+          "民谣",
+          "拉丁",
+          "K-POP",
+          "J-POP",
+          "House",
+          "Gospel",
+          "LO-FI"
+        ],
+        "maxSelected": 5
+      },
+      "duration": {
+        "displayName": "歌曲时长",
+        "tips": "目标时长，实际时长可能受歌词长度影响",
+        "component": "singleSelect",
+        "originalField": "duration",
+        "default": "Auto",
+        "enum": [
+          {
+            "value": "Auto",
+            "displayName": "自动"
+          },
+          {
+            "value": 120,
+            "displayName": "2分钟"
+          },
+          {
+            "value": 180,
+            "displayName": "3分钟"
+          },
+          {
+            "value": 240,
+            "displayName": "4分钟"
+          },
+          {
+            "value": 300,
+            "displayName": "5分钟"
+          }
+        ]
+      }
+    },
+    "config": {
+      "advancedSettings": {
+        "text2audio": [
+          "instrumental"
+        ],
+        "lyrics2audio": [
+          "duration"
+        ],
+        "audio2audio": [
+          "instrumental"
+        ],
+        "image2audio": [],
+        "video2audio": []
+      },
+      "textModes": [
+        "text2audio",
+        "lyrics2audio"
+      ],
+      "musicFeatures": {
+        "styleTags": true,
+        "lyricsSections": true,
+        "backgroundUsage": true
+      },
+      "musicLimits": {
+        "styleMaxLength": 1024,
+        "lyricsMaxLength": 5000,
+        "combinedMaxLength": {
+          "text2audio": 1024
+        }
+      },
+      "voiceDesign": {
+        "modes": [
+          "clone"
+        ]
+      }
+    },
+    "scene": "Music"
+  },
+  "seed-audio-1.0": {
+    "properties": {
+      "expression": {
+        "component": "singleSelect",
+        "default": "自然",
+        "displayName": "表现力",
+        "displayNameI18nKey": "canvas:audioExpression",
+        "enum": [
+          {
+            "displayName": "平静",
+            "value": "平静"
+          },
+          {
+            "displayName": "自然",
+            "value": "自然"
+          },
+          {
+            "displayName": "丰富",
+            "value": "丰富"
+          }
+        ],
+        "originalField": "expression"
+      },
+      "format": {
+        "component": "singleButton",
+        "default": "wav",
+        "displayName": "输出格式",
+        "enum": [
+          "wav",
+          "mp3",
+          "ogg_opus"
+        ],
+        "originalField": "format"
+      },
+      "language": {
+        "component": "singleSelect",
+        "default": "zh",
+        "displayName": "语种",
+        "enum": [
+          {
+            "displayName": "中文",
+            "value": "zh"
+          },
+          {
+            "displayName": "英文",
+            "value": "en"
+          },
+          {
+            "displayName": "日语",
+            "value": "ja"
+          },
+          {
+            "displayName": "韩语",
+            "value": "ko"
+          },
+          {
+            "displayName": "西班牙语（墨西哥）",
+            "value": "es-MX"
+          },
+          {
+            "displayName": "德语",
+            "value": "de"
+          },
+          {
+            "displayName": "法语",
+            "value": "fr"
+          },
+          {
+            "displayName": "葡萄牙语（巴西）",
+            "value": "pt-BR"
+          },
+          {
+            "displayName": "泰语",
+            "value": "th"
+          },
+          {
+            "displayName": "印尼语",
+            "value": "id"
+          },
+          {
+            "displayName": "越南语",
+            "value": "vi"
+          },
+          {
+            "displayName": "马来语",
+            "value": "ms"
+          },
+          {
+            "displayName": "阿拉伯语",
+            "value": "ar"
+          },
+          {
+            "displayName": "西班牙语（西班牙）",
+            "value": "es-ES"
+          },
+          {
+            "displayName": "葡萄牙语（葡萄牙）",
+            "value": "pt-PT"
+          },
+          {
+            "displayName": "菲律宾语",
+            "value": "fil"
+          },
+          {
+            "displayName": "意大利语",
+            "value": "it"
+          },
+          {
+            "displayName": "俄语",
+            "value": "ru"
+          },
+          {
+            "displayName": "荷兰语",
+            "value": "nl"
+          },
+          {
+            "displayName": "波兰语",
+            "value": "pl"
+          },
+          {
+            "displayName": "土耳其语",
+            "value": "tr"
+          }
+        ],
+        "originalField": "language"
+      },
+      "mention": {
+        "audio2audio": true,
+        "image2audio": false,
+        "text2audio": false
+      },
+      "modeType": {
+        "description": "",
+        "items": {
+          "audio2audio": [
+            1,
+            3
+          ],
+          "image2audio": [
+            1,
+            1
+          ],
+          "text2audio": [
+            0,
+            0
+          ]
+        },
+        "originalField": "modeType"
+      },
+      "pitch": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "声调",
+        "layout": "inline",
+        "max": 12,
+        "min": -12,
+        "originalField": "voice_setting_pitch",
+        "step": 1
+      },
+      "prompt": {
+        "maxLength": 2000,
+        "placeholder": "描述你想要的音频效果，可用 @ 引用音频",
+        "modeTypePlaceholders": {
+          "lyrics2audio": {
+            "placeholder": "输入歌词，可用分段歌词编辑主歌、副歌等段落"
+          }
+        }
+      },
+      "sampleRate": {
+        "component": "singleButton",
+        "default": 24000,
+        "displayName": "采样率",
+        "enum": [
+          {
+            "displayName": "8k",
+            "value": 8000
+          },
+          {
+            "displayName": "16k",
+            "value": 16000
+          },
+          {
+            "displayName": "24k",
+            "value": 24000
+          },
+          {
+            "displayName": "48k",
+            "value": 48000
+          }
+        ],
+        "originalField": "sample_rate"
+      },
+      "speed": {
+        "component": "slider",
+        "default": 1,
+        "displayName": "语速",
+        "layout": "inline",
+        "max": 2,
+        "min": 0.5,
+        "originalField": "voice_setting_speed",
+        "step": 0.01
+      },
+      "vol": {
+        "component": "slider",
+        "default": 1,
+        "displayName": "音量",
+        "layout": "inline",
+        "max": 2,
+        "min": 0.5,
+        "originalField": "voice_setting_vol",
+        "step": 0.1
+      },
+      "force_instrumental": {
+        "displayName": "纯音乐",
+        "component": "switch",
+        "originalField": "force_instrumental",
+        "default": 1,
+        "applicableAudioTools": [
+          "music"
+        ]
+      },
+      "voiceCard": {
+        "applicableAudioTools": [
+          "speech"
+        ],
+        "component": "voiceCard",
+        "displayName": "音色",
+        "displayNameI18nKey": "schema:voice",
+        "originalField": "speakers",
+        "voiceConfig": {
+          "allowAuto": true,
+          "filterModelKey": "seed-audio-1.0",
+          "maxReferenceAudios": 3,
+          "selectionMode": "multiple",
+          "submitMode": "speakers"
+        }
+      },
+      "musicStyle": {
+        "displayName": "音乐风格",
+        "enum": [
+          "片头",
+          "片尾",
+          "转场",
+          "背景乐",
+          "高潮",
+          "氛围铺垫",
+          "燃",
+          "治愈",
+          "悬疑",
+          "悲伤",
+          "欢快",
+          "史诗",
+          "孤独",
+          "电影感",
+          "复古",
+          "赛博",
+          "清透",
+          "粗粝",
+          "梦幻",
+          "钢琴",
+          "弦乐",
+          "电子合成",
+          "吉他",
+          "鼓组",
+          "民乐",
+          "慢板",
+          "中速",
+          "快节奏",
+          "渐强",
+          "无鼓点"
+        ]
+      }
+    },
+    "config": {
+      "advancedSettings": [
+        "voiceCard",
+        "speed",
+        "pitch",
+        "vol",
+        "expression",
+        "force_instrumental"
+      ],
+      "generateTypes": {
+        "audio": 122,
+        "checkpointId": 23152337
+      },
+      "settings": [
+        "language",
+        "sampleRate",
+        "format"
+      ],
+      "textModes": [
+        "text2audio",
+        "lyrics2audio"
+      ],
+      "audioToolScenes": {
+        "music": "Music"
+      },
+      "musicFeatures": {
+        "styleTags": true,
+        "lyricsSections": true,
+        "backgroundUsage": true
+      },
+      "voiceDesign": {
+        "modes": [
+          "text"
+        ]
+      }
+    }
+  },
+  "seed-audio-1.5": {
+    "properties": {
+      "expression": {
+        "component": "singleSelect",
+        "default": "自然",
+        "displayName": "表现力",
+        "displayNameI18nKey": "canvas:audioExpression",
+        "enum": [
+          {
+            "displayName": "平静",
+            "value": "平静"
+          },
+          {
+            "displayName": "自然",
+            "value": "自然"
+          },
+          {
+            "displayName": "丰富",
+            "value": "丰富"
+          }
+        ],
+        "originalField": "expression"
+      },
+      "force_instrumental": {
+        "applicableAudioTools": [
+          "music"
+        ],
+        "component": "switch",
+        "default": 1,
+        "displayName": "纯音乐",
+        "originalField": "force_instrumental"
+      },
+      "language": {
+        "component": "singleSelect",
+        "default": "zh",
+        "displayName": "语种",
+        "displayNameI18nKey": "schema:language",
+        "enum": [
+          {
+            "displayName": "中文",
+            "displayNameI18nKey": "schema:chinese",
+            "value": "zh"
+          },
+          {
+            "displayName": "英文",
+            "displayNameI18nKey": "schema:english",
+            "value": "en"
+          },
+          {
+            "displayName": "日语",
+            "value": "ja"
+          },
+          {
+            "displayName": "韩语",
+            "value": "ko"
+          },
+          {
+            "displayName": "西班牙语（墨西哥）",
+            "value": "es-MX"
+          },
+          {
+            "displayName": "德语",
+            "value": "de"
+          },
+          {
+            "displayName": "法语",
+            "value": "fr"
+          },
+          {
+            "displayName": "葡萄牙语（巴西）",
+            "value": "pt-BR"
+          },
+          {
+            "displayName": "泰语",
+            "value": "th"
+          },
+          {
+            "displayName": "印尼语",
+            "value": "id"
+          },
+          {
+            "displayName": "越南语",
+            "value": "vi"
+          },
+          {
+            "displayName": "马来语",
+            "value": "ms"
+          },
+          {
+            "displayName": "阿拉伯语",
+            "value": "ar"
+          },
+          {
+            "displayName": "西班牙语（西班牙）",
+            "value": "es-ES"
+          },
+          {
+            "displayName": "葡萄牙语（葡萄牙）",
+            "value": "pt-PT"
+          },
+          {
+            "displayName": "菲律宾语",
+            "value": "fil"
+          },
+          {
+            "displayName": "意大利语",
+            "value": "it"
+          },
+          {
+            "displayName": "俄语",
+            "value": "ru"
+          },
+          {
+            "displayName": "荷兰语",
+            "value": "nl"
+          },
+          {
+            "displayName": "波兰语",
+            "value": "pl"
+          },
+          {
+            "displayName": "土耳其语",
+            "value": "tr"
+          }
+        ],
+        "originalField": "language"
+      },
+      "mention": {
+        "audio2audio": true,
+        "text2audio": false,
+        "video2audio": true
+      },
+      "modeType": {
+        "items": {
+          "audio2audio": [
+            1,
+            6
+          ],
+          "text2audio": [
+            0,
+            0
+          ],
+          "video2audio": [
+            1,
+            1
+          ]
+        },
+        "originalField": "modeType"
+      },
+      "musicStyle": {
+        "displayName": "音乐风格",
+        "enum": [
+          "片头",
+          "片尾",
+          "转场",
+          "背景乐",
+          "高潮",
+          "氛围铺垫",
+          "燃",
+          "治愈",
+          "悬疑",
+          "悲伤",
+          "欢快",
+          "史诗",
+          "孤独",
+          "电影感",
+          "复古",
+          "赛博",
+          "清透",
+          "粗粝",
+          "梦幻",
+          "钢琴",
+          "弦乐",
+          "电子合成",
+          "吉他",
+          "鼓组",
+          "民乐",
+          "慢板",
+          "中速",
+          "快节奏",
+          "渐强",
+          "无鼓点"
+        ]
+      },
+      "pitch": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "音高",
+        "displayNameI18nKey": "schema:pitch",
+        "layout": "inline",
+        "max": 12,
+        "min": -12,
+        "originalField": "pitch_rate",
+        "step": 1
+      },
+      "prompt": {
+        "maxLength": 2000,
+        "modeTypePlaceholders": {
+          "lyrics2audio": {
+            "placeholder": "输入歌词，可用分段歌词编辑主歌、副歌等段落"
+          }
+        },
+        "placeholder": "描述你想要的音频效果，可用 @ 引用音频",
+        "placeholderI18nKey": "schema:audioPromptPlaceholder"
+      },
+      "speed": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "语速",
+        "displayNameI18nKey": "schema:speed",
+        "layout": "inline",
+        "max": 100,
+        "min": -50,
+        "originalField": "speech_rate",
+        "step": 1
+      },
+      "voiceCard": {
+        "applicableAudioTools": [
+          "speech"
+        ],
+        "component": "voiceCard",
+        "displayName": "音色",
+        "displayNameI18nKey": "schema:voice",
+        "originalField": "speakers",
+        "voiceConfig": {
+          "allowAuto": true,
+          "filterModelKey": "seed-audio-1.5",
+          "maxReferenceAudios": 6,
+          "selectionMode": "multiple",
+          "submitMode": "speakers"
+        }
+      },
+      "vol": {
+        "component": "slider",
+        "default": 0,
+        "displayName": "音量",
+        "displayNameI18nKey": "schema:volume",
+        "layout": "inline",
+        "max": 100,
+        "min": -50,
+        "originalField": "loudness_rate",
+        "step": 1
+      }
+    },
+    "config": {
+      "advancedSettings": [
+        "voiceCard",
+        "expression",
+        "language",
+        "speed",
+        "pitch",
+        "vol",
+        "force_instrumental"
+      ],
+      "audioToolScenes": {
+        "music": "Music",
+        "soundEffect": "Sound-Effect",
+        "speech": "Text-to-Speech",
+        "voiceDesign": "Text-to-Speech"
+      },
+      "musicFeatures": {
+        "backgroundUsage": true,
+        "lyricsSections": true,
+        "styleTags": true
+      },
+      "settings": [],
+      "textModes": [
+        "lyrics2audio"
+      ],
+      "voiceDesign": {
+        "modes": [
+          "text"
+        ]
+      }
+    },
+    "scene": "Text-to-Speech"
+  }
+}

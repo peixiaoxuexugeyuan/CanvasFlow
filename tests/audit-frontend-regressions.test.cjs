@@ -38,6 +38,8 @@ function videoFixture() {
   const output = { dataset: { node: 'output', nodeId: 'output-A' }, isConnected: true };
   const button = { disabled: false, dataset: {} };
   const scope = {
+    canvasReferencePicker: null,
+    filmGenerationParams: () => ({}),
     state: { projectId: 'project-A', jobBindings: [], generationSettings: { referenceMode: 'text2video', duration: '4', modelOptions: { quality: 'low' } }, advancedSettings: { seed: '17' } },
     workspace: 'workspace-A', workspaceHeader: () => ({ 'X-Workspace-Id': scope.workspace }),
     $: () => button, resolveGenerationTarget: () => output,
@@ -236,7 +238,7 @@ function agentFixture() {
     },
     agentHandleEvent: event => events.push({ project: scope.state.projectId, event }),
     agentSetRunning: running => { scope.agentState.running = running; },
-    agentLoadSessions() {}, agentAppendSystemText() {}, agentShowNotice() {},
+    agentLoadSessions() {}, agentAppendSystemText() {}, agentReportError() {},
   };
   load(scope, ['generationContext', 'generationContextActive', 'agentRequest']);
   const chunk = () => ({ done: false, value: new TextEncoder().encode('data: ' + JSON.stringify({ type: 'tool_result', effects: [{ op: 'create_node' }] }) + '\n\n') });
@@ -288,21 +290,21 @@ test('cancelled Agent finally cannot clear the controller or running state of a 
 test('Agent canvas snapshot includes the entire node prompt beyond 300 characters', () => {
   const copy = '提示词'.repeat(1000) + '保留最后一段约束';
   const node = { dataset: { nodeId: 'n', node: 'prompt' }, querySelector: selector => selector === '.node-copy' ? { textContent: copy } : null };
-  const scope = { $$: () => [node], stage: {}, state: { projectId: 'draft' }, nodeLabel: () => '', nodeHasUsableImage: () => false, window: {} };
-  load(scope, ['textNodeText', 'agentCanvasPayload']); assert.equal(scope.agentCanvasPayload().nodes[0].copy, copy);
+  const scope = { $$: () => [node], stage: {}, state: { projectId: 'draft' }, nodeLabel: () => '', nodeHasUsableImage: () => false, characterStorage: { get: () => [] }, window: {} };
+  load(scope, ['textNodeText', 'nodeImageHandles', 'agentCanvasPayload']); assert.equal(scope.agentCanvasPayload().nodes[0].copy, copy);
 });
 
 function agentSessionsFixture() {
   const requests = [], rendered = [];
   const scope = {
-    state: { projectId: 'project-A' }, agentState: { sessions: [] }, agentEls: { title: {} },
+    state: { projectId: 'project-A' }, agentState: { sessions: [], noticeMuted: {} }, agentEls: { title: {} },
     workspace: 'A', workspaceHeader: () => ({ 'X-Workspace-Id': scope.workspace }),
     isStandaloneFile: () => false, showToast() {},
     api: (url, options) => { const response = deferred(); requests.push({ url, options, ...response }); return response.promise; },
     agentRenderSessions: () => rendered.push(scope.state.projectId), agentRenderHistory() {},
     agentSyncContextRing() {}, agentCloseSessions() {},
   };
-  load(scope, ['generationContext', 'generationContextActive', 'agentLoadSessions', 'agentOpenSession']);
+  load(scope, ['generationContext', 'generationContextActive', 'agentLoadSessions', 'agentHideNotice', 'agentOpenSession']);
   return { scope, requests, rendered };
 }
 

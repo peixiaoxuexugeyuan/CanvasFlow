@@ -33,11 +33,11 @@
 
 ## 下载与安装
 
-本版为 **1.0.3 / 2026112601**，新增角色编辑、图片和视频提示词反推、深度动作捕捉，并改进了成片素材预览与桌面更新。详见 [本次更新](CHANGELOG.md)。
+Windows 版 **1.0.4 / 2026120602** 支持画布素材引用、多图切换和分镜脚本生成。macOS 版为 1.0.3。详见 [本次更新](CHANGELOG.md)。
 
 | 平台 | 获取方式 | 说明 |
 | --- | --- | --- |
-| Windows x64 | [前往官方网站下载](https://video.zzzapi.xyz/) | 下载安装程序，按向导选择安装位置并完成安装 |
+| Windows x64 | [下载 Windows 安装程序](https://github.com/peixiaoxuexugeyuan/CanvasFlow/releases/tag/v1.0.4) | 下载安装程序，按向导选择安装位置并完成安装 |
 | macOS 13 及以上（Apple Silicon） | [前往官方网站下载](https://video.zzzapi.xyz/) | 解压 ZIP，将 CanvasFlow.app 拖入「应用程序」后打开 |
 
 安装版可直接启动桌面应用。在线生成需要自行配置模型服务；源码运行方法见下方「本地运行与开发」。

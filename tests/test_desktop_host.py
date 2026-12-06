@@ -187,7 +187,7 @@ class DesktopHostTests(unittest.TestCase):
                     import time
                     import mediakit_depth as depth
                     work = Path(os.environ['CANVASFLOW_DATA_DIR'])
-                    depth.DepthService.credential = lambda *args: 'fixture'
+                    depth.DepthService.credential = lambda service, user_id, provider: 'fixture'
                     depth.source_video_file = lambda *args, **kw: nullcontext(work/'fixture.mp4')
                     depth.selected_video_file = lambda source, *args: nullcontext(source)
                     depth.validate_video = lambda *args: None

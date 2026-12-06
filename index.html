@@ -9,11 +9,22 @@
   <script>try{if(localStorage.getItem('canvasflow-theme')==='light')document.documentElement.classList.add('light')}catch(e){}</script>
   <link rel="stylesheet" href="startup-animation.css?v=20261021-launch1" />
   <script src="startup-animation.js?v=20261021-launch1"></script>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=20261122-generation-studios" />
+  <script>
+    // The local canvas can start while the optional web fonts are unavailable.
+    window.addEventListener('load', () => {
+      const fonts = document.createElement('link');
+      fonts.rel = 'stylesheet';
+      fonts.href = 'https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap';
+      document.head.append(fonts);
+    }, { once: true });
+  </script>
+  <link rel="stylesheet" href="styles.css?v=20261128-video-preview-3" />
+  <link rel="stylesheet" href="canvas-element-editor.css?v=20261129-element-panel" />
+  <link rel="stylesheet" href="canvas-shot-breakdown.css?v=20261128-shot-preferences" />
   <link rel="stylesheet" href="canvas-video-tools.css?v=1" />
+  <link rel="stylesheet" href="canvas-prompt-library.css" />
+  <link rel="stylesheet" href="film-guidance.css" />
+  <link rel="stylesheet" href="film-guidance-palette.css" />
   <link rel="stylesheet" href="role-studio.css" />
   <link rel="stylesheet" href="role-studio-voice.css" />
   <link rel="stylesheet" href="director-timeline.css?v=20261010-export-time4" />
@@ -173,6 +184,8 @@
 
 
             <button type="button" data-quick-group="video" data-quick-tool="video-depth" title="深度动作捕捉" aria-label="深度动作捕捉" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M8 3H4v4m12-4h4v4M4 17v4h4m12-4v4h-4M8 16l3-4 4 1 2-4"/><circle cx="11" cy="8" r="2"/></svg><span>深度动作捕捉</span></button>
+            <button type="button" data-quick-group="video" data-quick-tool="video-shot-breakdown" title="逐帧拉片" aria-label="逐帧拉片" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 4v16m10-16v16M3 9h4m10 0h4M3 15h4m10 0h4m-11-5 4 2-4 2z"/></svg><span>逐帧拉片</span></button>
+            <button type="button" data-quick-group="video" data-quick-tool="video-element-edit" title="元素替换" aria-label="元素替换" disabled><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M11.45 0c.84 0 1.52.68 1.52 1.51v.62l2-.4c.95-.19 1.82.53 1.82 1.48v8.84c0 .96-.87 1.67-1.81 1.49l-2.01-.4v.6c0 .84-.68 1.52-1.52 1.52H5.34c-.84 0-1.52-.68-1.52-1.51v-.62l-2 .4A1.52 1.52 0 0 1 0 12.06V3.21c0-.95.87-1.67 1.81-1.48l2.01.4V1.5C3.82.68 4.5 0 5.34 0zM5.33 1.5v12.25h6.13V1.5zM1.51 3.2v8.86l2.31-.46V3.66zm11.46.46v7.94l2.3.46h.02V3.2h-.01z"/></svg><span>元素替换</span></button>
             <button type="button" data-quick-group="video" data-quick-tool="video-to-prompt" title="提示词反推" aria-label="提示词反推" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M13 3H5v18h8m0-18 4 4v4M8 10h5m-5 4h3m4 3h6m-3-3v6"/></svg><span>提示词反推</span></button>
             <button type="button" data-quick-group="video" data-quick-always data-quick-tool="video-crop" title="裁剪画幅" aria-label="裁剪画幅" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14" fill="none" stroke="currentColor" stroke-width="1.7"/></svg><span>裁剪画幅</span></button>
             <button type="button" data-quick-group="video" data-quick-always data-quick-tool="video-trim" title="截取" aria-label="截取" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.3" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="6" cy="18" r="2.3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8.1 7.5 20 17.6M8.1 16.5 20 6.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg><span>截取</span></button>
@@ -183,6 +196,9 @@
             <button type="button" data-quick-group="video" data-quick-tool="video-preview" title="放大预览" aria-label="放大预览" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.4" y="3.4" width="17.2" height="17.2" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9.4 14.6 14.6 9.4M10.6 9.4h4v4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>放大预览</span></button>
             <button type="button" data-quick-group="video" data-quick-always data-quick-tool="video-ratio" title="画框比例" aria-label="画框比例" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.4" y="5.6" width="17.2" height="12.8" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M6.6 9.8h10.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg><span>画框比例</span></button>
             <button type="button" data-quick-group="video" data-quick-tool="video-download" title="下载视频" aria-label="下载视频" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 19h16" fill="none" stroke="currentColor" stroke-width="1.7"/></svg><span>下载视频</span></button>
+            <button type="button" class="text-action" data-quick-group="text" data-quick-tool="text-image-agent" title="生成角色图" aria-label="生成角色图" aria-haspopup="menu" aria-expanded="false" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 14a4.5 4.5 0 0 0 8 0M8 9h1m6 0h1"/></svg><span>生成角色图</span><svg class="text-action-caret" viewBox="0 0 12 12" fill="none" stroke="currentColor" aria-hidden="true"><path d="m2 4 4 4 4-4"/></svg></button>
+            <button type="button" class="text-action" data-quick-group="text" data-quick-tool="text-allround-agent" title="全能创作" aria-label="全能创作" disabled><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2c1.4 6.6 3.4 8.6 10 10-6.6 1.4-8.6 3.4-10 10C10.6 15.4 8.6 13.4 2 12c6.6-1.4 8.6-3.4 10-10Z"/></svg><span>全能创作</span></button>
+            <button type="button" class="text-action" data-quick-group="text" data-quick-tool="save-prompt-preset" title="保存为预设提示词" aria-label="保存为预设提示词" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M14 21H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v7M8 8h6m-6 4h4m6 3v7m-3.5-3.5h7"/></svg><span>保存为预设提示词</span></button>
             <button type="button" data-quick-group="text" data-quick-tool="clear-text" title="清空内容" aria-label="清空内容" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V5.6A1.6 1.6 0 0 1 11.6 4h.8A1.6 1.6 0 0 1 14 5.6V7M7.2 7l.9 12.4A1.6 1.6 0 0 0 9.7 21h4.6a1.6 1.6 0 0 0 1.6-1.6L16.8 7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>清空内容</span></button>
             <button type="button" data-quick-group="text" data-quick-tool="copy-text" title="复制文本" aria-label="复制文本" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M15 6.6V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg><span>复制文本</span></button>
             <button type="button" data-quick-group="text" data-quick-tool="download-text" title="下载文本" aria-label="下载文本" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 19h16" fill="none" stroke="currentColor" stroke-width="1.7"/></svg><span>下载文本</span></button>
@@ -240,27 +256,26 @@
           </article>
         </div>
         <div class="prompt-dock dock-attached" id="promptDock">
+          <nav id="audioModeRail" class="audio-tool-rail" aria-label="音频创作方式" hidden></nav>
+          <div id="audioParameters" class="audio-tool-parameters" aria-label="音频参数" hidden></div>
+          <section id="audioCloneRecorder" class="audio-clone-recorder" aria-label="克隆音色" hidden></section>
+          <div class="fg-row" id="filmGuidanceRow" role="region" aria-label="影视指导" hidden></div>
           <div class="dock-top">
             <div class="dock-chips">
-              <button class="dock-chip" data-dock-tool="reference" type="button">＋ 参考</button>
-              <button class="dock-chip" data-dock-tool="marker" type="button">◎ 标记</button>
-              <!-- ★★★ r889（用户要求）：「运镜 / 情绪 / 预设」从底行移到**顶行「标记」之后** ——
-                   底行按钮太多、太挤。
-                   ★ 换父容器不影响显隐：`.video-only-control` / `.image-only-control` 都是 `display:contents`
-                     （wrapper 不参与布局），显隐由 JS 给 wrapper 设 `hidden` + 各自的 `[hidden]` 规则控制。
-                   ★ `app.js` 里没有任何地方按 `.dock-foot` / `.dock-chips` 结构取元素（已 grep 确认），
-                     三个按钮一律按 id 取（`#cameraMoveSelectBtn` / `#emotionBtn` / `#promptPresetBtn`）。 -->
-              <span class="video-only-control"><button class="dock-select select-field" id="cameraMoveSelectBtn" type="button" aria-haspopup="listbox" aria-expanded="false" title="运镜"><i class="dock-glyph dock-glyph-svg"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><path d="M3.5 8.4h3.1l1.4-2.3h8l1.4 2.3h3.1v10.1h-17z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="13.4" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></i><span id="cameraMoveLabel">运镜</span><i class="chevron">⌄</i></button></span>
-              <!-- 情绪 / 表情编辑器入口：图片 / 视频 / **音频**三种节点共用同一个入口（r860）。
-                   音频节点的落点与其他两类**不同**：图片/视频写 `[[表情:…]]` 提示词 token，
-                   音频直接把情绪映射成该模型声明的 `emotion` / `emotion_scale` 提交参数
-                   （TTS 的 prompt 是要朗读的正文，写 token 会被念出来）。 -->
-              <span class="image-only-control video-only-control audio-only-control"><button class="dock-select select-field" id="emotionBtn" type="button" aria-haspopup="dialog" title="打开情绪 / 表情编辑器"><span class="dock-glyph">☺</span><span>情绪</span></button></span>
-              <span class="image-only-control video-only-control prompt-only-control audio-only-control"><button class="dock-select select-field" id="promptPresetBtn" type="button" aria-haspopup="dialog" title="提示词预设"><span class="dock-glyph">≡</span><span>预设</span></button></span>
+              <button class="dock-chip" data-dock-tool="reference" type="button">＋ 上传</button>
+              <button class="dock-chip script-only-control" type="button" id="scriptReferenceBtn" data-dock-tool-menu-anchor aria-haspopup="menu" hidden>＋ 参考图</button>
+              <span class="prompt-only-control image-only-control video-only-control audio-only-control" hidden><button class="dock-chip" data-dock-tool="canvas-reference" type="button" aria-pressed="false" title="在当前画布中添加参考"><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v4M9 9l8 3-4 1.5-1.5 4Z"/></svg>画布参考</button></span>
+              <button class="dock-chip" id="promptLibraryBtn" type="button" aria-haspopup="dialog" title="提示词库"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M7 8h7m-3.5 0v7m3-1 2 2 3-4"/></svg> 预设提示词</button>
+              <button class="dock-chip" id="expandedRolePicker" data-dock-tool="character" type="button" aria-haspopup="true">☻ 角色库</button>
+              <span class="video-only-control"><button class="dock-chip" id="cameraMoveSelectBtn" type="button" aria-haspopup="dialog" title="运镜"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M3.5 8.4h3.1l1.4-2.3h8l1.4 2.3h3.1v10.1h-17z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="13.4" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/></svg><span id="cameraMoveLabel">运镜</span></button></span>
+              <span class="prompt-only-control image-only-control video-only-control"><button class="dock-chip" id="emotionBtn" type="button" aria-haspopup="dialog" title="打开情绪 / 表情编辑器"><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><path d="M6.8 11.5c1.6 2.7 4.8 2.7 6.4 0M7.5 7.6h.1m4.8 0h.1"/></svg>情绪</button></span>
+              <span class="image-only-control video-only-control prompt-only-control audio-only-control"><button class="dock-chip" id="promptPresetBtn" type="button" aria-haspopup="dialog" title="提示词预设"><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 5.5h12M4 10h12M4 14.5h8"/></svg>预设</button></span>
             </div>
-            <button class="dock-icon video-only-control" id="dockExpandBtn" type="button" aria-expanded="false" aria-controls="dockPanel" title="展开更多设置">⤢</button>
-            <button class="dock-icon prompt-only-control" id="dockExpandEditBtn" type="button" aria-expanded="false" title="放大编辑" aria-label="放大编辑"><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M14 4h6v6M20 4l-7.5 7.5M10 20H4v-6M4 20l7.5-7.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <button class="dock-icon" id="filmGuidanceToggle" type="button" aria-label="影视指导" title="影视指导" aria-expanded="false" aria-controls="filmGuidanceRow" hidden><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="m3 8 17-4 .8 3.5L3.8 11zM4 11h17v9H4zM7 7l3 2m2-3.3 3 2m1.8-3.1 2.7 2"/></svg></button>
+            <button class="dock-icon prompt-only-control image-only-control video-only-control audio-only-control script-only-control" id="dockExpandEditBtn" type="button" aria-expanded="false" title="展开输入框" aria-label="展开输入框"><svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M14 4h6v6M20 4l-7.5 7.5M10 20H4v-6M4 20l7.5-7.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
           </div>
+          <div class="audio-speech-tags" id="audioSpeechTags" hidden><button type="button" data-audio-param="pause" title="在光标位置插入停顿">&lt;#&gt; 停顿</button><button type="button" data-audio-param="filler" aria-label="插入语气词" aria-haspopup="listbox">() 语气词</button></div>
+          <div class="audio-speech-tags" id="audioVoiceReferences" hidden></div>
           <div class="dock-refs" id="dockRefs" hidden></div>
           <div class="dock-body">
 
@@ -271,6 +286,7 @@
             <div class="prompt-editor" id="promptEditor"><div class="prompt-highlight" id="promptHighlight" aria-hidden="true"></div><textarea id="promptInput" placeholder="描述你想要生成的画面内容，@引用素材"></textarea></div>
             <span class="char-count" id="charCount">0 字</span>
           </div>
+          <div class="audio-sfx-chips" id="audioSfxChips" hidden><button type="button" data-audio-param="sfx">脚步声</button><button type="button" data-audio-param="sfx">开门声</button><button type="button" data-audio-param="sfx">雨声</button><button type="button" data-audio-param="sfx">风声</button><button type="button" data-audio-param="sfx">键盘敲击</button><button type="button" data-audio-param="sfx">玻璃碎裂</button></div>
           <div class="dock-foot">
             <span id="nodeProfileControls" hidden>
               <span id="nodeProfileSummary"></span>
@@ -286,36 +302,44 @@
 
             <span class="video-only-control"><button class="dock-select select-field" id="referenceModeSelectBtn" type="button" aria-haspopup="listbox" aria-expanded="false" title="参考模式"><i class="dock-glyph">◈</i><span id="referenceModeLabel">全能参考</span><i class="chevron">⌄</i></button></span>
             <span class="image-only-control"><button class="dock-select select-field" id="t2iModelSelectBtn" type="button" aria-haspopup="listbox" title="选择生图模型"><span class="model-logo small">✦</span><span id="t2iModelLabel">默认生图模型</span><i class="chevron">⌄</i></button></span>
-            <span class="image-only-control"><button class="dock-select select-field" id="imageAspectSelectBtn" type="button" aria-haspopup="dialog" title="画质 / 清晰度 / 比例 / 生成数量"><span class="dock-glyph">▭</span><span id="imageAspectLabel">16:9 · 标准画质 · 2K · 1张</span><i class="chevron">⌄</i></button></span>
+            <span class="image-only-control"><button class="dock-select select-field" id="imageAspectSelectBtn" type="button" aria-haspopup="dialog" title="画质 / 清晰度 / 比例 / 生成数量 / 背景"><span class="dock-glyph">▭</span><span id="imageAspectLabel">16:9 · 标准画质 · 2K · 1张</span><i class="chevron">⌄</i></button></span>
 
-            <span class="image-only-control"><button class="dock-toolbox-btn camera-control-btn" id="cameraControlBtn" type="button" aria-haspopup="dialog" aria-expanded="false" title="摄像机" aria-label="摄像机"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3.6 8.6h3.2l1.5-2.4h7.4l1.5 2.4h3.2v9.8H3.6z" stroke-linejoin="round"/><circle cx="12" cy="13.5" r="3.3"/></svg><i class="camera-control-dot" id="cameraControlDot" hidden></i></button></span>
             <!-- 情绪 / 表情编辑器入口：图片 / 视频 / **音频**三种节点共用同一个入口（r860）。
                  音频节点的落点与其他两类**不同**：图片/视频写 `[[表情:…]]` 提示词 token，
                  音频直接把情绪映射成该模型声明的 `emotion` / `emotion_scale` 提交参数
                  （TTS 的 prompt 是要朗读的正文，写 token 会被念出来）。 -->
-            <span class="audio-only-control"><button class="dock-select select-field" id="audioModelSelectBtn" type="button" aria-haspopup="listbox" aria-expanded="false" title="选择音频模型"><span class="model-logo small">♪</span><span id="audioModelLabel">未配置音频模型</span><i class="chevron">⌄</i></button></span>
+            <span class="audio-only-control"><button class="dock-select select-field" id="audioModelSelectBtn" type="button" aria-haspopup="listbox" aria-expanded="false" title="选择音频模型"><svg class="audio-model-wave" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="1" y="4" width="2" height="9" rx=".6"/><rect x="5" y="7" width="2" height="5" rx=".6"/><rect x="9" y="5" width="2" height="6" rx=".6"/><rect x="13" y="2" width="2" height="11" rx=".6"/></svg><span id="audioModelLabel">未配置音频模型</span><svg class="audio-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg></button></span>
             <span class="audio-only-control"><button class="dock-select select-field" id="audioVoiceSelectBtn" type="button" aria-haspopup="listbox" aria-expanded="false" title="选择音色"><span class="dock-glyph">◍</span><span id="audioVoiceLabel">音色 · alloy</span><i class="chevron">⌄</i></button></span>
 
-            <span class="audio-only-control"><button class="dock-select select-field" id="audioSpecSelectBtn" type="button" aria-haspopup="dialog" aria-expanded="false" title="音频规格"><span id="audioSpecLabel">规格</span><i class="chevron">⌃</i></button></span>
-            <!-- ★★★ r889（用户要求）：「情绪」「预设」已移到**顶行「标记」之后**（底行太挤）。
-                 它们的显隐规则（图片/视频/音频/文本节点各显示哪些）没有变，只是换了位置。 -->
+            <button id="audioDesignMethod" class="dock-select select-field" type="button" data-audio-param="voiceDesignMode" aria-label="音色生成方式" aria-haspopup="listbox" hidden></button>
+            <span class="audio-only-control"><button class="dock-select select-field" id="audioSpecSelectBtn" type="button" aria-haspopup="dialog" aria-expanded="false" title="音频规格"><span id="audioSpecLabel">规格</span><svg class="audio-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg></button></span>
 
             <span class="image-only-control"><button class="dock-toolbox-btn" id="dockToolboxBtn" type="button" title="图片工具箱" aria-label="图片工具箱"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 3Q13.5 10.5 21 12Q13.5 13.5 12 21Q10.5 13.5 3 12Q10.5 10.5 12 3Z"/></svg></button></span>
             <div class="dock-foot-right">
               
-              <button class="dock-icon" id="translatePromptBtn" type="button" title="翻译提示词（中英互译）">⇄</button>
+              <button class="dock-icon" id="translatePromptBtn" type="button" title="翻译提示词（中英互译）" aria-label="翻译提示词（中英互译）"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h12M9 4v3m3.5 0c-1 4.5-4.5 8.5-9 10.5m2-8c1.2 3 3.1 5.2 6.1 7.1m1.4 3.9 4.3-10 4.2 10m-6.7-3.8h5"/><path d="m18.3 2 .8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8Z" fill="currentColor" stroke="none"/></svg></button>
               
               <span class="image-only-control"><button class="dock-send image-send" id="generateImageBtn" type="button" title="生成图片">✦</button></span>
-              <span class="video-only-control"><button class="dock-icon" id="dockSettingsBtn" type="button" title="更多设置">⚙</button></span>
+              <svg width="0" height="0" aria-hidden="true" style="position:absolute"><symbol id="dockAdvancedSliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></symbol></svg>
+              <span class="video-only-control"><button class="dock-icon dock-advanced-btn" id="dockSettingsBtn" type="button" title="高级参数" aria-label="高级参数" aria-controls="dockPanel" aria-expanded="false"><svg width="16" height="16" aria-hidden="true"><use href="#dockAdvancedSliders"/></svg></button></span>
 
               <span class="dock-status-chip video-only-control is-off" id="dockSystemChip" title="系统提示词（负面提示词）"><i class="dock-glyph">⚙</i>系统</span>
               
-              <span class="video-only-control"><button class="dock-send" id="generateBtn" type="button" title="生成视频（⌘/Ctrl + Enter）">↑</button></span>
-              <span class="prompt-only-control"><button class="dock-send text-send" id="generateTextBtn" type="button" title="生成文本并写入当前文本节点">✦</button></span>
+              <span class="video-only-control"><button class="dock-send dock-send-arrow" id="generateBtn" type="button" title="生成视频（⌘/Ctrl + Enter）" aria-label="生成视频">↑</button></span>
+              <span class="prompt-only-control"><button class="dock-send dock-send-arrow" id="generateTextBtn" type="button" title="生成文本并写入当前文本节点" aria-label="生成文本">↑</button></span>
+              <span class="script-only-control" hidden><button class="dock-send dock-send-arrow" id="generateScriptBtn" type="button" title="生成分镜脚本" aria-label="生成分镜脚本" disabled>↑</button></span>
               <span class="audio-only-control audio-advanced-wrapper">
-                <button class="dock-icon" id="audioAdvancedBtn" type="button" aria-haspopup="menu" aria-expanded="false" title="高级参数">⚙</button>
-                <div class="audio-advanced-popover" id="audioAdvancedPopover" hidden role="menu" aria-label="音频高级参数">
+                <button class="dock-icon dock-advanced-btn" id="audioAdvancedBtn" type="button" aria-label="高级参数" aria-controls="audioAdvancedPopover" aria-expanded="false" title="高级参数"><svg width="16" height="16" aria-hidden="true"><use href="#dockAdvancedSliders"/></svg></button>
+              </span>
+              <span id="audioLengthWarning" role="status" hidden></span>
+              <span class="audio-only-control"><button class="dock-send dock-send-arrow" id="generateAudioBtn" type="button" title="生成音频" aria-label="生成音频">↑</button></span>
+            </div>
+          </div>
+          <div class="audio-advanced-section" id="audioAdvancedSection" inert>
+            <div class="dock-advanced-clip">
+                <div class="audio-advanced-popover" id="audioAdvancedPopover" hidden role="region" aria-label="音频高级参数">
                   <strong>高级设置</strong>
+                  <div id="audioAdvancedFields"></div>
                   <!-- ★ r860：这三行的显隐由**登记表**决定 —— 模型自己声明了同名参数（如 doubao 的
                        speech_rate 就是语速）时，这一行**藏起来**，让用户去「规格」里设，
                        避免"两个控件改同一个参数、其中一个静默无效"。 -->
@@ -323,32 +347,30 @@
                   <label data-audio-advanced="pitch"><span>声调</span><input type="range" min="-12" max="12" step="1" value="0" id="audioPitchRange" /><b id="audioPitchLabel">0</b></label>
                   <label data-audio-advanced="volume"><span>音量</span><input type="range" min="0" max="2" step="0.05" value="1" id="audioVolumeRange" /><b id="audioVolumeLabel">×1</b></label>
                 </div>
-              </span>
-              <span class="audio-only-control"><button class="dock-send" id="generateAudioBtn" type="button" title="生成配音">✦</button></span>
             </div>
           </div>
-          <!-- ★ r830：模式校验的提醒条。文案由 syncVideoGenModeState() 写入；
-               拦生成的理由与「忽略类 / Beta」提醒共用这一条，样式与模式按钮的告警态同色。
-               ★★★ r875：位置从「底栏外下方」改成「底栏内一行」—— 以前挂在外面（absolute + bottom:-32px），
-               被不透明的底栏盖住、又被 canvas-wrap 的 overflow:clip 裁掉，实测完全不可见。
-               留在文档流里当底栏的一行，两个坑同时消失，且天然挨着它要解释的那排按钮。 -->
-          <div class="dock-mode-hint" id="referenceModeHint" role="status" hidden></div>
-          <div class="dock-panel" id="dockPanel" hidden>
-            <div class="inspector-content">
-              <div class="field-group advanced-row"><label for="advancedToggle">高级设置</label><button class="toggle" id="advancedToggle" type="button" aria-expanded="false" aria-controls="advancedSettingsPanel"><span></span></button></div>
-              <div class="advanced-settings-panel" id="advancedSettingsPanel" hidden>
-                <div class="advanced-setting">
-                  <div><strong>随机种子</strong><small>固定后可复现相同结果</small></div>
-                  <input id="seedInput" type="number" min="0" max="999999999" placeholder="自动" />
+          <div class="video-only-control video-advanced-section" id="videoAdvancedSection" inert>
+            <div class="dock-advanced-clip">
+              <div class="dock-panel" id="dockPanel" hidden role="region" aria-label="视频高级参数">
+                <div class="inspector-content">
+                  <strong class="video-advanced-heading">高级设置</strong>
+                  <div class="advanced-settings-panel" id="advancedSettingsPanel">
+                    <div class="advanced-setting">
+                      <div><strong>随机种子</strong><small>固定后可复现相同结果</small></div>
+                      <input id="seedInput" aria-label="随机种子" type="number" min="0" max="999999999" placeholder="自动" />
+                    </div>
+                    <div class="advanced-setting stacked">
+                      <div><strong>运动强度</strong><small>控制镜头和主体的运动幅度</small></div>
+                      <div class="segmented-control" role="group" aria-label="运动强度"><button type="button" data-motion="low">低</button><button type="button" class="active" data-motion="medium">中</button><button type="button" data-motion="high">高</button></div>
+                    </div>
+                    <label class="advanced-field"><span>负面提示词</span><textarea id="negativePromptInput" rows="2" placeholder="不希望出现的内容，例如：模糊、抖动、文字水印"></textarea></label>
+                  </div>
                 </div>
-                <div class="advanced-setting stacked">
-                  <div><strong>运动强度</strong><small>控制镜头和主体的运动幅度</small></div>
-                  <div class="segmented-control" role="group" aria-label="运动强度"><button type="button" data-motion="low">低</button><button type="button" class="active" data-motion="medium">中</button><button type="button" data-motion="high">高</button></div>
-                </div>
-                <label class="advanced-field"><span>负面提示词</span><textarea id="negativePromptInput" rows="2" placeholder="不希望出现的内容，例如：模糊、抖动、文字水印"></textarea></label>
               </div>
             </div>
           </div>
+          <!-- 视频模式的校验提示放在底栏文档流内，避免被画布裁切。 -->
+          <div class="dock-mode-hint" id="referenceModeHint" role="status" hidden></div>
         </div>
         <!-- 画布工具栏与独立助手入口。 -->
         <div class="canvas-toolbar-row canvas-toolbar"><div class="canvas-toolbar"><button class="tool-btn" id="addNodeBtn"><span>＋</span> 添加节点</button><span class="toolbar-divider"></span><button class="round-tool" id="inspectorToggle" title="偏好设置" aria-haspopup="dialog">⚙</button><button class="round-tool" id="fitBtn" title="适配全部节点">⌗</button><button class="round-tool" id="autoArrangeBtn" title="自动整理布局">▦</button><button class="round-tool" id="shortcutsBtn" title="画布快捷键">⌨</button><button class="round-tool" id="roleLibraryBtn" data-dock-tool-menu-anchor title="角色库">☻</button><button class="round-tool" id="zoomOutBtn">−</button><span id="zoomLabel" title="长按后左右拖动调整缩放">100%</span><button class="round-tool" id="zoomInBtn">＋</button><span class="toolbar-divider delete-selection-divider-before"></span><button class="delete-selected" id="deleteSelectedBtn" hidden type="button"><span>✕</span> 删除选中 <b>0</b></button><span class="toolbar-divider delete-selection-divider-after"></span><button class="round-tool tool-danger" id="deleteAllNodesBtn" title="删除全部节点（可撤销）">×</button></div><button class="agent-orb" id="agentOrb" type="button" title="AI 助手（对话式）" aria-label="打开 AI 助手" aria-expanded="false" aria-controls="agentDrawer"><span class="agent-orb-dot" id="agentOrbDot" hidden></span></button></div>
@@ -384,18 +406,17 @@
   <button class="sidebar-reveal" id="sidebarRevealBtn" type="button" aria-label="显示侧边栏" title="显示侧边栏" hidden>›</button>
   
   <div class="shortcuts-backdrop" id="shortcutsBackdrop">
-    <div class="shortcuts-modal" role="dialog" aria-modal="true" aria-label="画布快捷键">
+    <div class="shortcuts-modal" role="dialog" aria-modal="true" aria-labelledby="canvasShortcutsTitle">
       <button class="shortcuts-close" id="shortcutsClose" type="button" aria-label="关闭">×</button>
-      <div class="shortcuts-grid" id="canvasShortcutList"></div>
+      <h3 id="canvasShortcutsTitle">画布快捷键</h3>
+      <div class="shortcuts-grid" id="canvasShortcutList" role="region" aria-label="快捷键列表" tabindex="0"></div>
     </div>
   </div>
   <div class="help-backdrop" id="helpBackdrop">
     <div class="help-modal" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <button class="modal-close" id="helpClose" type="button" aria-label="关闭">×</button>
-      <div class="help-kicker">快捷帮助</div>
-      <h3 id="helpTitle">掌握 CanvasFlow</h3>
-      <p>按住空格拖动画布。直接在空白处拖拽可框选节点。macOS 上可用 ⌘ 代替 Ctrl。</p>
-      <div class="shortcut-list" id="helpShortcutList"></div>
+      <h3 id="helpTitle">快捷帮助</h3>
+      <div class="shortcuts-grid" id="helpShortcutList" role="region" aria-label="快捷键列表" tabindex="0"></div>
       <button class="help-primary" id="helpGotIt" type="button">知道了</button>
     </div>
   </div>
@@ -628,11 +649,21 @@
   <script src="role-studio-mark-surface.js"></script>
   <script src="role-studio-marks.js"></script>
   <script src="role-studio-voice.js"></script>
+  <script src="audio-library-catalog.js"></script>
+  <script src="audio-library-picker.js"></script>
   <script src="role-studio-render.js"></script>
   <script src="role-studio.js"></script>
   <script src="canvas-reverse-preferences.js?v=2"></script>
   <script src="canvas-video-tools.js?v=3"></script>
-  <script src="app.js?v=local-20261125-video-tools"></script>
+  <script src="canvas-element-editor.js?v=20261129-element-model-picker"></script>
+  <script src="canvas-shot-breakdown.js?v=20261128-video-preview-3"></script>
+  <script src="canvas-official-prompts.js"></script>
+  <script src="canvas-prompt-library.js"></script>
+  <script src="film-guidance-catalog.js"></script>
+  <script src="film-guidance-palette.js"></script>
+  <script src="film-guidance.js"></script>
+  <script src="prompt-media-mentions.js"></script>
+  <script src="app.js?v=20261129-element-model-picker"></script>
 
   <div class="library-manager-layer" id="libraryManager" hidden>
     <section class="library-manager" role="dialog" aria-modal="true" aria-label="素材管理">
@@ -694,7 +725,7 @@
     </div>
   </div>
   <link rel="stylesheet" href="settings.css?v=20261112-repo-link" />
-  <script src="settings.js?v=local-20261117-startup-update"></script>
+  <script src="settings.js?v=20261128-shot-preferences"></script>
   <script src="scrub.js?v=20261014-wheel1"></script>
   <script src="connections.js?v=canvasflow-ftv-delpin-r293"></script>
   <script src="director-animation.js?v=20261013-forest-live3"></script>
@@ -708,7 +739,7 @@
   <script src="director-pose-editor.js?v=20261010-path-walk1"></script>
   <link rel="stylesheet" href="director-blender.css?v=20261019-blender1" />
   <script src="director-blender.js?v=20261019-blender1"></script>
-  <script src="director-scene-agent.js?v=20261105-unlimited-prompts"></script><script src="director.js?v=20261114-box1"></script>
+  <script src="director-scene-agent.js?v=20261105-unlimited-prompts"></script><script src="director.js?v=20261130-initial-selection"></script>
   <script src="director-live-build.js?v=20261013-audit1"></script>
 </body>
 </html>

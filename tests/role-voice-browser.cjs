@@ -313,7 +313,7 @@ async function main() {
   await studio.waitFor({state:'detached'});
   await page.locator('#roleLibraryModal button.role-library-close').click();
   await page.locator('[data-empty-add="audio"]').click({timeout:5000});
-  await page.locator('#audioVoiceSelectBtn').click();
+  await page.locator('#audioParameters [data-audio-param="voice"]').click();
   await page.locator('[data-voice-tab="roles"]').click();
   await page.locator('[data-voice-select="role:role-fixture-actor"]').first().click();
   const actor = page.locator('.flow-node.selected[data-node=audio]');
@@ -335,7 +335,7 @@ async function main() {
     }
     return false;
   });
-  await page.locator('#audioVoiceSelectBtn').click();
+  await page.locator('#audioParameters [data-audio-param="voice"]').click();
   await page.locator('[data-voice-tab="roles"]').click();
   await page.locator('[data-voice-select="role:provider-role"]').click();
   await page.locator('#promptInput').fill('Use the selected speaker.');
@@ -425,7 +425,7 @@ async function main() {
   await page.reload();
   await page.getByRole('button',{name:'新建项目'}).first().click();
   await page.locator('[data-empty-add="audio"]').click();
-  await page.locator('#audioVoiceSelectBtn').click();
+  await page.locator('#audioParameters [data-audio-param="voice"]').click();
   await page.locator('[data-voice-tab="roles"]').click();
   await page.locator('[data-voice-select="role:native-role"]').click();
   await page.locator('#promptInput').fill('Speak as the registered actor.');

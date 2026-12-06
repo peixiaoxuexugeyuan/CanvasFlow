@@ -35,8 +35,22 @@
     };
 
     // Let the host app snapshot history before an edge mutation so Ctrl+Z can undo a connect/disconnect.
+    let edgeBatch = null;
     function notifyWillChange() {
+      if (edgeBatch?.changed) return;
+      if (edgeBatch) edgeBatch.changed = true;
       document.dispatchEvent(new CustomEvent('canvasflow:connections-will-change', { detail: { edges: state.edges.slice() } }));
+    }
+    // A single group or marquee gesture owns one history entry and one change notification.
+    function batchChanges(edit) {
+      if (edgeBatch) return edit();
+      const batch = {changed:false};
+      edgeBatch = batch;
+      try { return edit(); }
+      finally {
+        edgeBatch = null;
+        if (batch.changed) { save(); draw(); }
+      }
     }
     function notifyChange() {
       document.dispatchEvent(new CustomEvent('canvasflow:connections-change', { detail: { edges: state.edges.slice() } }));
@@ -372,6 +386,10 @@
 
     function portDirection(port) { return port.classList.contains('port-right') ? 'out' : 'in'; }
 
+    function acceptsSource(sourceNode, targetNode) {
+      return targetNode.dataset.node !== 'shot-breakdown' || ['model', 'output'].includes(sourceNode.dataset.node);
+    }
+
     function connect(first, second) {
       const firstDir = portDirection(first);
       const secondDir = portDirection(second);
@@ -379,15 +397,16 @@
       const sourceNode = (firstDir === 'out' ? first : second).closest('.flow-node, .group-frame');
       const targetNode = (firstDir === 'out' ? second : first).closest('.flow-node, .group-frame');
       if (!sourceNode || !targetNode) { toast('这两个端口不能连接', '↔'); return false; }
+      if (!acceptsSource(sourceNode, targetNode)) { toast('逐帧拉片的输入端需要视频节点', '↔'); return false; }
       const source = sourceNode.dataset.nodeId;
       const target = targetNode.dataset.nodeId;
       if (!source || !target || source === target) { toast('不能连接到自己', '↔'); return false; }
       if (state.edges.some(edge => edge.source === source && edge.target === target)) { toast('这条连线已经存在'); return false; }
       if (createsCycle(source, target)) { toast('不能形成循环连线', '↔'); return false; }
       notifyWillChange();
+      if (targetNode.dataset.node === 'shot-breakdown') state.edges = state.edges.filter(edge => edge.target !== target);
       state.edges.push({ id: makeId(), source, target });
-      save(); draw();
-      toast('节点已连接', '⌁');
+      if (!edgeBatch) { save(); draw(); toast('节点已连接', '⌁'); }
       return true;
     }
 
@@ -420,6 +439,7 @@
       const sourceNode = (firstDir === 'out' ? first : second).closest('.flow-node, .group-frame');
       const targetNode = (firstDir === 'out' ? second : first).closest('.flow-node, .group-frame');
       if (!sourceNode || !targetNode) return null;
+      if (!acceptsSource(sourceNode, targetNode)) return null;
       const source = sourceNode.dataset.nodeId;
       const target = targetNode.dataset.nodeId;
       if (!source || !target || source === target) return null;
@@ -645,8 +665,10 @@
       state.edges = state.edges.filter(edge => edge.id !== edgeId);
       if (before === state.edges.length) return false;
       if (state.selectedEdgeId === edgeId) state.selectedEdgeId = null;
-      save(); draw();
-      if (!silent) toast('已删除这条连线', '⌫');
+      if (!edgeBatch) {
+        save(); draw();
+        if (!silent) toast('已删除这条连线', '⌫');
+      }
       return true;
     }
 
@@ -796,6 +818,8 @@
     window.CanvasFlowConnections = {
       draw,
       connect,
+      batchChanges,
+      canConnect:(from, to) => Boolean(wouldConnect(from, to)),
       removeEdge,
       removeEdgesForNode,
       getEdges: () => state.edges.map(edge => ({ ...edge })),

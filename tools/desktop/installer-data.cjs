@@ -43,7 +43,7 @@ function removalInclude(files) {
   lines.push('  Push "."', '  Call un.CanvasFlowRemoveEmptyDirectory', '!macroend');
   return lines.join('\r\n') + '\r\n';
 }
-function prepareInstaller(stage) {
+function prepareInstaller(stage, extractor) {
   const files = collectInstalledFiles(stage);
   fs.writeFileSync(path.join(stage, MANIFEST_NAME), JSON.stringify({version:1, files}, null, 2));
   // Build-only include files must stay outside the package being installed.
@@ -51,6 +51,7 @@ function prepareInstaller(stage) {
   const wrapper = path.join(path.dirname(stage), path.basename(stage) + '-installer.nsh');
   fs.writeFileSync(include, removalInclude(files));
   fs.writeFileSync(wrapper, [
+    ...(extractor ? ['!define CANVASFLOW_ARCHIVE_EXTRACTOR "' + nsisQuoted(extractor) + '"'] : []),
     '!define CANVASFLOW_UPGRADE_HELPER "' + nsisQuoted(path.join(__dirname, 'preserve-upgrade-data.ps1')) + '"',
     '!define CANVASFLOW_PACKAGE_MANIFEST "' + nsisQuoted(path.join(stage, MANIFEST_NAME)) + '"',
     '!include "' + nsisQuoted(include) + '"',
@@ -58,4 +59,20 @@ function prepareInstaller(stage) {
   ].join('\r\n'));
   return wrapper;
 }
-module.exports = {MANIFEST_NAME, collectInstalledFiles, safeRelative, removalInclude, prepareInstaller};
+// Use the same checksummed Windows toolset as electron-builder even when packaging on another OS.
+async function prepareWindowsInstaller(stage) {
+  const builderRequire = require('node:module').createRequire(require.resolve('electron-builder'));
+  const {downloadBuilderToolset} = builderRequire('app-builder-lib/out/util/electronGet');
+  const archive = '7zip-win-x64.tar.gz';
+  const toolset = await downloadBuilderToolset({
+    releaseName: '7zip@1.0.0',
+    filenameWithExt: archive,
+    checksums: {[archive]: 'be071f15bd6da2f78fe81c6ddef2009b0c4d8a51f36b780cb806c7e6df95e1b3'},
+    githubOrgRepo: 'electron-userland/electron-builder-binaries'
+  });
+  const licenses = path.join(stage, 'resources', 'licenses', '7zip');
+  fs.mkdirSync(licenses, {recursive:true});
+  for (const file of ['LICENSE.txt', 'COPYING']) fs.copyFileSync(path.join(toolset, file), path.join(licenses, file));
+  return prepareInstaller(stage, path.join(toolset, 'bin', '7za.exe'));
+}
+module.exports = {prepareWindowsInstaller, MANIFEST_NAME, collectInstalledFiles, safeRelative, removalInclude, prepareInstaller};

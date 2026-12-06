@@ -124,7 +124,13 @@ async function main() {
     for (let i = 0; i < 2; i++) {
       // Simulate a compositor discarding the video layer but continuing to decode frames.
       if (i === 1) await page.addStyleTag({content: '#saved video {opacity:0}'});
-      await saved.click();
+      await saved.hover();
+      const cursor = () => saved.evaluate(el => getComputedStyle(el).cursor);
+      assert.equal(await cursor(), 'default');
+      await page.mouse.down();
+      assert.equal(await cursor(), 'grabbing');
+      await page.mouse.up();
+      assert.equal(await cursor(), 'default');
       await expectColor(page, saved, 'green', 'Selected preview should display moving frames');
       await page.mouse.move(700, 450);
       await expectColor(page, saved, 'blue', 'Leaving the preview should restore its poster');

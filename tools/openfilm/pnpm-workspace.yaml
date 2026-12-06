@@ -1,2 +1,6 @@
 minimumReleaseAgeExclude:
   - openfilm@0.3.1
+
+overrides:
+  cross-spawn@>=7.0.0 <7.1.0: 7.1.0
+  zod@4.6.5: 4.6.7

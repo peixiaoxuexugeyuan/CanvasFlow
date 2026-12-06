@@ -738,6 +738,12 @@
   }
   function uniformScaleBase(obj) { return obj?.kind === 'character' && !obj.local ? (SAM_MODELS[obj.bodyType]?.scale || 1) : 1; }
   function defaultTransform() { return { position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] }; }
+  function resolveSceneActorPose(obj) {
+    const preset = POSE_PRESETS.find(item => item.label === obj.agentPose) || POSE_PRESETS[0];
+    obj.poseControls = {...preset.controls, ...obj.poseControls, _rigAxes:Rig.AXES_VERSION};
+    obj.rigVersion = 2;
+    delete obj.agentPose;
+  }
   // 兼容旧工程：补齐机位 fov/target、场景默认背景等新增字段
   function migrateProject(proj) {
     if (!proj || typeof proj !== 'object') return defaultProject();
@@ -772,6 +778,9 @@
     if (!proj.sequence) proj.sequence = d.sequence;
     if (!proj.cameraTrack) proj.cameraTrack = { clips: [] };
     if (!Array.isArray(proj.objectAnimationTracks)) proj.objectAnimationTracks = [];
+    for (const obj of proj.objects) {
+      if (obj.kind === 'character' && obj.agentPose) resolveSceneActorPose(obj);
+    }
     if (Crowd) Crowd.migrate(proj, Object.fromEntries(Object.entries(SAM_MODELS).map(([k, v]) => [k, v.scale])));
     if(Rig)Rig.upgradePoseControls(proj,POSE_PRESETS,[{label:'叉腰',controls:{...POSE_PRESETS.find(p=>p.id==='hands-on-hips').controls,'leftShoulder.pitch':16,'leftShoulder.spread':29,'leftShoulder.twist':90,'rightShoulder.pitch':23,'rightShoulder.spread':28,'rightShoulder.twist':90,'leftElbow.bend':80,'rightElbow.bend':69}}]);
     return Animation.migrate(proj);
@@ -1073,9 +1082,32 @@
     const dispose=resource=>{try{resource?.dispose();}catch(error){console.warn('[director] 释放视口组件失败',error);}};
     dispose(S.controls);dispose(S.poseEditor);S.poseEditor=null;dispose(S.pathEditor);S.pathEditor=null;
     try{S.previsGizmoCleanup?.();}catch(error){console.warn('[director] 释放操作控件失败',error);}S.previsGizmoCleanup=null;for(const g of S.previsGizmos||[])dispose(g);S.previsGizmos=null;S.transformControl=null;S.transformProxy=null;
+    // Renderers register disposal listeners on shared geometries and materials.
+    // Release these before disposing the renderers, including the offscreen aspect mask.
+    const resources = new Set();
+    function collect(node) {
+      if (node.geometry) resources.add(node.geometry);
+      if (node.skeleton) resources.add(node.skeleton);
+      for (const material of [].concat(node.material || [])) {
+        resources.add(material);
+        for (const value of Object.values(material)) if (value?.isTexture) resources.add(value);
+      }
+    }
+    S.scene?.traverse(collect);
+    _aspectDim?.scene.traverse(collect);
+    for (const resource of resources) dispose(resource);
+    _camGizmoShared = null;
+    _aspectDim = null;
     const renderers=new Set([S.renderer,S.camPreviewRenderer,S.compareRenderer].filter(Boolean));
     for(const renderer of renderers){try{renderer.dispose();}catch(error){console.warn('[director] 释放渲染器失败',error);}try{renderer.forceContextLoss();}catch(error){console.warn('[director] 释放上下文失败',error);}renderer.domElement?.remove();}
     S.labelLayer?.remove();S.renderer=null;S.camPreviewRenderer=null;S.compareRenderer=null;S.scene=null;S.camera=null;S.controls=null;S.compass=null;S.envRoot=null;S.camPreviewCamera=null;S.labelLayer=null;
+    S.grid = S.groundPlane = S.panoramaDome = S.aspectFrame = null;
+    S.modelProto = S.loadSamBody = null;
+    S.modelProtos = {};
+    S.localPrototypeLoads?.clear();
+    S.localModelProtosByUrl?.clear();
+    S.cameraHelpers.clear();
+    S.bindPoses.clear();
     S.sceneObjects.clear();S.rigs.clear();S.keyNudges.clear();
   }
   function showViewportInitializationError(error) {
@@ -2312,7 +2344,7 @@
 
 
   const CHARACTER_PALETTE = Crowd?.COLORS || ['#4f8ef7','#f75353','#34c759','#ff9f0a','#af52de','#ff2d55','#5ac8fa','#ffd60a'];
-  async function addCharacter(bodyType) {
+  async function addCharacter(bodyType, {select = true} = {}) {
     const project = S.project, epoch = S.animationEpoch;
     bodyType = SAM_MODELS[bodyType] ? bodyType : 'sam';
     const proto = await S.loadSamBody?.(bodyType);
@@ -2332,7 +2364,8 @@
     obj.transform.position = [0, sc.groundHeight || 0, 0];
     S.project.objects.push(obj);
     createSceneObject(obj);
-    persist(); refreshTree(); selectObject(obj.id);
+    persist();
+    if (select) selectObject(obj.id); else refreshTree();
     toast(`已添加${obj.name}`);
   }
   function showCrowdDialog(anchor) {
@@ -2360,7 +2393,7 @@
     createSceneObject(made.group); for(const member of made.members)createSceneObject(member);
     persist();refreshTree();selectObject(made.group.id);refreshTracks();toast('已添加群众阵列（'+made.members.length+' 个独立角色）');
   }
-  function addCamera(presetId) {
+  function addCamera(presetId, {select = true} = {}) {
     pushUndo();
     const obj = {
       id: uid('cam'), name: nextName('机位'), kind: 'camera', visible: true, locked: false,
@@ -2392,7 +2425,9 @@
     S.project.cameras.push({ id: obj.id, name: obj.name, fov: obj.fov, aspectRatio: obj.aspectRatio, transform: obj.transform, target: [...obj.target] });
     if(!S.project.cameraTrack.clips.length)S.project.cameraTrack.clips.push({id:uid('cclip'),cameraId:obj.id,startFrame:0,endFrame:S.project.sequence.durationFrames});
     createSceneObject(obj);
-    persist(); refreshTree(); selectObject(obj.id); refreshTracks();
+    persist();
+    if (select) selectObject(obj.id); else refreshTree();
+    refreshTracks();
     toast(`已添加${obj.name}`);
   }
   function addGeometry(type) {
@@ -4003,8 +4038,7 @@
     });
     dock.addEventListener('keydown',e=>{if(e.key==='Escape'&&!menu.hidden){menu.hidden=true;e.preventDefault();e.stopPropagation();}});
     S.previs=window.createDirectorPrevis({S,esc,ICONS,openBlender:openBlenderTools,renderMonitors:renderPrevisMonitors,topView:topPrevisView,focusAsset:focusPrevisAsset,renameAsset:renamePrevisAsset,removeAsset:removePrevisAsset,importAsset:importLocalModel,saveSelectedAsset,addStoredAsset,aspects:ASPECT_RATIOS,setReference,pickAnnotationObject,activeCameraObj,switchMode,selectObject,renderInspector,setPlaying,setPlayhead,setTimelineOpen,setCameraAspect,toggleLoop,undo,redo,persist,toast,captureViewport,toggleRecording,close,closeCamPreviewFullscreen,createPath:kind=>timeline.createPath(kind),pathPanel:()=>timeline.pathPanel(S.project.objects.find(o=>o.id===S.selectedId)),cameraPath:id=>timeline.trackOf(id)?.path,exportAsset,exportSize:previsExportSize,sampleObject:obj=>obj.kind==='camera'?cameraInspectorValue(obj):timeline.sampled(obj),beginTransform:beginPrevisTransform,endTransform:endPrevisTransform,editTransform:editPrevisTransform,editWhiteboxSize:(axis,value)=>{const obj=S.project.objects.find(o=>o.id===S.selectedId);if(!obj?.whitebox||Crowd.inherited(S.project,obj.id,'locked')||timeline.trackOf(obj.id)?.locked||S.recording)return;pushUndo();obj.whitebox.parameters.size[axis]=value;rebuildObjectMesh(obj);persist();},keyState:()=>{setPlaying(false);timeline.keyframe('all');},hasState:()=>timeline.hasKey('all'),setObjectFlag:setPrevisObjectFlag,addAsset:(kind,body)=>{setPlaying(false);if(kind==='camera')addCamera('current');else if(kind==='character')addCharacter(body||'sam');else addGeometry(kind);},setTransformMode:mode=>{S.transformControl.setMode(mode);syncObjectGizmo();},renderFrame:()=>stepFrame(0),isLocked:id=>Crowd.inherited(S.project,id,'locked')||timeline.trackOf(id)?.locked,setDuration:frames=>{beginBatch();pushUndo();timeline.setDuration(frames);timeline.setRange('in',0);timeline.setRange('out',S.project.sequence.durationFrames-1);endBatch();persist();}});
-    const blenderButton=document.createElement('button');blenderButton.type='button';blenderButton.textContent='Blender 建模';blenderButton.setAttribute('aria-label','打开 Blender 本地建模');blenderButton.onclick=openBlenderTools;
-    dock.querySelector('.pv-composer-tools').prepend(historyButton,blenderButton);S.refreshAgentHistory();
+    dock.querySelector('.pv-composer-tools').prepend(historyButton);S.refreshAgentHistory();
   }
   async function readDirectorImage(file){
     if(!file)throw Error('请选择图片');
@@ -4679,9 +4713,10 @@
       const pendingPanorama=S.project.scene.panoramaJob;
       if(pendingPanorama&&!pendingPanorama.error&&window.CanvasFlowDirectorReadJob)followPanoramaJob(pendingPanorama,S.nodeEl);
       if (!S.readOnly&&!S.project.objects.length) {
-
-        await addCharacter('sam');
-        addCamera();
+        // 默认角色和机位供预演使用，不替用户选择编辑对象。
+        await addCharacter('sam', {select:false});
+        if (!S.open || openEpoch !== S.animationEpoch) return;
+        addCamera(null, {select:false});
         S.project.activeCameraId = S.project.objects.find(o => o.kind === 'camera')?.id || '';
         persist(true);
       }
@@ -4728,7 +4763,7 @@
     setTimeout(() => { shell.remove(); }, 200);
     releaseViewportResources();S.viewportReady=false;
     S.compareCamera=null;S.savedDirectorPose=null;
-    S.el = {};S.launchBoxPrompt=null;
+    S.el = {};S.launchBoxPrompt=null;S.refreshAgentHistory=null;
     const onClose=S.onClose;S.onClose=null;
     if(onClose)Promise.resolve(onClose()).catch(error=>toast('返回 3D-BOX 失败：'+error.message));
   }
@@ -4753,7 +4788,9 @@
       const loaded=await Promise.all([...new Set(result.project.objects.filter(o=>o.kind==='character'&&!o.local).map(o=>o.bodyType))].map(type=>S.loadSamBody(type)));
       if(loaded.some(model=>!model))throw Error('角色模型加载失败');
       if(!S.open||S.project!==project||S.animationEpoch!==epoch||JSON.stringify(project)!==baseline)throw Error('场景已改变，本次工具操作未应用');
-      for(const obj of result.project.objects.filter(o=>o.kind==='character'))if(obj.agentPose||!obj.poseControls){const preset=POSE_PRESETS.find(p=>p.label===obj.agentPose)||POSE_PRESETS[0];obj.poseControls={...preset.controls,...obj.poseControls,_rigAxes:Rig.AXES_VERSION};obj.rigVersion=2;delete obj.agentPose;}
+      for (const obj of result.project.objects) {
+        if (obj.kind === 'character' && (obj.agentPose || !obj.poseControls)) resolveSceneActorPose(obj);
+      }
       pushUndo();Object.assign(project,result.project);if(prompt)window.DirectorSceneAgent.remember(project,prompt,message||result.message,{operations:result.operations});
       rebuildAll();setPlayhead(0);S.previs.setWorkspace(true);S.previs.setMode(view==='film'?'film':'scene');
       if(view==='scene'){S.controls.setLookAt(12,12,19,0,.5,4,false);S.controls.update(0);}

@@ -119,7 +119,7 @@
     input.oninput=()=>{draft.prompt=input.value;sync();};
     host.querySelector('form').onsubmit=e=>{e.preventDefault();if(draft.prompt.trim()||draft.reference)void start();};
     host.querySelectorAll('[data-suggest]').forEach(b=>b.onclick=()=>{input.value=draft.prompt=SUGGESTIONS[Number(b.dataset.suggest)];sync();input.focus();});
-    host.querySelectorAll('[data-showcase]').forEach(b=>b.onclick=()=>{const i=Number(b.dataset.showcase);openDialog('3D 预演展示',`<img class="b3-demo" src="assets/3d-box/showcase-${[3,4,5,1,2][i]}.webp" alt="3D 预演展示"/><p class="b3-demo-caption">参考展示 · LibTV</p>`);});
+    host.querySelectorAll('[data-showcase]').forEach(b=>b.onclick=()=>{const i=Number(b.dataset.showcase);openDialog('3D 预演展示',`<img class="b3-demo" src="assets/3d-box/showcase-${[3,4,5,1,2][i]}.webp" alt="3D 预演展示"/><p class="b3-demo-caption">参考展示</p>`);});
     host.querySelector('[data-settings]').onclick=ctx.settings;host.querySelector('[data-refresh]').onclick=refresh;
     const outside=e=>{if(popover&&!popover.contains(e.target)&&!anchor?.contains(e.target))closePop();};
     const escape=e=>{if(e.key==='Escape'&&popover){e.stopPropagation();closePop(true);}};

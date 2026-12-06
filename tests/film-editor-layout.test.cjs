@@ -92,3 +92,19 @@ test('native host forwards clip references and skill requests with the current p
   assert.equal(messages[2].event,'skill');
   assert.equal(messages[2].skill.uid,'edit');
 });
+
+test('canvas opens during editor startup and uses the native pause action once the toolbar mounts', () => {
+  const messages=[];
+  let receive, nativeToggle, clicks=0;
+  const window={parent:{postMessage:event=>messages.push(event)},addEventListener:(name,fn)=>{if(name==='message')receive=fn;}};
+  vm.runInNewContext(bootstrap,{window,location:{pathname:'/projects/film'},document:{querySelector:()=>nativeToggle},
+    setInterval(){},localStorage:{getItem:()=> 'set'}});
+  const request={source:window.parent,data:{type:'canvasflow-film-command',action:'canvas',projectId:'film'}};
+  receive(request);
+  assert.equal(messages.at(-1).event,'canvas');
+  const count=messages.length;
+  nativeToggle={click(){clicks++;}};
+  receive(request);
+  assert.equal(clicks,1);
+  assert.equal(messages.length,count);
+});
