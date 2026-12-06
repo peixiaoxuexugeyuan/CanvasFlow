@@ -1,0 +1,47 @@
+name: CanvasFlow 1.0.4 Windows installer QA
+on:
+  push:
+    branches: [release-qa/v1.0.4-2026120602]
+    paths: [qa/candidate.json]
+permissions:
+  contents: write
+jobs:
+  windows-upgrade:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    steps:
+      - name: Fetch pinned installers and the acceptance script
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'cf-inputs'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $repo = $env:GITHUB_REPOSITORY
+          $meta = gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/contents/qa/candidate.json?ref=$env:GITHUB_SHA" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $meta.build -ne 2026120602 -or $meta.sha256 -notmatch '^[a-f0-9]{64}$') { throw 'Invalid candidate metadata' }
+          $assets = gh api "repos/$repo/releases/471336805/assets" | ConvertFrom-Json
+          $asset = $assets | Where-Object { $_.name -eq 'CanvasFlow-1.0.4-x64-Setup.exe' -and $_.state -eq 'uploaded' }
+          if ($LASTEXITCODE -or $asset.digest -ne "sha256:$($meta.sha256)" -or $asset.size -ne $meta.size) { throw 'Unexpected candidate attachment' }
+          $script = gh api -H 'Accept: application/vnd.github.raw+json' "repos/$repo/contents/qa/verify-upgrade.ps1?ref=$env:GITHUB_SHA"
+          if ($LASTEXITCODE) { throw 'Failed to read the acceptance script' }
+          $script | Set-Content -LiteralPath (Join-Path $dir 'verify-upgrade.ps1') -Encoding utf8
+          gh release download v1.0.3 --repo $repo --pattern CanvasFlow-1.0.3-x64-Setup.exe --dir $dir
+          if ($LASTEXITCODE) { throw 'Failed to download version 1.0.3' }
+          gh release download v1.0.4-qa.2026120602 --repo $repo --pattern CanvasFlow-1.0.4-x64-Setup.exe --dir $dir
+          if ($LASTEXITCODE) { throw 'Failed to download the candidate' }
+          $meta.sha256 | Set-Content -LiteralPath (Join-Path $dir 'candidate.sha256') -Encoding ascii
+      - name: Install v1.0.3, upgrade, start, save, and uninstall
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'cf-inputs'
+          $sha = (Get-Content -LiteralPath (Join-Path $dir 'candidate.sha256') -Raw).Trim()
+          & (Join-Path $dir 'verify-upgrade.ps1') -Installer103 (Join-Path $dir 'CanvasFlow-1.0.3-x64-Setup.exe') -Installer104 (Join-Path $dir 'CanvasFlow-1.0.4-x64-Setup.exe') -CandidateSha256 $sha -WorkDir (Join-Path $env:RUNNER_TEMP 'cf-install-check')
+      - name: Save acceptance report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: canvasflow-1.0.4-windows-acceptance
+          path: ${{ runner.temp }}/cf-install-check/acceptance.json
+          if-no-files-found: warn
