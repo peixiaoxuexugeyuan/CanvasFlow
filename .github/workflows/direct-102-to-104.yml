@@ -1,0 +1,228 @@
+name: Verify official CanvasFlow 1.0.2 to 1.0.4 upgrade
+on:
+  push:
+    branches: ['release-qa/diagnose-102-to-104-20261207']
+    paths: ['.github/workflows/direct-102-to-104.yml']
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    steps:
+      - name: Download official installers
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'cf-public-installers'
+          $null = New-Item -ItemType Directory -Path $dir
+          foreach ($version in '1.0.2', '1.0.4') {
+              gh release download "v$version" --repo $env:GITHUB_REPOSITORY --pattern "CanvasFlow-$version-x64-Setup.exe" --dir $dir
+              if ($LASTEXITCODE -ne 0) { throw "Could not download v$version." }
+          }
+      - name: Verify install, upgrade in place, startup, save and uninstall
+        shell: pwsh
+        run: |
+          $WorkDir = Join-Path $env:RUNNER_TEMP 'cf-direct-upgrade-report'
+          $downloads = Join-Path $env:RUNNER_TEMP 'cf-public-installers'
+          $Installer102 = Join-Path $downloads 'CanvasFlow-1.0.2-x64-Setup.exe'
+          $Installer104 = Join-Path $downloads 'CanvasFlow-1.0.4-x64-Setup.exe'
+          $CandidateSha256 = 'd97d8cc9e3890b2fe43e3b4313ca4d581a02d3644931191dac6b2180136dd4f3'
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess) { throw 'A 64-bit Windows process is required.' }
+
+          function Find-CanvasFlowRegistration {
+              $keys = @(
+                  'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+                  'HKCU:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+                  'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+                  'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+              )
+              foreach ($key in $keys) {
+                  Get-Item -Path $key -ErrorAction SilentlyContinue | Where-Object {
+                      $_.GetValue('DisplayName', '') -match 'CanvasFlow' -or $_.GetValue('UninstallString', '') -match 'CanvasFlow'
+                  }
+              }
+          }
+          function Assert-CleanMachine {
+              if (@(Get-Process -Name CanvasFlow,CanvasFlowBackend -ErrorAction SilentlyContinue).Count -gt 0) { throw 'A CanvasFlow process already exists.' }
+              if (@(Find-CanvasFlowRegistration).Count -gt 0) { throw 'CanvasFlow is already registered on this machine.' }
+              $paths = @(
+                  (Join-Path $env:LOCALAPPDATA 'Programs\CanvasFlow')
+                  (Join-Path $env:LOCALAPPDATA 'Programs\canvasflow-desktop')
+                  (Join-Path $env:LOCALAPPDATA 'canvasflow-desktop-updater')
+                  (Join-Path $env:APPDATA 'CanvasFlow')
+                  (Join-Path $env:APPDATA 'canvasflow-desktop')
+                  (Join-Path $env:ProgramFiles 'CanvasFlow')
+                  (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'CanvasFlow.lnk')
+              )
+              foreach ($p in $paths) {
+                  if (Test-Path -LiteralPath $p) { throw "Existing CanvasFlow installation or user profile detected at $p." }
+              }
+          }
+          function Get-Digest([string]$File) {
+              (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          function Write-Evidence {
+              [IO.File]::WriteAllText((Join-Path $work 'acceptance.json'), ($report | ConvertTo-Json -Depth 6))
+          }
+          function Record-Step([string]$Name, $Details) {
+              $report.steps += [ordered]@{ name = $Name; utc = [DateTime]::UtcNow.ToString('o'); details = $Details }
+              Write-Evidence
+          }
+          function Check-Build([string]$Version, [long]$BuildNumber) {
+              $path = Join-Path $install 'canvasflow-build.json'
+              $info = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+              if ($info.version -ne $Version -or $info.buildNumber -ne $BuildNumber) { throw "Unexpected installed build, expected $Version ($BuildNumber)." }
+          }
+          function Run-Program([string]$File, [string]$Arguments, [int]$Seconds) {
+              $p = Start-Process -FilePath $File -ArgumentList $Arguments -WindowStyle Hidden -PassThru
+              if (!$p.WaitForExit($Seconds * 1000)) { throw "$([IO.Path]::GetFileName($File)) did not exit after $Seconds seconds." }
+              if ($p.ExitCode -ne 0) { throw "$([IO.Path]::GetFileName($File)) exited with $($p.ExitCode)." }
+          }
+          function Check-Fixtures {
+              foreach ($row in $fixtures.GetEnumerator()) {
+                  if (!(Test-Path -LiteralPath $row.Key -PathType Leaf) -or (Get-Digest $row.Key) -ne $row.Value) {
+                      throw "Fixture changed or disappeared: $($row.Key)"
+                  }
+              }
+          }
+          function Check-PackageFiles([string]$Version) {
+              $manifest = Join-Path $install '.canvasflow-install-files.json'
+              $list = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+              if ($list.version -ne 1 -or $list.files.Count -lt 1) { throw 'Invalid installed-files manifest.' }
+              $prefix = $install + '\'
+              $missing = [Collections.Generic.List[string]]::new()
+              foreach ($file in $list.files) {
+                  $path = [IO.Path]::GetFullPath((Join-Path $install $file))
+                  if (!$path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw "Path outside installation: $file" }
+                  if (![IO.File]::Exists($path)) { $missing.Add($file) }
+              }
+              if ($missing.Count) {
+                  [IO.File]::WriteAllLines((Join-Path $work 'missing-files.txt'), $missing)
+                  throw "$($missing.Count) files missing after upgrade."
+              }
+              $manifestDigest = Get-Digest $manifest
+              $expected = if ($Version -eq '1.0.2') { 'c28ee03e8497f3a76f6805c7c501bc63b7e1ef5f27246edf13d31da3538dd504' } else { '70f0fdcea56086669939bc278528af0278676a50c5f37cfb65d951eba668ca09' }
+              if ($manifestDigest -ne $expected) { throw "Unexpected installed inventory for $Version." }
+              foreach ($relative in $critical.Keys) {
+                  if ((Get-Digest (Join-Path $install $relative)) -ne $critical[$relative]) { throw "Unexpected critical DLL hash: $relative" }
+              }
+              Record-Step "Verified $Version package inventory" @{ count = $list.files.Count; manifestSha256 = $manifestDigest; verifiedDlls = $critical.Count }
+          }
+          function Check-Registration([string]$Version) {
+              $records = @(Find-CanvasFlowRegistration | Where-Object {
+                  $_.GetValue('DisplayVersion', '') -eq $Version -and $_.GetValue('UninstallString', '').IndexOf("$install\Uninstall CanvasFlow.exe", [StringComparison]::OrdinalIgnoreCase) -ge 0
+              })
+              if ($records.Count -ne 1) { throw "Expected an uninstall registration for $Version pointing at the custom installation." }
+              Record-Step "Verified $Version uninstall registration" @{ displayVersion = $Version; records = $records.Count }
+          }
+
+          $critical = @{
+              'd3dcompiler_47.dll' = 'a05f99734f7c4822fefc12b367af21fd0976ed6608752fb1e1e80b6ece7ecbbb'
+              'resources/backend/.runtime/blender/blender-4.5.9-windows-x64/blender.crt/concrt140.dll' = '573229a07f38ab9d2fc2e1a5b98e9243b9b39100323180c83ad7ddaf98eee46a'
+              'resources/backend/.runtime/blender/blender-4.5.9-windows-x64/blender.crt/msvcp140.dll' = '9fee6f36547d6f6ea7ca0338655555dba6bb0f798bc60334d29b94d1547da4da'
+              'resources/backend/.runtime/blender/blender-4.5.9-windows-x64/blender.crt/msvcp140_1.dll' = '8731a93e519c2595c9fd489e6d9ac07e964448c0da1c8ee9ee500a7989482617'
+              'resources/backend/.runtime/blender/blender-4.5.9-windows-x64/blender.crt/msvcp140_2.dll' = '366af8e071f004da5d95a832a46b2e8821a8e0294340a93f7c95cf48c441067e'
+              'resources/backend/.runtime/blender/blender-4.5.9-windows-x64/blender.crt/msvcp140_atomic_wait.dll' = 'c61a28711f8c6e9bfd4879cf5f53b013d653badad308abe3e887c694b223d6f0'
+              'resources/backend/.runtime/blender/blender-4.5.9-windows-x64/blender.crt/msvcp140_codecvt_ids.dll' = '9b45fd069bd0076d8abfeb7c3c30a1f5c5fc8e7124017853a93d831a346c3d21'
+              'resources/backend/.runtime/blender/blender-4.5.9-windows-x64/blender.crt/vcruntime140.dll' = '9d2b40f0395cc5d1b4d5ea17b84970c29971d448c37104676db577586d4ad1b1'
+              'resources/backend/.runtime/blender/blender-4.5.9-windows-x64/blender.crt/vcruntime140_1.dll' = '34048abaa070ecc13b318cea31425f4ca3edd133d350318ac65259e6058c8b32'
+              'resources/backend/.runtime/blender/blender-4.5.9-windows-x64/blender.shared/vulkan-1.dll' = '54d1c0a9d019530b7ae9ed03f71a303aac5fed5637f62566b3f68f1cbaaa70fb'
+              'resources/backend/.runtime/blender/blender-4.5.9-windows-x64/ucrtbase.dll' = 'a73bd7d75f368ab2fe949dcddbb25cd5d5975ff9091761a01b98f5e26de543ee'
+              'resources/backend/.runtime/openfilm-browser/chromium_headless_shell-1228/chrome-headless-shell-win64/vulkan-1.dll' = '98a51520fbb299898b15dbce4b77178c82fbf1927270f6fa370c7b8031935907'
+              'resources/backend/tools/openfilm/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/vcruntime140.dll' = '184146852727a9db4eea06178716bec3cdbb1015c911f6b0f915b184ad7775b2'
+              'resources/backend/vcruntime140.dll' = '052ad6a20d375957e82aa6a3c441ea548d89be0981516ca7eb306e063d5027f4'
+              'resources/backend/vcruntime140_1.dll' = '6a99bc0128e0c7d6cbbf615fcc26909565e17d4ca3451b97f8987f9c6acbc6c8'
+              'vulkan-1.dll' = 'ce3e20f1111cd9c920db44880c134d937ca2666b2afb7daf72342e159c8b9ce2'
+          }
+          $work = [IO.Path]::GetFullPath($WorkDir)
+          if ([IO.Directory]::Exists($work) -or [IO.File]::Exists($work)) { throw 'WorkDir must be a new, unused directory.' }
+          $old = (Get-Item -LiteralPath $Installer102 -ErrorAction Stop).FullName
+          $new = (Get-Item -LiteralPath $Installer104 -ErrorAction Stop).FullName
+          $oldSha = '82ab3868bc894a1706d1aa0f30bb68717f0490b081b73fd07a70082383627b4c'
+          $install = 'D:\软件\canvasflow'
+          $exe = Join-Path $install 'CanvasFlow.exe'
+          $report = [ordered]@{ status = 'running'; utc = [DateTime]::UtcNow.ToString('o'); hostOS = [Environment]::OSVersion.VersionString; previousBuild = 2026112201; candidateBuild = 2026120602; steps = @() }
+          $null = New-Item -ItemType Directory -Path $work
+          try {
+              Assert-CleanMachine
+              if (Test-Path -LiteralPath $install) { throw 'Target must not already exist.' }
+              $null = New-Item -ItemType Directory -Path (Split-Path -Parent $install) -Force
+              if ((Get-Item -LiteralPath $old).Length -ne 1086928668 -or (Get-Item -LiteralPath $new).Length -ne 1564989127) { throw 'Unexpected installer file size.' }
+              $oldHash = Get-Digest $old
+              $newHash = Get-Digest $new
+              if ($oldHash -ne $oldSha -or $newHash -ne $CandidateSha256) { throw 'Installer SHA-256 mismatch.' }
+              Record-Step 'Clean preflight and installer identity' @{ previousSha256 = $oldHash; candidateSha256 = $newHash }
+              Run-Program $old "/S /D=$install" 900
+              Check-Build '1.0.2' 2026112201
+              Check-Registration '1.0.2'
+              Check-PackageFiles '1.0.2'
+              Record-Step 'Installed v1.0.2' @{ exitCode = 0 }
+
+              $data = Join-Path $install 'userdata\data'
+              $previousBackup = "$install.CanvasFlow-upgrade-backup-00000000000000000000000000000001"
+              $null = New-Item -ItemType Directory -Path $data, $previousBackup
+              $samples = @{
+                  (Join-Path $install 'desktop-config.json') = '{"dataDirectory":"userdata/data"}'
+                  (Join-Path $data 'fixture.txt') = 'persistent project fixture'
+                  (Join-Path $install 'resources\custom-fixture.txt') = 'persistent custom file'
+                  (Join-Path $previousBackup 'fixture.txt') = 'previous recovery copy'
+              }
+              $fixtures = @{}
+              foreach ($entry in $samples.GetEnumerator()) {
+                  [IO.File]::WriteAllText($entry.Key, $entry.Value)
+                  $fixtures[$entry.Key] = Get-Digest $entry.Key
+              }
+              Run-Program $new "/S /D=$install" 900
+              Check-Build '1.0.4' 2026120602
+              Check-Fixtures
+              $backups = @(Get-ChildItem -LiteralPath (Split-Path -Parent $install) -Directory -Filter 'canvasflow.CanvasFlow-upgrade-backup-*')
+              if ($backups.Count -ne 1 -or $backups[0].FullName -ne $previousBackup) { throw 'Unexpected upgrade backup directories.' }
+              Record-Step 'In-place upgrade preserved fixtures and cleaned its own backup' @{ exitCode = 0; fixtureCount = $fixtures.Count }
+              Check-Registration '1.0.4'
+              Check-PackageFiles '1.0.4'
+
+              Run-Program $exe '--desktop-self-test' 150
+              $log = Join-Path $data 'local-logs\desktop.log'
+              $content = Get-Content -LiteralPath $log -Raw -Encoding UTF8
+              Copy-Item -LiteralPath $log -Destination (Join-Path $work 'desktop-self-test.log')
+              if ($content -notmatch 'Desktop self-test: renderer bridge ready' -or $content -notmatch 'final save confirmed') { throw 'Missing renderer or save acknowledgement.' }
+              Record-Step 'Desktop startup, renderer bridge and final save' @{ exitCode = 0 }
+              $uninstaller = Join-Path $install 'Uninstall CanvasFlow.exe'
+              Run-Program $uninstaller '/S' 300
+              $deadline = [DateTime]::UtcNow.AddMinutes(3)
+              do {
+                  $installed = (Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath (Join-Path $install 'resources\app.asar')) -or (@(Find-CanvasFlowRegistration).Count -gt 0)
+                  if (!$installed) { break }
+                  Start-Sleep -Seconds 1
+              } while ([DateTime]::UtcNow -lt $deadline)
+              if ($installed) { throw 'Uninstall did not remove the application or its registration.' }
+              Check-Fixtures
+              Record-Step 'Uninstall removed product and preserved user files' @{ exitCode = 0; fixtureCount = $fixtures.Count }
+              $report.status = 'passed'
+              Write-Evidence
+          } catch {
+              $report.status = 'failed'
+              $report.error = $_.Exception.Message
+              $report.criticalFilesAbsent = @($critical.Keys | Where-Object { !(Test-Path -LiteralPath (Join-Path $install $_) -PathType Leaf) })
+              $report.uninstallerExists = Test-Path -LiteralPath (Join-Path $install 'Uninstall CanvasFlow.exe')
+              $report.progress = @(Get-ChildItem -LiteralPath (Split-Path -Parent $install) -Filter '*.CanvasFlow-upgrade-backup-*' -Directory -ErrorAction SilentlyContinue).Count
+              Write-Evidence
+              throw
+          }
+      - name: Print acceptance results
+        if: always()
+        shell: pwsh
+        run: |
+          $p = Join-Path $env:RUNNER_TEMP 'cf-direct-upgrade-report/acceptance.json'
+          if (Test-Path -LiteralPath $p) { Get-Content -Raw -LiteralPath $p }
+      - name: Save acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: direct-upgrade-102-to-104
+          path: ${{ runner.temp }}/cf-direct-upgrade-report/
+          if-no-files-found: warn
