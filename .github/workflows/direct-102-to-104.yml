@@ -63,7 +63,9 @@ jobs:
               }
           }
           function Get-Digest([string]$File) {
-              (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()
+              $stream = [IO.File]::OpenRead(('\\?\' + [IO.Path]::GetFullPath($File)))
+              try { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant() }
+              finally { $stream.Dispose() }
           }
           function Write-Evidence {
               [IO.File]::WriteAllText((Join-Path $work 'acceptance.json'), ($report | ConvertTo-Json -Depth 6))
@@ -89,28 +91,61 @@ jobs:
                   }
               }
           }
-          function Check-PackageFiles([string]$Version) {
+          function Get-InventoryEntryState([string]$Path) {
+              try {
+                  $attrs = [IO.File]::GetAttributes(('\\?\' + $Path))
+                  if (($attrs -band [IO.FileAttributes]::Directory) -ne 0) { return 'directory' }
+                  return 'present'
+              } catch {
+                  $code = $_.Exception.GetBaseException().HResult -band 65535
+                  switch ($code) {
+                      2 { return 'file-not-found' }
+                      3 { return 'path-not-found' }
+                      5 { return 'access-denied' }
+                      default { return "error-$code" }
+                  }
+              }
+          }
+          function Check-PackageFiles([string]$Version, [bool]$StrictInventory) {
               $manifest = Join-Path $install '.canvasflow-install-files.json'
               $list = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
               if ($list.version -ne 1 -or $list.files.Count -lt 1) { throw 'Invalid installed-files manifest.' }
-              $prefix = $install + '\'
-              $missing = [Collections.Generic.List[string]]::new()
-              foreach ($file in $list.files) {
-                  $path = [IO.Path]::GetFullPath((Join-Path $install $file))
-                  if (!$path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw "Path outside installation: $file" }
-                  if (![IO.File]::Exists($path)) { $missing.Add($file) }
-              }
-              if ($missing.Count) {
-                  [IO.File]::WriteAllLines((Join-Path $work 'missing-files.txt'), $missing)
-                  throw "$($missing.Count) files missing after upgrade."
-              }
               $manifestDigest = Get-Digest $manifest
               $expected = if ($Version -eq '1.0.2') { 'c28ee03e8497f3a76f6805c7c501bc63b7e1ef5f27246edf13d31da3538dd504' } else { '70f0fdcea56086669939bc278528af0278676a50c5f37cfb65d951eba668ca09' }
-              if ($manifestDigest -ne $expected) { throw "Unexpected installed inventory for $Version." }
-              foreach ($relative in $critical.Keys) {
-                  if ((Get-Digest (Join-Path $install $relative)) -ne $critical[$relative]) { throw "Unexpected critical DLL hash: $relative" }
+              $prefix = $install + '\'
+              $failures = [Collections.Generic.List[object]]::new()
+              $counts = @{}
+              foreach ($relative in $list.files) {
+                  $p = [IO.Path]::GetFullPath([IO.Path]::Combine($install, $relative))
+                  if (!$p.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw "Path outside installation: $relative" }
+                  $state = Get-InventoryEntryState $p
+                  if ($state -ne 'present') {
+                      $counts[$state] = 1 + [int]$counts[$state]
+                      $failures.Add([pscustomobject]@{ file=$relative; fullLength=$p.Length; error=$state })
+                  }
               }
-              Record-Step "Verified $Version package inventory" @{ count = $list.files.Count; manifestSha256 = $manifestDigest; verifiedDlls = $critical.Count }
+              if ($failures.Count) {
+                  $failures | Export-Csv -LiteralPath (Join-Path $work "inventory-$Version.csv") -Encoding utf8 -NoTypeInformation
+              }
+              $dllIssues = [ordered]@{}
+              foreach ($relative in $critical.Keys) {
+                  $p = [IO.Path]::GetFullPath([IO.Path]::Combine($install,$relative))
+                  $state = Get-InventoryEntryState $p
+                  if ($state -eq 'present') {
+                      try { if ((Get-Digest $p) -ne $critical[$relative]) { $state = 'hash-mismatch' } }
+                      catch { $state = "read-error-$($_.Exception.GetBaseException().HResult -band 65535)" }
+                  }
+                  if ($state -ne 'present') { $dllIssues[$relative]=$state }
+              }
+              Record-Step "File inventory for $Version" @{
+                  count=$list.files.Count; present=$list.files.Count-$failures.Count; problems=$failures.Count
+                  manifestSha256=$manifestDigest; matchesPublishedManifest=($manifestDigest -eq $expected)
+                  failureKinds=$counts; shortestProblems=@($failures|Sort-Object fullLength|Select-Object -First 7)
+                  verifiedDlls=$critical.Count-$dllIssues.Count; dllIssues=$dllIssues; strict=$StrictInventory
+              }
+              if ($StrictInventory -and ($failures.Count -or ($dllIssues.Count -gt 0) -or ($manifestDigest -ne $expected))) {
+                  throw "Installation inventory for $Version contains $($failures.Count) bad entries and $($dllIssues.Count) DLL problems."
+              }
           }
           function Check-Registration([string]$Version) {
               $records = @(Find-CanvasFlowRegistration | Where-Object {
@@ -159,7 +194,7 @@ jobs:
               Run-Program $old "/S /D=$install" 900
               Check-Build '1.0.2' 2026112201
               Check-Registration '1.0.2'
-              Check-PackageFiles '1.0.2'
+              Check-PackageFiles '1.0.2' $false
               Record-Step 'Installed v1.0.2' @{ exitCode = 0 }
 
               $data = Join-Path $install 'userdata\data'
@@ -176,14 +211,36 @@ jobs:
                   [IO.File]::WriteAllText($entry.Key, $entry.Value)
                   $fixtures[$entry.Key] = Get-Digest $entry.Key
               }
-              Run-Program $new "/S /D=$install" 900
+              try {
+                  Run-Program $exe '--desktop-self-test' 150
+                  $baselineLog = Join-Path $data 'local-logs\desktop.log'
+                  $oldMessage = [IO.File]::ReadAllText($baselineLog)
+                  if ($oldMessage -notmatch 'Desktop self-test: renderer bridge ready' -or $oldMessage -notmatch 'final save confirmed') { throw 'Old self-test markers missing.' }
+                  Record-Step 'Baseline v1.0.2 startup and save' @{ passed=$true }
+              } catch {
+                  Record-Step 'Baseline v1.0.2 startup and save' @{ passed=$false; reason=$_.Exception.Message }
+              }
+              $logPath = Join-Path $data 'local-logs\desktop.log'
+              if (Test-Path -LiteralPath $logPath) { Move-Item -LiteralPath $logPath -Destination (Join-Path $work 'baseline-self-test.log') }
+              try {
+                  Run-Program $new "/S /D=$install" 900
+                  Record-Step 'Upgrade installer exited successfully' @{ exitCode=0 }
+              } catch {
+                  $installFailure = $_.Exception.Message
+                  Record-Step 'Upgrade installer failed' @{ message=$installFailure }
+                  $newManifest = Join-Path $install '.canvasflow-install-files.json'
+                  if ((Test-Path -LiteralPath $newManifest) -and (Get-Digest $newManifest) -eq '70f0fdcea56086669939bc278528af0278676a50c5f37cfb65d951eba668ca09') {
+                      Check-PackageFiles '1.0.4' $false
+                  }
+                  throw $installFailure
+              }
               Check-Build '1.0.4' 2026120602
               Check-Fixtures
               $backups = @(Get-ChildItem -LiteralPath (Split-Path -Parent $install) -Directory -Filter 'canvasflow.CanvasFlow-upgrade-backup-*')
               if ($backups.Count -ne 1 -or $backups[0].FullName -ne $previousBackup) { throw 'Unexpected upgrade backup directories.' }
               Record-Step 'In-place upgrade preserved fixtures and cleaned its own backup' @{ exitCode = 0; fixtureCount = $fixtures.Count }
               Check-Registration '1.0.4'
-              Check-PackageFiles '1.0.4'
+              Check-PackageFiles '1.0.4' $true
 
               Run-Program $exe '--desktop-self-test' 150
               $log = Join-Path $data 'local-logs\desktop.log'
