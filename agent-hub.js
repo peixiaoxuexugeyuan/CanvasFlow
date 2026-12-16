@@ -103,7 +103,7 @@
           <div class="cah-composer-footer"><div class="cah-tools"><button type="button" data-action="attach" title="添加附件" aria-label="添加附件">${icon('plus')}</button><button type="button" data-action="model" title="选择模型" aria-label="选择模型">${icon('cube')}</button><button type="button" data-action="skill" title="Skill" aria-label="Skill">${icon('file')}</button><button type="button" data-action="gen" title="手动生成" aria-label="手动生成"></button></div><button type="submit" class="cah-send" aria-label="开始工作流" title="开始工作流" disabled>${icon('arrow')}</button></div>
         </form>
       </section>
-      <section class="cah-library" aria-label="工作流技能库"><div class="cah-library-head"><div class="cah-tabs" role="tablist" aria-label="技能来源"></div><div class="cah-community-actions"><span class="cah-community-status" role="status" aria-live="polite"></span><button type="button" class="cah-community-sync">同步社区</button></div><div class="cah-mine-actions" hidden></div></div>
+      <section class="cah-library" aria-label="工作流技能库"><div class="cah-library-head"><div class="cah-tabs" role="tablist" aria-label="技能来源"></div><div class="cah-community-actions"><span class="cah-community-status" role="status" aria-live="polite"></span><button type="button" class="cah-community-sync" disabled>登录社区</button><button type="button" class="cah-community-logout" hidden>退出社区账号</button></div><div class="cah-mine-actions" hidden></div></div>
         <div class="cah-filterbar"><div class="cah-categories" aria-label="技能分类"></div><label class="cah-search"><input type="search" placeholder="搜索 Skill" aria-label="搜索 Skill">${icon('search')}</label></div>
         <div class="cah-status" role="status" aria-live="polite">正在加载技能…</div><div class="cah-grid"></div>
       </section><input class="cah-upload" type="file" accept=".png,.jpg,.jpeg,.webp,.mp4,.webm,.mov,.mp3,.wav,.m4a" multiple hidden>
@@ -116,7 +116,23 @@
       if(selected){chip.append(el('span','',`✦ ${selected.title}`),button('×','',()=>{selected=null;updateComposer();save();}));chip.lastChild.setAttribute('aria-label','移除所选技能');}
       send.disabled=busy||(!input.value.trim()&&!selected&&!attachments.length);
     }
-    function selectSkill(skill){closeLibrary();selected=skill;updateComposer();save();input.focus();root.querySelector('.cah-hero').scrollIntoView({behavior:'smooth',block:'start'});}
+    const community=window.CanvasFlowCommunitySkills;
+    const isListed=skill=>skill.owned||(skill.communityId?community?.current(skill):skill.inCommunity);
+    const listedSkills=()=>skills.filter(isListed);
+    function tabSkills(source){
+      const items=listedSkills();
+      if(source==='mine')return items.filter(skill=>skill.owned);
+      if(source==='fav'){const favorites=new Set(deps.favorites());return items.filter(skill=>!skill.owned&&favorites.has(skill.id));}
+      return items.filter(skill=>!skill.owned);
+    }
+    function emptyMessage(source,category,query){
+      if(query)return '没有找到相关 Skill，试试其他关键词';
+      if(source==='mine')return '当前暂无Skill';
+      if(source==='fav')return ['推荐','发现','社区'].includes(category)?'在「Skill」中点击星标，即可加入应用内收藏':'这个分类暂时没有已加星的 Skill';
+      return ['推荐','发现','社区'].includes(category)?'暂无已同步的社区收藏':'这个分类暂时没有技能';
+    }
+    if(selected&&!isListed(selected))selected=null;
+    function selectSkill(skill){if(!isListed(skill))return;closeLibrary();selected=skill;updateComposer();save();input.focus();root.querySelector('.cah-hero').scrollIntoView({behavior:'smooth',block:'start'});}
     function closeLibrary(){if(!libraryDialog)return;controls?.close();libraryDialog.close();libraryDialog.remove();libraryDialog=null;refreshLibrary=null;}
     function openLibrary(){
       closeLibrary();const panel=el('dialog','cah-library-dialog');libraryDialog=panel;panel.setAttribute('aria-label','全部 Skill');
@@ -127,19 +143,20 @@
       const searchIcon=el('span','');searchIcon.innerHTML=icon('search');search.parentElement.append(searchIcon);
       let browseTab='skill',browseCategory='推荐';
       const create=button('＋ 创建Skill ⌄','cah-create',()=>controls.createMenu(create));create.setAttribute('aria-haspopup','dialog');create.setAttribute('aria-expanded','false');mine.append(create);
-      function paint(){
+      function paint(keepLimit=false){
         tabs.replaceChildren();for(const [key,label] of [['skill','Skill'],['fav','收藏'],['mine','我的']]){const b=button(label,`cah-tab${browseTab===key?' is-active':''}`,()=>{controls.close();browseTab=key;browseCategory='推荐';search.value='';paint();});b.setAttribute('role','tab');b.setAttribute('aria-selected',String(browseTab===key));tabs.append(b);}
         cats.replaceChildren();for(const label of categories){const b=button(label,`cah-category${browseCategory===label?' is-active':''}`,()=>{browseCategory=label;paint();});b.setAttribute('aria-pressed',String(browseCategory===label));cats.append(b);}
         mine.hidden=browseTab!=='mine';body.querySelector('.cah-filterbar').hidden=browseTab==='mine';
-        let items=browseTab==='mine'?skills.filter(s=>s.owned):browseTab==='fav'?skills.filter(s=>deps.favorites().includes(s.id)):skills.filter(s=>!s.owned);
+        let items=tabSkills(browseTab);
         if(browseTab!=='mine'&&!['推荐','发现'].includes(browseCategory))items=items.filter(s=>browseCategory==='社区'?(s.communityId||s.inCommunity):s.cat===browseCategory);
         const q=search.value.trim().toLowerCase().replace(/^\//,'');if(q)items=items.filter(s=>`${s.title} ${s.desc} ${s.cat||''} ${s.slug||''}`.toLowerCase().includes(q));
-        empty.hidden=!!items.length;empty.textContent=q?'没有找到相关 Skill，试试其他关键词':browseTab==='fav'?'还没有收藏的 Skill':'当前暂无Skill';paintCards(list,items);
+        empty.hidden=!!items.length;empty.textContent=emptyMessage(browseTab,browseCategory,q);paintCards(list,items,keepLimit===true?Math.max(48,list.querySelectorAll('.cah-card').length):48);
       }
       search.addEventListener('input',paint);panel.addEventListener('cancel',e=>{e.preventDefault();closeLibrary();});panel.addEventListener('click',e=>{if(e.target!==panel)return;const r=panel.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)closeLibrary();});
       panel.addEventListener('close',()=>root.querySelector('[data-action="skill"]')?.focus());panel.append(dismiss,body);document.body.append(panel);refreshLibrary=paint;paint();panel.showModal();
     }
-    function closeDetail(){dialog?.querySelectorAll('video,audio').forEach(media=>media.pause());dialog?.close();dialog?.remove();dialog=null;}
+    let refreshDetailFavorite=null;
+    function closeDetail(){refreshDetailFavorite=null;dialog?.querySelectorAll('video,audio').forEach(media=>media.pause());dialog?.close();dialog?.remove();dialog=null;}
     function openEditor(skill){
       closeCardMenu();controls?.close();closeDetail();closeLibrary();editor?.close();
       editor=window.CanvasFlowSkillEditor.open({skill,parse:deps.parseSkill,renderMarkdown,save:deps.saveSkill,
@@ -168,8 +185,8 @@
     async function detail(skill, opener){
       const request=++detailRequest;
       try{await window.CanvasFlowPublicSkills.load(skill);}catch(error){if(alive&&request===detailRequest)deps.toast?.(error.message,'×');return;}
-      if(!alive||request!==detailRequest)return;
-      closeDetail();dialog=el('dialog','cah-dialog');dialog.setAttribute('aria-label',skill.title);
+      if(!alive||request!==detailRequest||!isListed(skill))return;
+      closeDetail();dialog=el('dialog','cah-dialog');dialog.setAttribute('aria-label',skill.title);if(!skill.owned)dialog.dataset.communitySkill=skill.id;
       const panel=dialog, data=skill.details||{}, publicFiles=data.files||[];
       const files=publicFiles.length?publicFiles:[{path:'SKILL.md',content:skill.owned?skill.prompt:`# ${skill.title}\n\n${skill.prompt}`,contentType:'text/markdown',primary:true}];
       let fileIndex=Math.max(0,files.findIndex(file=>file.path===data.primarySkillFilePath||file.primary)),sourceMode=false;
@@ -192,9 +209,14 @@
         }catch{deps.toast?.('导出失败，请重试','×');}
         finally{link?.remove();if(url)setTimeout(()=>URL.revokeObjectURL(url),1000);}
       });share.title='分享 Skill 的 .md 文件';share.setAttribute('aria-label','分享技能');share.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m9 10 6-4M9 14l6 4"/></svg>';
-      const fav=button('','cah-detail-icon',()=>{deps.toggleFavorite(skill.id);updateFavorite();render();});fav.innerHTML=icon('star');
-      const updateFavorite=()=>{const saved=deps.favorites().includes(skill.id);fav.classList.toggle('is-saved',saved);fav.setAttribute('aria-label',saved?'取消收藏技能':'收藏技能');fav.setAttribute('aria-pressed',String(saved));};updateFavorite();
-      const add=button('添加 Skill','cah-primary',()=>{closeDetail();selectSkill(skill);});add.title='添加到创作输入框';actions.append(share,fav);if(skill.owned)actions.append(button('编辑','cah-detail-edit',()=>openEditor(skill)));actions.append(add);head.append(heading,actions);
+      actions.append(share);
+      if(skill.owned)actions.append(button('编辑','cah-detail-edit',()=>openEditor(skill)));
+      else{
+        const fav=button('','cah-detail-icon',()=>deps.toggleFavorite(skill.id));fav.innerHTML=icon('star');
+        refreshDetailFavorite=()=>paintFavorite(fav,skill,deps.favorites().includes(skill.id));
+        refreshDetailFavorite();actions.append(fav);
+      }
+      const add=button('添加 Skill','cah-primary',()=>{closeDetail();selectSkill(skill);});add.title='添加到创作输入框';actions.append(add);head.append(heading,actions);
       const body=el('div','cah-detail-scroll');body.tabIndex=0;body.setAttribute('aria-label','技能详情内容');
       const examples=(data.examples||[]).filter(webUrl);
       if(examples.length){
@@ -228,7 +250,7 @@
       dialog.addEventListener('click',event=>{if(event.target===dialog){const r=dialog.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)closeDetail();}});
       dialog.addEventListener('close',()=>{panel.querySelectorAll('video,audio').forEach(media=>media.pause());opener?.focus();});dialog.showModal();
     }
-    function render(){
+    function render(keepLimit=false){
       closeCardMenu();
       const tabs=root.querySelector('.cah-tabs');tabs.replaceChildren();
       for(const [key,label] of [['skill','Skill'],['fav','收藏'],['mine','我的']]){const b=button(label,`cah-tab${tab===key?' is-active':''}`,()=>{tab=key;category='推荐';save();render();});b.setAttribute('role','tab');b.setAttribute('aria-selected',String(tab===key));tabs.append(b);}
@@ -237,15 +259,23 @@
       root.querySelector('.cah-filterbar').hidden=tab==='mine';
       const cats=root.querySelector('.cah-categories');cats.replaceChildren();cats.hidden=tab==='mine';
       for(const label of categories){const b=button(label,`cah-category${label===category?' is-active':''}`,()=>{category=label;save();render();});b.setAttribute('aria-pressed',String(label===category));cats.append(b);}
-      let items=tab==='mine'?skills.filter(s=>s.owned):tab==='fav'?skills.filter(s=>deps.favorites().includes(s.id)):skills.filter(s=>!s.owned);
+      let items=tabSkills(tab);
       if(tab!=='mine'&&!['推荐','发现'].includes(category))items=items.filter(s=>category==='社区'?(s.communityId||s.inCommunity):s.cat===category);
       const needle=tab==='mine'?'':query.trim().toLowerCase().replace(/^\//,'');if(needle)items=items.filter(s=>`${s.title} ${s.desc} ${s.cat||''} ${s.slug||''}`.toLowerCase().includes(needle));
-      grid.replaceChildren();status.hidden=items.length>0;
-      status.textContent=needle?'没有找到相关 Skill，试试其他关键词':tab==='fav'?'还没有收藏，点击技能卡片上的星标即可收藏':tab==='mine'?'当前暂无Skill':'这个分类暂时没有技能';
+      status.hidden=items.length>0;
+      status.textContent=emptyMessage(tab,category,needle);
       if(tab==='mine'&&!items.length){const folder=el('div','cah-empty-folder');folder.innerHTML='<svg viewBox="0 0 80 70" aria-hidden="true"><path fill="#505050" d="M16 8h27l10 10v37H16z"/><path fill="#8c8c8c" d="M10 20h24l7 8h30l-4 35H14z"/><path fill="#c4c5c7" d="M10 25h25l8 8h30l-4 32H14z"/><path stroke="white" stroke-width="3" d="M58 38h7"/></svg>';status.prepend(folder);}
-      paintCards(grid,items);refreshLibrary?.();
+      paintCards(grid,items,keepLimit?Math.max(48,grid.querySelectorAll('.cah-card').length):48);refreshLibrary?.(keepLimit);
+    }
+    function paintFavorite(fav,skill,saved,withTitle=false){
+      fav.classList.toggle('is-saved',saved);
+      const action=saved?'取消收藏':'收藏';
+      fav.setAttribute('aria-label',withTitle?action+'：'+skill.title:action+'技能');
+      fav.setAttribute('aria-pressed',String(saved));
+      fav.title=saved?'移出应用内收藏':'加入应用内收藏';
     }
     function paintCards(target,items,limit=48){
+      const favorites=new Set(deps.favorites());
       target.replaceChildren();for(const skill of items.slice(0,limit)){
         const card=el('article',`cah-card${skill.owned?' cah-card-owned':''}`);const open=button('','cah-card-open',()=>detail(skill,open));open.setAttribute('aria-label',`查看技能：${skill.title}`);
         const art=el('div','cah-card-art');if(skill.cover){const img=el('img','');img.src=skill.cover;img.alt='';img.loading='lazy';art.append(img);}else art.append(el('span','cah-art-symbol',skill.icon==='film'?'▷':'✦'));
@@ -261,13 +291,30 @@
           const more=button('⋯','cah-card-more',()=>showCardMenu(skill,more));more.setAttribute('aria-label',`更多操作：${skill.title}`);more.setAttribute('aria-haspopup','menu');more.setAttribute('aria-expanded','false');
           const add=button('添加','cah-card-add',()=>selectSkill(skill));add.setAttribute('aria-label',`添加技能：${skill.title}`);card.append(more,add);
         }else{
-          const fav=button('','cah-favorite',()=>{deps.toggleFavorite(skill.id);render();});fav.innerHTML=icon('star');const favorite=deps.favorites().includes(skill.id);fav.classList.toggle('is-saved',favorite);fav.setAttribute('aria-label',`${favorite?'取消收藏':'收藏'}：${skill.title}`);fav.setAttribute('aria-pressed',String(favorite));card.append(fav);
+          const fav=button('','cah-favorite',()=>deps.toggleFavorite(skill.id));fav.innerHTML=icon('star');fav.dataset.skillId=skill.id;paintFavorite(fav,skill,favorites.has(skill.id),true);card.append(fav);
         }target.append(card);
       }
       if(items.length>limit){const more=button(`加载更多（已显示 ${limit} / ${items.length}）`,'cah-text-button cah-list-end',()=>paintCards(target,items,limit+48));target.append(more);}
       if(items.length&&items.every(skill=>skill.owned))target.append(el('p','cah-list-end','没有更多了'));
     }
-    async function load(){const id=++loadId;try{const list=await deps.listSkills();if(!alive||id!==loadId)return;skills=list;if(selected){selected=skills.find(s=>s.id===selected.id)||selected;updateComposer();save();}render();}catch{if(alive&&id===loadId){status.hidden=false;status.replaceChildren(el('span','','技能加载失败，请重试'),button('重新加载','cah-text-button',load));}}}
+    async function load(){
+      const id=++loadId;
+      try{
+        const list=await deps.listSkills();
+        if(!alive||id!==loadId)return;
+        skills=list;
+        if(selected){
+          if(!isListed(selected))selected=null;
+          else selected=listedSkills().find(skill=>skill.id===selected.id)||null;
+          updateComposer();save();
+        }
+        render();
+      }catch{
+        if(!alive||id!==loadId)return;
+        status.hidden=false;
+        status.replaceChildren(el('span','','技能加载失败，请重试'),button('重新加载','cah-text-button',load));
+      }
+    }
     input.addEventListener('input',()=>{updateComposer();save();});
     input.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();root.querySelector('form').requestSubmit();}});
     root.querySelector('form').addEventListener('submit',async event=>{
@@ -288,24 +335,79 @@
     });
     const search=root.querySelector('.cah-search input');search.value=query;search.addEventListener('input',()=>{query=search.value;save();render();});
     root.querySelectorAll('.cah-top [data-action]').forEach(b=>b.addEventListener('click',()=>{controls.close();const action=b.dataset.action;if(action==='settings')window.CanvasFlowSettings?.open?.('providers');else deps.openTool(action,input.value);}));
-    controls=window.CanvasFlowHubControls.mount({root,deps,attachments,skills:()=>skills,selected:()=>selected,select:selectSkill,showAll:openLibrary,importSkill:()=>openEditor(),beforeCreate:closeLibrary,changeAttachments:value=>{attachments=value;save();updateComposer();},busy:value=>{busy=value;updateComposer();}});
-    const syncButton=root.querySelector('.cah-community-sync'),syncStatus=root.querySelector('.cah-community-status');
-    async function syncCommunity(force=false){
-      if(!deps.syncCommunity)return;
-      syncButton.disabled=true;syncButton.textContent='同步中…';
-      try{
-        const result=await deps.syncCommunity(force);if(!alive)return;
-        await load();if(!alive)return;
-        syncStatus.textContent=result.error||`已同步 ${result.count} 个社区 Skill`;
-        syncStatus.title=result.syncedAt?'最近同步：'+new Date(result.syncedAt*1000).toLocaleString():syncStatus.textContent;
-        if(!result.stale&&selected?.communityId&&!skills.some(s=>s.id===selected.id)){selected=null;updateComposer();save();deps.toast?.('所选社区 Skill 已下架，请重新选择','ⓘ');}
-      }catch{if(alive)syncStatus.textContent='社区暂时无法连接，本地技能仍可使用';}
-      finally{if(alive){syncButton.disabled=false;syncButton.textContent='同步社区';}}
+    controls=window.CanvasFlowHubControls.mount({root,deps,attachments,skills:tabSkills,selected:()=>selected,select:selectSkill,showAll:openLibrary,importSkill:()=>openEditor(),beforeCreate:closeLibrary,changeAttachments:value=>{attachments=value;save();updateComposer();},busy:value=>{busy=value;updateComposer();}});
+    const syncButton=root.querySelector('.cah-community-sync'),syncStatus=root.querySelector('.cah-community-status'),logout=root.querySelector('.cah-community-logout');
+    let syncing=false,loginDialog=null;
+    function paintAccount(){
+      if(!alive)return;
+      const data=community?.status()||{};
+      const name=data.account?.name||data.account?.id;
+      syncButton.textContent=name?'同步收藏':'登录社区';
+      syncButton.title=name?'同步当前账号在 Skill 社区网站收藏的条目':'登录 Skill 社区账号';
+      logout.hidden=!name;logout.disabled=syncButton.disabled=syncing;
+      syncStatus.textContent=data.error || (name?`${name} · 已同步 ${data.count} 个社区 Skill`:'登录后同步社区收藏');
+      syncStatus.title=syncStatus.textContent;
     }
-    syncButton.addEventListener('click',()=>void syncCommunity(true));
+    async function syncCommunity(force=false){
+      if(!deps.syncCommunity||syncing)return;
+      syncing=true;paintAccount();
+      try{await deps.syncCommunity(force);if(alive)await load();}
+      finally{syncing=false;paintAccount();}
+    }
+    function closeLogin(){loginDialog?.close();loginDialog?.remove();loginDialog=null;}
+    function openLogin(){
+      if(loginDialog)return;
+      const panel=el('dialog','cah-login');loginDialog=panel;panel.setAttribute('aria-label','登录 Skill 社区');
+      panel.innerHTML=`<form><h2>登录 Skill 社区</h2><p>用社区账号登录，只同步你已收藏且有权使用的 Skill。</p>
+        <label>社区邮箱<input name="email" type="email" autocomplete="username" required autofocus></label>
+        <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+        <p class="cah-login-error" role="status"></p><footer><button type="button" data-cancel>取消</button><button class="cah-primary" type="submit">登录并同步收藏</button></footer></form>`;
+      const form=panel.querySelector('form'),submit=form.querySelector('[type=submit]'),cancel=form.querySelector('[data-cancel]'),error=form.querySelector('[role=status]');
+      cancel.onclick=closeLogin;
+      panel.addEventListener('cancel',e=>{e.preventDefault();if(!submit.disabled)closeLogin();});
+      form.onsubmit=async event=>{
+        event.preventDefault();if(submit.disabled)return;
+        submit.disabled=cancel.disabled=true;error.textContent='正在登录…';
+        try{
+          await community.login(form.elements.email.value.trim(),form.elements.password.value);
+          if(alive&&loginDialog===panel){closeLogin();paintAccount();}
+        }catch(e){
+          if(panel.isConnected){error.textContent=e.message||'登录失败，请重试。';form.elements.password.select();}
+        }finally{submit.disabled=cancel.disabled=false;}
+      };
+      root.append(panel);panel.showModal();
+    }
+    syncButton.onclick=()=>{if(community?.status().account)void syncCommunity(true);else openLogin();};
+    logout.onclick=async()=>{
+      if(syncing)return;
+      syncing=true;paintAccount();
+      try{await community.logout();}catch(e){if(alive)deps.toast?.(e.message,'×');}
+      finally{syncing=false;paintAccount();}
+    };
+    function catalogChanged(){
+      if(!alive)return;
+      if(dialog?.dataset.communitySkill){++detailRequest;closeDetail();}
+      controls.close();
+      skills=community.merge(skills.filter(s=>!s.communityId));
+      if(selected&&!isListed(selected)){selected=null;updateComposer();save();}
+      render();paintAccount();
+    }
+    window.addEventListener('canvasflow:community-skills-changed',catalogChanged);
+    function favoritesChanged(){
+      const star=document.activeElement?.closest('.cah-favorite');
+      const scope=star?.closest('.cah-library');
+      render(true);refreshDetailFavorite?.();
+      if(scope){
+        const next=scope.querySelector('.cah-favorite[data-skill-id="'+CSS.escape(star.dataset.skillId)+'"]')||scope.querySelector('[role="tab"][aria-selected="true"]');
+        next?.focus({preventScroll:true});
+      }
+    }
+    window.addEventListener('canvasflow:skill-favorites-changed',favoritesChanged);
+    function foreground(){if(document.visibilityState==='visible'&&!loginDialog)void syncCommunity(true);}
+    document.addEventListener('visibilitychange',foreground);
     const refresh=()=>void load();window.addEventListener('canvasflow:skills-changed',refresh);
     updateComposer();void load();void syncCommunity();
-    dispose=()=>{alive=false;save();controls.dispose();closeCardMenu();editor?.close();closeDetail();closeLibrary();document.removeEventListener('pointerdown',dismissCardMenu);document.removeEventListener('keydown',escapeCardMenu,true);window.removeEventListener('resize',closeCardMenu);window.removeEventListener('canvasflow:skills-changed',refresh);dispose=null;};
+    dispose=()=>{alive=false;save();closeLogin();window.removeEventListener('canvasflow:community-skills-changed',catalogChanged);window.removeEventListener('canvasflow:skill-favorites-changed',favoritesChanged);document.removeEventListener('visibilitychange',foreground);controls.dispose();closeCardMenu();editor?.close();closeDetail();closeLibrary();document.removeEventListener('pointerdown',dismissCardMenu);document.removeEventListener('keydown',escapeCardMenu,true);window.removeEventListener('resize',closeCardMenu);window.removeEventListener('canvasflow:skills-changed',refresh);dispose=null;};
   }
   window.CanvasFlowAgentHub={presets,mount,unmount:()=>dispose?.()};
 })();

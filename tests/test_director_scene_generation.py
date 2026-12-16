@@ -20,6 +20,7 @@ class SceneGenerationTest(unittest.TestCase):
         self.calls, self.charges = [], []
         self.entry = {'id':'test', 'enabled':True, 'name':'Test'}
         self.scope = {
+            'os': SimpleNamespace(environ={}),
             'call_chat_completion':lambda entry, content, **kw: (self.calls.append((content, kw)) or ('{"operations":[]}', None)),
             'default_text_model_entry':lambda: self.entry,
             'visible_ai_models':lambda user: [self.entry],
@@ -51,14 +52,18 @@ class SceneGenerationTest(unittest.TestCase):
         self.assertEqual(self.charges[0]['extra_input_tokens'], 2200)
         self.scope['model_supports_vision'] = lambda entry: False
         self.scope['route'](self, payload, {'id':'local-test'})
-        self.assertEqual(self.response[1], 400)
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.response[1], 200)
+        self.assertEqual(self.calls[-1][0], content)
+        self.scope['visible_ai_models'] = lambda user: []
+        self.scope['route'](self, {**payload, 'modelId':''}, {'id':'local-test'})
+        self.assertEqual(self.response[1], 200)
+        self.assertEqual(self.calls[-1][0], content)
+        self.assertEqual(len(self.calls), 3)
 
     def test_script_without_configured_model_or_with_non_text_model_cannot_submit(self):
         payload = {'purpose':'script_storyboard', 'prompt':'一段故事'}
         self.scope['visible_ai_models'] = lambda user: []
         self.scope['default_text_model_entry'] = lambda: None
-        self.scope['os'] = SimpleNamespace(environ={})
         self.scope['route'](self, payload, {'id':'local-test'})
         self.assertGreaterEqual(self.response[1], 400)
         self.assertIn('未配置语言模型', self.response[0]['message'])
@@ -77,7 +82,7 @@ class SceneGenerationTest(unittest.TestCase):
         self.assertEqual(options['max_tokens'], 12000)
         self.assertEqual(options['timeout'], 180)
 
-    def test_video_prompt_submits_30_frames_and_preserves_the_normal_reference_limit(self):
+    def test_video_prompt_validates_extracted_frames_separately_from_user_references(self):
         # A 16 x 16 JPEG. The same visual frame can legitimately occur at many timestamps.
         frame = ('data:image/jpeg;base64,/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACAQEBAQEBQUF'
                  'BQUFBgYGBgYGBgYGBgYGBgcHBwgICAcHBwYGBwcICAgICQkJCAgICAkJCgoKDAwLCw4ODhERFP/EAEwAAQEAAAAAAAAA'
@@ -90,11 +95,16 @@ class SceneGenerationTest(unittest.TestCase):
         content = self.calls[0][0]
         self.assertEqual([part['image_url']['url'] for part in content[1:]], payload['referenceImages'])
         self.assertEqual(self.charges[0]['extra_input_tokens'], 30 * 1100)
-        for changes in ({'purpose':'text'}, {'referenceImages':[frame] * 31}, {'referenceImages':[]},
+        refs = ['/media/%d.jpg' % i for i in range(36)]
+        self.scope['route'](self, {**payload,'purpose':'text','referenceImages':refs}, user)
+        self.assertEqual(self.response[1], 200)
+        self.assertEqual([part['image_url']['url'] for part in self.calls[-1][0][1:]], ['inline:' + ref for ref in refs])
+        self.assertEqual(self.charges[-1]['extra_input_tokens'], len(refs) * 1100)
+        for changes in ({'referenceImages':[frame] * 31}, {'referenceImages':[]},
                         {'referenceImages':['/media/test.jpg']}, {'referenceImages':['data:image/jpeg;base64,AAAA']}):
             self.scope['route'](self, {**payload, **changes}, user)
             self.assertEqual(self.response[1], 400, changes)
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), 2)
 
     def test_normal_text_generation_keeps_its_existing_budget_and_hint(self):
         self.scope['generate_text_with_model']('写文案', self.entry)

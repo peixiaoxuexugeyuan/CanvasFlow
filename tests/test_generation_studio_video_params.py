@@ -28,6 +28,92 @@ class StudioVideoParamsTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
+    def test_seedance_reference_counts_and_roles_follow_the_selected_mode(self):
+        app = self.app
+        entry = {'model':'doubao-seedance-2-0-mini-260615', 'baseUrl':'https://ai.zzzapi.xyz',
+                 'protocol':'openai', 'authMode':'none'}
+        urls = [f'https://example.org/{i}.png' for i in range(10)]
+        for mode, count, role in [('全能参考',5,'reference_image'), ('image2video',9,'reference_image'),
+                                  ('首尾帧',2,'first_frame'), ('singleImage2video',1,'first_frame')]:
+            with self.subTest(mode=mode):
+                request = {'generationSettings':{'referenceMode':mode,'duration':5}, 'prompt':'两个文本节点',
+                           'referenceImages':urls[:count], 'boundMediaSlots':{'image':count}}
+                app.validate_generation_contract(entry, 'video', request, strict=True)
+                with patch.object(app,'request_json_candidates', return_value=({'id':'job1'},'',None)) as post:
+                    _, error = app.call_video_submit(entry,request)
+                self.assertIsNone(error)
+                payload = post.call_args.args[1]
+                content = payload['metadata']['content']
+                self.assertEqual([i['image_url']['url'] for i in content], urls[:count])
+                self.assertEqual([i['role'] for i in content], [role,'last_frame'] if mode=='首尾帧' else [role]*count)
+        for mode,count in [('全能参考',10), ('图生视频',2), ('首尾帧',3)]:
+            job = {'generationSettings':{'referenceMode':mode},'referenceImages':urls[:count], 'prompt':'测试'}
+            app.validate_generation_contract(entry,'video',job)
+            payload = app.seedance_video_request(entry, job, False, 5, '16:9')
+            self.assertEqual([item['image_url']['url'] for item in payload['metadata']['content']], urls[:count])
+
+    def test_native_ark_preserves_all_inputs_and_uses_task_endpoint(self):
+        app = self.app
+        entry = {'model':'doubao-seedance-2-0-mini-260615','baseUrl':'https://ark.cn-beijing.volces.com/api/v3',
+                 'protocol':'openai','authMode':'none'}
+        images = [f'https://example.org/{i}.png' for i in range(5)]
+        request = {'generationSettings':{'referenceMode':'mixed2video','duration':5}, 'prompt':'日落',
+                   'referenceImages':images, 'sourceVideos':['https://example.org/clip.mp4']}
+        app.validate_generation_contract(entry,'video',request)
+        with patch.object(app,'request_json_candidates',return_value=({'id':'job1'},'',None)) as post:
+            _,error = app.call_video_submit(entry,request)
+        self.assertIsNone(error)
+        endpoints,payload = post.call_args.args[:2]
+        self.assertEqual(endpoints,[entry['baseUrl']+'/contents/generations/tasks'])
+        self.assertEqual(app.status_endpoint_candidates(entry,{},entry['baseUrl'],'job1'), [endpoints[0]+'/job1'])
+        self.assertEqual(payload['content'][0],{'type':'text','text':'日落'})
+        self.assertEqual([i['image_url']['url'] for i in payload['content'][1:-1]],images)
+        self.assertEqual(payload['content'][-1]['role'],'reference_video')
+
+    def test_gateway_needs_a_configured_delivery_route_for_local_images(self):
+        app = self.app
+        entry = {'model':'doubao-seedance-2-0-mini-260615','baseUrl':'https://ai.zzzapi.xyz'}
+        images = ['https://example.org/first.png','data:image/png;base64,AA==']
+        job = {'referenceImages':[images[0],'/media/local.png'],'userId':'owner'}
+        with patch.object(app.video_reference_store,'configured',return_value=False), patch.object(app,'upload_video_bytes') as upload:
+            with self.assertRaisesRegex(ValueError,'第 2 张.*HTTPS'):
+                app.deliver_video_images(entry,job,images)
+            upload.assert_not_called()
+
+    def test_custom_video_schema_takes_precedence_over_the_model_name(self):
+        app = self.app
+        entry = {'model':'doubao-seedance-2-0-mini-260615','baseUrl':'https://custom.invalid','authMode':'none'}
+        images = [f'https://example.org/{i}.png' for i in range(5)]
+        job = {'referenceImages':images,'prompt':'测试', 'generationSettings':{'referenceMode':'image2video'}}
+        app.validate_generation_contract(entry,'video',job)
+        with patch.object(app,'request_json_candidates',return_value=({'id':'job1'},'',None)) as post, \
+                patch.object(app,'media_model_schema',return_value={'reference_images':{'type':'upload','max_count':5}}) as schema:
+            _, error = app.call_video_submit(entry,job)
+            self.assertIsNone(error)
+            self.assertEqual(post.call_args.args[1]['reference_images'],images)
+            for key,count in [('input_reference',1),('images',4)]:
+                schema.return_value = {key:{'type':'upload','max_count':count}}
+                _, error = app.call_video_submit(entry,job)
+                self.assertIsNone(error)
+                self.assertEqual(post.call_args.args[1][key], images)
+            self.assertEqual(post.call_count,3)
+
+    def test_media_image_passes_ordered_inputs_despite_cached_limits(self):
+        app = self.app
+        images = [f'https://example.org/{i}.png' for i in range(5)]
+        entry = {'model':'custom','baseUrl':'https://custom.invalid','requestProfile':'media-generate','authMode':'none'}
+        with patch.object(app,'request_json_candidates',return_value=({'task_id':'job1'},'',None)) as post, \
+                patch.object(app,'media_model_schema',return_value={'image_urls':{'type':'upload','max_count':5}}) as schema:
+            _,error = app.submit_media_generate(entry,'测试',reference_images=images)
+            self.assertIsNone(error)
+            self.assertEqual(post.call_args.args[1]['params']['image_urls'],images)
+            for fields in ({'images':{'type':'upload','max_count':4}},{'input_image':{'type':'upload'}},{}):
+                schema.return_value = fields
+                _,error = app.submit_media_generate(entry,'测试',reference_images=images)
+                self.assertIsNone(error)
+                self.assertEqual(post.call_args.args[1]['params'][next(iter(fields), 'images')],images)
+            self.assertEqual(post.call_count,4)
+
     def test_temporary_delivery_keeps_original_local_reference(self):
         url = '/media/selected.mp4'
         entry = {'requestProfile': 'media-generate', 'model': 'test'}
@@ -41,9 +127,8 @@ class StudioVideoParamsTest(unittest.TestCase):
             upload.assert_called_once_with(file, 'alice')
             self.assertEqual(job['sourceVideos'], [url])
             schema.clear()
-            with self.assertRaisesRegex(ValueError, '未提供参考视频'):
-                self.app.deliver_video_sources(entry, job)
-            upload.assert_called_once()
+            self.assertEqual(self.app.deliver_video_sources(entry,job), ['https://store.invalid/file'])
+            self.assertEqual(upload.call_count, 2)
 
     def test_generic_optional_video_uses_same_input_after_private_upload(self):
         app = self.app
@@ -85,9 +170,10 @@ class StudioVideoParamsTest(unittest.TestCase):
             app.call_video_submit(entry, {**job, 'sourceVideos':delivered})
             self.assertEqual(submit.call_args.args[1]['reference_videos'], [remote,signed])
             schema.clear()
-            with self.assertRaisesRegex(ValueError, '一段参考视频'):
-                app.deliver_video_sources(entry, job)
-            upload.assert_called_once()
+            delivered = app.deliver_video_sources(entry, job)
+            app.call_video_submit(entry, {**job, 'sourceVideos':delivered})
+            self.assertEqual(submit.call_args.args[1]['video_url'], [remote,signed])
+            self.assertEqual(upload.call_count, 2)
 
     def test_canvas_uses_configured_video_upload_before_generation(self):
         app = self.app
@@ -311,13 +397,12 @@ class StudioVideoParamsTest(unittest.TestCase):
             self.assertEqual(path, '/v1/media/generate')
             self.assertEqual(body['prompt'], text)
             self.assertEqual(body['params']['image_url'], photos)
-            # Changing to a single-image provider schema must not submit a mislabeled request.
+            # A singular field must carry the full list when multiple images were mentioned.
             schema.clear()
             schema['input_image'] = {'name':'input_image', 'type':'upload'}
             job, error = app.create_video_job(dict(app.LOCAL_CONTEXT), request)
-            self.assertIsNone(job)
-            self.assertIn('图片 2', error['message'])
-            self.assertEqual(len(received), 1)
+            self.assertIsNone(error)
+            self.assertEqual(received[1][1]['params']['input_image'], photos)
 
     def test_manual_edit_uses_exact_model_and_all_declared_inputs(self):
         app = self.app
@@ -340,25 +425,57 @@ class StudioVideoParamsTest(unittest.TestCase):
             http.reset_mock()
             schema.clear()
             job, error = app.create_video_job(dict(app.LOCAL_CONTEXT),request)
-            self.assertIn('单张',error['message'])
-            http.assert_not_called()
+            self.assertIsNone(error)
+            self.assertEqual(http.call_args.args[1]['images'], photos)
             request['referenceImages'] = photos[:1]
             job, error = app.create_video_job(dict(app.LOCAL_CONTEXT),request)
             self.assertIsNone(error, error)
             body = http.call_args.args[1]
             self.assertEqual([body['model'],body['input_reference'],body['video_url']], [entry['model'],photos[0],video])
 
-    def test_manual_edit_rejects_missing_media_generate_input_before_submission(self):
+    def test_missing_specs_forward_ordered_mixed_references_on_both_video_routes(self):
+        app = self.app
+        entry = {'model':'custom-video', 'protocol':'openai', 'authMode':'none', 'baseUrl':'https://provider.invalid'}
+        job = {'generationSettings':{'referenceMode':'mixed2video'}, 'prompt':'两段文本参考',
+               'referenceImages':[f'https://example.org/{i}.png' for i in range(12)],
+               'sourceVideos':[f'https://example.org/{i}.mp4' for i in range(4)],
+               'sourceAudios':[f'https://example.org/{i}.wav' for i in range(6)],
+               'boundMediaSlots':{'image':12,'video':4,'audio':6}}
+        for profile in ('async-video-task','media-generate'):
+            model = {**entry, 'requestProfile':profile}
+            self.assertEqual(app.video_reference_limits(model), {})
+            result = {'code':200,'data':{'task_id':'ok'}} if profile == 'media-generate' else {'id':'ok'}
+            with self.subTest(profile=profile), patch.object(app, 'media_model_schema', return_value={}), \
+                    patch.object(app, 'request_json_candidates', return_value=(result,'mock',None)) as post:
+                app.validate_generation_contract(model,'video',job,strict=True)
+                _, error = app.call_video_submit(model,job)
+                self.assertIsNone(error)
+                post.assert_called_once()
+                body = post.call_args.args[1]
+                params = body['params'] if profile == 'media-generate' else body
+                for key, field in [('images','referenceImages'),('video_url','sourceVideos'),('audio_url','sourceAudios')]:
+                    self.assertEqual(params[key], job[field])
+
+    def test_reference_limits_are_decided_by_service_and_error_is_preserved(self):
         app = self.app
         entry = {'id':'selected', 'model':'enhance', 'requestProfile':'media-generate'}
         job = {'generationSettings':{'elementEditMode':'replace'}, 'referenceImages':['https://media.invalid/a.png'],
                'sourceVideos':['https://media.invalid/v.mp4']}
         schema = {'video_url':{'name':'video_url','type':'upload'}}
-        with patch.object(app, 'media_model_schema', return_value=schema), patch.object(app, 'request_json_candidates') as http:
+        job.update(prompt='场景', referenceImages=[f'https://example.org/{n}.png' for n in range(32)],
+                   sourceVideos=[f'https://example.org/{n}.mp4' for n in range(5)],
+                   sourceAudios=[f'https://example.org/{n}.mp3' for n in range(7)])
+        schema['video_url']['max_count'] = 1
+        rejection = {'code':400, 'msg':'上游仅接受四段视频，本次提交五段'}
+        with patch.object(app, 'media_model_schema', return_value=schema), patch.object(
+                app, 'request_json_candidates', return_value=(rejection, 'mock', None)) as http:
             result, error = app.submit_video_media_generate(entry,job)
             self.assertIsNone(result)
-            self.assertIn('参考图片',error)
-            http.assert_not_called()
+            self.assertIn(rejection['msg'],error)
+            http.assert_called_once()
+            params = http.call_args.args[1]['params']
+            for field, name in [('images','referenceImages'),('video_url','sourceVideos'),('audio_url','sourceAudios')]:
+                self.assertEqual(params[field],job[name])
 
     def test_manual_edit_validates_input_lists_and_local_delivery(self):
         app = self.app
@@ -371,7 +488,7 @@ class StudioVideoParamsTest(unittest.TestCase):
                 patch.object(app.video_reference_store, 'configured', return_value=False), \
                 patch.object(app.video_reference_store, 'can_use_original', return_value=False), \
                 patch.object(app, 'call_video_submit') as submit:
-            for videos, images in [(42,[image]), ([video],image), ([video],[image]*31), ([video,video],[image])]:
+            for videos, images in [(42,[image]), ([video],image)]:
                 job, error = app.create_video_job(dict(app.LOCAL_CONTEXT), {**base,'sourceVideos':videos,'referenceImages':images})
                 self.assertEqual(error['status'],400)
                 self.assertEqual(error['error'],'invalid_reference')

@@ -1,6 +1,11 @@
 'use strict';
 const {contextBridge, ipcRenderer} = require('electron');
 contextBridge.exposeInMainWorld('CanvasFlowDesktop', Object.freeze({
+  browserCommand: request => ipcRenderer.invoke('desktop:agent-browser', request),
+  onBrowserState(handler) {
+    if (typeof handler !== 'function') return;
+    ipcRenderer.on('desktop:browser-state', (_event, state) => handler(state));
+  },
   getInfo: () => ipcRenderer.invoke('desktop:info'),
   markReleaseNotesShown: version => ipcRenderer.invoke('desktop:release-notes-shown', version),
   getUpdateState: () => ipcRenderer.invoke('desktop:update-state'),

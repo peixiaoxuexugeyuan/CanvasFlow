@@ -80,6 +80,11 @@ def request_marker(value):
         if not isinstance(item,str) or not item.strip() or len(item)>limit:
             raise ValueError('拉片请求参数无效')
         marker[key] = item
+    prompt = value.get('analysisPrompt', '')
+    if not isinstance(prompt, str) or len(prompt) > 4000:
+        raise ValueError('拉片分析提示词应为不超过 4000 字的文本')
+    if prompt.strip():
+        marker['analysisPrompt'] = prompt.strip()
     url = marker['videoUrl']
     if not re.fullmatch(r'/media/[\w-][\w.-]*', url):
         parts = urlsplit(url)
@@ -145,14 +150,61 @@ def probe(path, root):
     return duration, 'audio' in kinds
 
 
-def instruction(dimensions, duration, has_audio):
+def detect_scene_cuts(path, root, duration, *, start=0):
+    """Read hard-cut timestamps from decoded frames, independently of sample spacing."""
+    limit = segment_limit(duration) - 1
+    if not limit:
+        return []
+    try:
+        report = media_command([
+            _media_binary(root, 'ffmpeg'), '-v', 'error', '-nostdin', '-protocol_whitelist', 'file,pipe',
+            '-ss', f'{start:.9f}', '-t', f'{duration:.9f}', '-i', str(path), '-map', '0:v:0', '-an', '-vf',
+            "scale=320:180:force_original_aspect_ratio=decrease,select='gt(scene,0.30)',metadata=print:file=-",
+            '-frames:v', str(limit), '-f', 'null', '-',
+        ])
+    except ValueError:
+        return []
+    times = (float(value) for value in re.findall(rb'pts_time:(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s', report))
+    return sorted({value for value in times if 0 < value < duration})
+
+
+def align_visual_boundaries(groups, cuts):
+    """Correct nearby segment joins while keeping meaningful motion changes within a shot."""
+    if not cuts:
+        return
+    for group in groups:
+        if group['key'] not in ('storyboard', 'cameraMoves'):
+            continue
+        for left, right in zip(group['items'], group['items'][1:]):
+            join = (left['end'] + right['start']) / 2
+            cut = min(cuts, key=lambda time: abs(time - join))
+            if (left['start'] < cut < right['end']
+                    and max(abs(left['end'] - cut), abs(right['start'] - cut)) <= .35):
+                left['end'] = right['start'] = cut
+
+
+def instruction(dimensions, duration, has_audio, *, frame_times=None, scene_cuts=(), analysis_prompt=""):
     fields = '、'.join(f'{key}（{DIMENSIONS[key]}）' for key in dimensions)
+    if frame_times is None:
+        source = '所附片段'
+        sound = ('音乐参考仅记录实际听到的音乐、节奏和与画面的关系，区分音乐、对白及环境音，缺乏音乐时说明。'
+                 + ('' if has_audio else '文件没有音轨，请如实注明。'))
+        timing = ''
+    else:
+        source = '参考画面所属片段'
+        sound = '仅提供静帧。视觉分组无需提及音轨、音乐、对白或环境音，也不要判断原文件是否有音轨。'
+        timing = ('图片依次对应片段内的时间点（秒）：' + '、'.join(f'{value:.3f}' for value in frame_times)
+                  + '。时间只写入 start 和 end；文字描述避免复述具体秒数。')
+        if scene_cuts:
+            timing += ('本机已在解码画面上测得硬切点（秒）：'
+                       + '、'.join(f'{value:.3f}' for value in scene_cuts)
+                       + '。叙事分镜在这些硬切点分段，前一段结束时间与后一段开始时间用测得的切点。')
     return (f'拉片一下这个视频。拆解维度：{"、".join(DIMENSIONS[k] for k in dimensions)}。'
-            f'所附片段时长 {duration:.3f} 秒，以片段开头为 0 秒。'
-            '按实际切镜和动作变化划分有意义的时间段。叙事分镜描述构图、人物、动作、景别、光色和剪辑；'
-            '运镜动作区分人物和摄影机的移动，注明方向、速度和时机；'
-            '音乐参考仅记录实际听到的音乐、节奏和与画面的关系，区分音乐、对白及环境音，缺乏音乐时说明。'
-            + ('' if has_audio else '文件没有音轨，请如实注明。')
+            f'{source}时长 {duration:.3f} 秒，以片段开头为 0 秒。'
+            + (analysis_prompt.strip() + '\n' if analysis_prompt.strip() else
+                '按实际切镜和动作变化划分有意义的时间段。叙事分镜描述构图、人物、动作、景别、光色和剪辑；'
+                '运镜动作区分人物和摄影机的移动，注明方向、速度和时机；')
+            + sound + timing
             + f'仅返回 JSON 对象，键为本次选择的 {fields}。每个键为非空数组，数组元素是'
               '{"start":开始秒数,"end":结束秒数,"text":"这段的中文拆解"}。时间使用数字并按时间排序。'
             + f'每个维度最多 {segment_limit(duration)} 段，超过时合并相邻镜头。')

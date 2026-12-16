@@ -121,8 +121,37 @@ async function exercise(page, origin, access) {
   await exit.click();
   assert.deepEqual(await picked('note'),['source','caption']);
   assert.equal(await page.locator('#dockRefs .dock-ref.is-linked').count(),2);
+  const textSend = page.locator('#generateTextBtn');
+  await page.locator('#promptInput').fill('');
+  assert.ok(await textSend.isEnabled(),'upstream text enables the send button without a local prompt');
+  await page.locator('#promptInput').fill('描述参考图片里的车站');
+  for (const expanded of [false,true]) {
+    if (expanded) await page.locator('#dockExpandEditBtn').click();
+    const clicks = await page.locator('#promptInput').evaluate(input => {
+      const dock = input.closest('#promptDock'), send = dock.querySelector('#generateTextBtn');
+      const observed = [];
+      const record = event => { observed.push(event.target.id); event.stopImmediatePropagation(); };
+      const key = extra => input.dispatchEvent(new KeyboardEvent('keydown',{
+        bubbles:true,cancelable:true,key:'Enter',metaKey:true,...extra
+      }));
+      dock.addEventListener('click',record,true);
+      try {
+        key({isComposing:true});
+        key({repeat:true});
+        send.disabled = true;
+        key({});
+        send.disabled = false;
+        key({});
+        return observed;
+      } finally {
+        dock.removeEventListener('click',record,true);
+      }
+    });
+    assert.deepEqual(clicks,['generateTextBtn'],'Only a fresh submit with an enabled button dispatches');
+    if (expanded) await page.locator('#dockExpandEditBtn').click();
+  }
   const textRequest = page.waitForRequest(req => new URL(req.url()).pathname === '/api/ai/text-generate' && req.method() === 'POST');
-  await page.locator('#generateTextBtn').click();
+  await page.locator('#promptInput').press('Control+Enter');
   const generated = (await textRequest).postDataJSON();
   assert.equal(generated.modelId,'fixture-text');
   assert.match(generated.prompt,/天色已晚/);
@@ -132,6 +161,15 @@ async function exercise(page, origin, access) {
   await pick('source').click();
   await pick('caption').click();
   await exit.click();
+  await node('image').locator('.node-title').click();
+  const imageSend = page.locator('#generateImageBtn');
+  assert.ok(await imageSend.isDisabled());
+  await page.locator('#dockToolboxBtn').click();
+  await page.locator('[data-preset-scene="storyboard_canvas_skill"]').click();
+  assert.equal(await page.locator('#promptInput').inputValue(),'');
+  assert.ok(await imageSend.isEnabled(),'a bound image preset enables send without a local prompt');
+  await page.locator('#promptInput').press('Backspace');
+  assert.ok(await imageSend.isDisabled(),'removing the only preset disables send again');
   for (const target of ['image','video']) {
     await node(target).locator('.node-title').click();
     await entry.waitFor();
@@ -158,12 +196,35 @@ async function exercise(page, origin, access) {
     await group.click({position:{x:8,y:8}});
     assert.deepEqual(await picked(target),[]);
     if (target === 'image') {
+      // Leave visible canvas above the group so the drag starts on the stage at any header height.
+      const pan=await group.evaluate(el=>{
+        const wrap=document.querySelector('#canvasWrap');
+        const dy=Math.max(0,wrap.getBoundingClientRect().top+60-el.getBoundingClientRect().top);
+        wrap.dispatchEvent(new WheelEvent('wheel',{deltaY:-dy,bubbles:true,cancelable:true}));
+        return dy;
+      });
       const [frame,first,last] = await Promise.all([group.boundingBox(),node('source').boundingBox(),node('second').boundingBox()]);
-      await page.mouse.move(first.x + first.width / 2,frame.y - 8);
-      await page.mouse.down();
-      await page.mouse.move(last.x + last.width / 2,last.y + 24,{steps:8});
+      const dragOverImages = async () => {
+        await page.mouse.move(first.x + first.width / 2,frame.y - 8);
+        await page.mouse.down();
+        await page.mouse.move(last.x + last.width / 2,last.y + 24,{steps:8});
+      };
+      await dragOverImages();
+      const marquee = page.locator('#canvasWrap .marquee-box');
+      assert.equal(await marquee.isVisible(),true);
+      assert.equal(await page.evaluate(() => window.getSelection().toString()),'','A canvas marquee must not select page text');
+      await page.locator('#canvasWrap').evaluate(wrap => {
+        wrap.addEventListener('pointermove', event => wrap.releasePointerCapture(event.pointerId), {once:true});
+      });
+      // Chromium dispatches lostpointercapture before the next pointer event.
+      await page.mouse.move(last.x + last.width / 2 + 6,last.y + 24,{steps:2});
+      assert.equal(await marquee.count(),0,'Losing capture removes the marquee before release');
+      await page.mouse.up();
+      assert.deepEqual(await picked(target),[],'An interrupted marquee adds no references');
+      await dragOverImages();
       await page.mouse.up();
       assert.deepEqual(await picked(target),['source','second'],'Marquee selects both real nodes as references');
+      await page.locator('#canvasWrap').evaluate((wrap,dy)=>wrap.dispatchEvent(new WheelEvent('wheel',{deltaY:dy,bubbles:true,cancelable:true})),pan);
     } else {
       await pick('source').click();
       await pick('second').click();
@@ -200,7 +261,7 @@ async function exercise(page, origin, access) {
     assert.equal(await page.locator('#promptInput').inputValue(),draft);
     const endpoint = target === 'image' ? '/api/ai/image-generate' : '/api/generate';
     const posted = page.waitForRequest(req => new URL(req.url()).pathname === endpoint && req.method() === 'POST');
-    await page.locator(target === 'image' ? '#generateImageBtn' : '#generateBtn').click();
+    await page.locator('#promptInput').press('Control+Enter');
     const body = (await posted).postDataJSON();
     assert.ok(body.prompt.includes(draft));
     assert.deepEqual(body.referenceImages,target === 'image' ? [referenceUrl,secondUrl] : [secondUrl,referenceUrl]);
@@ -373,6 +434,10 @@ async function main() {
     const scriptPage = await context.newPage();
     scriptPage.setDefaultTimeout(8000);
     await require('./script-starter-checks.cjs').exerciseScriptStarter(scriptPage,origin,access);
+    await scriptPage.close();
+    const outputPage = await context.newPage();
+    await require('./script-output-readiness-checks.cjs').exerciseScriptOutputReadiness(outputPage,origin,access);
+    await outputPage.close();
     console.log('Canvas reference browser checks passed.');
   } finally {
     await browser?.close();

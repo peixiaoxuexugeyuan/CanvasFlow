@@ -1,8 +1,8 @@
 {
   "name": "canvasflow-desktop",
   "productName": "CanvasFlow",
-  "version": "1.0.4",
-  "buildNumber": 2026120602,
+  "version": "1.1.0",
+  "buildNumber": 2026121601,
   "description": "CanvasFlow 本地创作工作台",
   "main": "main.cjs",
   "author": "CanvasFlow",

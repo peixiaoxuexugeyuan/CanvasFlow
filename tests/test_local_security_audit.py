@@ -93,6 +93,80 @@ class LocalSecurityAuditTests(unittest.TestCase):
         with self.app.auth_db() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM generation_settlements').fetchone()[0],0)
 
+    def test_agent_canvas_mark_preview_is_vision_only_and_ephemeral(self):
+        import base64
+        import io
+
+        png = Path(__file__).resolve().parents[1] / 'assets' / 'film-guidance' / 'style.png'
+        preview = 'data:image/png;base64,' + base64.b64encode(png.read_bytes()).decode('ascii')
+        mark = {'number': 1, 'kind': 'circle', 'nodeId': 'reference', 'points': [[0.4, 0.2]], 'note': 'Warm this area'}
+        message = 'See my mark.\n' + json.dumps(mark)
+        self.assertEqual(self.app.canvas_mark_preview(preview), preview)
+        for invalid in ('https://mock.invalid/image.png', 'data:image/png;base64,@@', preview[:-24], 'x' * 500_001):
+            self.assertEqual(self.app.canvas_mark_preview(invalid), '')
+
+        defaults = {'name': 'Mock', 'model': 'mock', 'enabled': True, 'apiKey': 'fake-local-test-only',
+                    'baseUrl': 'https://mock.invalid/v1', 'usages': ['text']}
+        self.app.write_ai_models([
+            {**defaults, 'id': 'mock-openai', 'type': 'i2t'},
+            {**defaults, 'id': 'mock-anthropic', 'type': 'i2t', 'protocol': 'anthropic'},
+            {**defaults, 'id': 'mock-responses', 'type': 'i2t', 'textProtocol': 'responses'},
+            {**defaults, 'id': 'mock-text', 'type': 'text'},
+        ])
+
+        def open_stream(entry, messages, tools, timeout):
+            response = b'data: {"choices":[{"delta":{"content":"Marked area received"}}]}\n\ndata: [DONE]\n\n'
+            return io.BytesIO(response), 'https://mock.invalid/v1/chat/completions', None
+
+        def post_json(urls, payload, **kwargs):
+            if urls[0].endswith('/messages'):
+                return {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Marked area received'}]}, urls[0], None
+            content = [{'type': 'output_text', 'text': 'Marked area received'}]
+            return {'output': [{'type': 'message', 'content': content}]}, urls[0], None
+
+        with patch.object(self.app, 'agent_open_stream', side_effect=open_stream) as streaming, \
+             patch.object(self.app, 'request_json_candidates', side_effect=post_json) as json_provider:
+            session_ids = {}
+            for model in ('openai', 'anthropic', 'responses', 'text'):
+                with self.subTest(model=model):
+                    status, raw, _ = self.request('POST', '/api/agent/chat', {
+                        'modelId': 'mock-' + model, 'message': message, 'canvasMarkPreview': preview})
+                    self.assertEqual(status, 200, raw)
+                    events = [json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith('data: ')]
+                    self.assertTrue(any(e.get('delta') == 'Marked area received' for e in events), events)
+                    self.assertEqual(events[-1]['type'], 'done')
+                    session_ids[model] = events[-1]['sessionId']
+                    if model in ('anthropic', 'responses'):
+                        payload = json_provider.call_args.args[1]
+                        rows = payload['messages' if model == 'anthropic' else 'input']
+                    else:
+                        rows = streaming.call_args.args[1]
+                    content = [row['content'] for row in rows if row.get('role') == 'user'][-1]
+                    if model == 'text':
+                        self.assertEqual(content, message)
+                    else:
+                        self.assertTrue(content[0]['text'].startswith(message))
+                        image_part = content[1]
+                        expected = {
+                            'openai': {'type': 'image_url', 'image_url': {'url': preview}},
+                            'anthropic': {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png',
+                                                                        'data': preview.split(',', 1)[1]}},
+                            'responses': {'type': 'input_image', 'image_url': preview},
+                        }
+                        self.assertEqual(image_part, expected[model])
+
+            status, body, _ = self.request('POST', '/api/agent/chat', {
+                'sessionId': session_ids['openai'], 'modelId': 'mock-openai', 'message': 'Follow-up'})
+            self.assertEqual(status, 200, body)
+            latest = streaming.call_args.args[1]
+            self.assertEqual([row['content'] for row in latest if row.get('role') == 'user'], [message, 'Follow-up'])
+        saved = self.app.AGENT_SESSIONS_FILE.read_text(encoding='utf-8')
+        self.assertNotIn('data:image/', saved)
+        original = [row['messages'] for row in json.loads(saved) if row['id'] in session_ids.values()]
+        self.assertEqual(len(original), 4)
+        for rows in original:
+            self.assertEqual(next(row for row in rows if row['role'] == 'user')['content'], message)
+
     def test_invalid_blender_source_is_a_client_error(self):
         for value in (1,True,['wrong'],{'wrong':'id'}):
             status,_,_=self.request('POST','/api/blender/jobs',{'sourceJobId':value,

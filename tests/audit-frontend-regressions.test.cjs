@@ -204,7 +204,7 @@ test('canvas preserves first/last order across storage types and keeps video lin
 test('storyboard and group video batches stop charging when switching canvases between shots', async () => {
   for(const grouped of [false,true]){
     const first=deferred(),calls=[],state={projectId:'A',generationSettings:{modelId:'video'}};
-    const rows=[1,2].map(i=>({number:i,seconds:5,shot:{id:String(i),prompt:'scene '+i}}));
+    const rows=[1,2].map(i=>({number:i,seconds:5,shot:{id:String(i),prompt:'scene '+i,videoPrompt:'motion '+i}}));
     const members=rows.map(r=>({dataset:{nodeId:r.shot.id,node:'output'}}));
     const script={matches:()=>true,style:{},dataset:{nodeId:'script'}};
     const scope={state,workspaceHeader:()=>({'X-Workspace-Id':'workspace-A'}),scriptPanelNode:()=>script,
@@ -213,7 +213,7 @@ test('storyboard and group video batches stop charging when switching canvases b
       addNode:()=>members.shift(),graphSnapshot:()=>({nodes:[state.projectId]}),saveProject:async()=>true,
       trackBatchVideoJob:()=>assert.fail('late response must not be bound to the other canvas'),
       showToast(){},api:async(_url,opt)=>{calls.push(opt);return first.promise;}};
-    load(scope,[...contexts,grouped?'batchExecuteGroup':'scriptBatchVideo']);
+    load(scope,[...contexts,'scriptPromptReady',grouped?'batchExecuteGroup':'scriptBatchVideo']);
     const run=grouped?scope.batchExecuteGroup('group'):scope.scriptBatchVideo(rows);
     await tick();assert.equal(calls.length,1);
     state.projectId='B';first.resolve({job:{id:'job-A'}});await run;
@@ -229,6 +229,7 @@ function agentFixture() {
   const reader = { read: () => readCount++ ? Promise.resolve({ done: true }) : read.promise, cancel: async () => { cancelled++; } };
   const scope = {
     state: { projectId: 'project-A' }, agentState: { running: true }, agentEls: {},
+    agentPrefs: { play() {}, remember() {} },
     workspace: 'workspace-A', workspaceHeader: () => ({ 'X-Workspace-Id': scope.workspace }),
     AbortController, TextDecoder, isStandaloneFile: () => false,
     fetch: async (url, options) => {
@@ -362,8 +363,9 @@ test('image history replacement clears stale media and uses the restored image a
 });
 
 function providersFixture() {
-  const calls = [], backdrop = Object.assign(new EventTarget(), { hidden: false });
+  const calls = [], backdrop = Object.assign(new EventTarget(), { hidden: false, querySelectorAll:()=>[] });
   const scope = {
+    window: {CanvasFlowAgentPreferences:{stopPreview(){}}},
     aboutUpdateCleanup: null, providerSaveTimer: null, providerSaveInFlight: null, pendingProviderPatches: new Map(),
     PROVIDER_SAVE_DELAY: 600, Event, setTimeout: () => 1, clearTimeout() {},
     patchProvider: async (group, patch) => { calls.push({ id: group.providerId, patch: { ...patch } }); return true; },
@@ -409,6 +411,8 @@ function navigationFixture() {
   const requests = new Map(), applied = [], saved = [];
   const scope = {
     state: { projectId: 'initial', projectName: 'initial' }, navigationEpoch: 0,
+    workspaceNavigationPending:false, openProjectTabs:new Map(), rememberDraftProjectTab(){},
+    saveBeforeOpeningProject:async()=>true,
     workspace: 'A', workspaceHeader: () => ({ 'X-Workspace-Id': scope.workspace }),
     api: async url => { const result = deferred(); requests.set(url.split('/').pop(), result); return result.promise; },
     applyLoadedProject: project => { applied.push(project.id); scope.state.projectId = project.id; },

@@ -3,7 +3,8 @@ const acorn=require('../tools/release/node_modules/acorn'),source=fs.readFileSyn
 function walk(n){if(!n||typeof n!=='object')return;if(n.type==='FunctionDeclaration'&&n.id.name==='applyNodeVisualState')definition=source.slice(n.start,n.end);for(const v of Object.values(n))if(Array.isArray(v))v.forEach(walk);else if(v&&typeof v==='object')walk(v);}
 walk(acorn.parse(source,{ecmaVersion:'latest'}));
 test('failed model nodes restore their retry state independently of window.status',()=>{
-  const states=[],scope={setModelJobState:(_,text)=>states.push(text),setModelNodeVideo:()=>{},status:'completed'};
+  const states=[],scope={setModelJobState:(_,text)=>states.push(text),setModelNodeVideo:()=>{},
+    aspectRatioValue:()=>0,applyNodeAspectSizing:()=>{},status:'completed'};
   vm.createContext(scope);vm.runInContext(definition,scope);
   const node={dataset:{node:'model'},matches:()=>false,querySelector:()=>null};
   scope.applyNodeVisualState(node,{jobStatus:'failed'});assert.deepEqual(states,['生成失败 · 可右键重试']);

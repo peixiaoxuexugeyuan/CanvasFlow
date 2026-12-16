@@ -7,9 +7,11 @@ function fixture(fullscreen=false){
  const overlay={hidden:!fullscreen,clientWidth:1280,clientHeight:720,querySelector:s=>s.endsWith('Title')?title:largeHost};
  const rendered=[];
  const renderer={domElement:canvas,setSize(w,h){canvas.width=w;canvas.height=h;},setScissorTest(value){assert.equal(value,false);},setViewport(x,y,w,h){assert.equal(x,0);assert.equal(y,0);assert.equal(w,canvas.width);assert.equal(h,canvas.height);}};
- const S={el:{shell:{querySelector:()=>overlay},inspector:{querySelector:s=>s==='#dtCamPreviewFov'?fov:host}},project:{objects:[{id:'camera',kind:'camera',name:'机位1',fov:50}]},selectedId:'camera',three:{},scene:{},camPreviewRenderer:renderer,camPreviewCamera:{fov:75,updateProjectionMatrix(){}}};
+ const S={el:{shell:{querySelector:()=>overlay},inspector:{querySelector:s=>s==='#dtCamPreviewFov'?fov:host}},renderer:{domElement:{clientWidth:1000,clientHeight:700}},project:{scene:{},objects:[{id:'camera',kind:'camera',name:'机位1',fov:50}]},selectedId:'camera',three:{},scene:{},camPreviewRenderer:renderer,camPreviewCamera:{fov:75,updateProjectionMatrix(){}}};
  const scope={S,window:{devicePixelRatio:1.5},cameraAspect:()=>16/9,syncRenderCameraFromGizmo(){},renderCameraScene(r,c){rendered.push({aspect:c.aspect,fov:c.fov});}};
- const code=source.match(/  function renderCamPreview\([^)]*\) \{[\s\S]*?\n  \}/)[0];
+ const helpers=source.slice(source.indexOf('  function applyPreviewFraming('),source.indexOf('  function renderCamPreview('));
+ scope.editorComposition=()=>({framed:false});
+ const code=helpers+source.match(/  function renderCamPreview\([^)]*\) \{[\s\S]*?\n  \}/)[0];
  vm.runInNewContext(code,scope);return{scope,S,host,largeHost,overlay,canvas,title,fov,rendered,renderer};
 }
 test('preview renders the entire camera frame without letterboxing for all aspect ratios',()=>{

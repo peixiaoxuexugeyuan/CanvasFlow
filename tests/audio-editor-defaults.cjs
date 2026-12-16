@@ -190,7 +190,7 @@ async function exerciseAudioEditorDefaults(page, origin, access) {
   await dock.locator('#dockExpandEditBtn').click();
   assert.equal(await input.inputValue(), appended);
   const sample = page.locator('.flow-node[data-node-id="preset"]');
-  assert.deepEqual(await sample.evaluate(node => [node.offsetWidth,node.offsetHeight]), [499,374]);
+  assert.deepEqual(await sample.evaluate(node => [node.offsetWidth,node.offsetHeight]), [320,350]);
   assert.equal(await sample.locator('.media-dimension').innerText(), 'AUDIO');
   assert.ok(await sample.getByText('未选择音频',{exact:true}).isVisible());
   assert.ok(await sample.getByText('从音乐库选择配乐',{exact:true}).isVisible());

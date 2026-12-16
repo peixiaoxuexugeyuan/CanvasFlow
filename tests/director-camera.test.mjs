@@ -13,8 +13,15 @@ test('animated FOV is used instead of the authored static FOV',()=>{const{S,scop
 
 test('yellow camera body and dark lens share resources; each frustum has independent buffers',()=>{
  const{S,scope}=optics(),obj=object(),a=scope.makeCameraGizmo(T,obj),b=scope.makeCameraGizmo(T,{...obj,id:'other'});
- const body=a.getObjectByName('dt-camera-body');assert.ok(body.children.length>=8);assert.equal(body.children[0].material.color.getHexString(),'f0a817');
- assert.ok(body.children.some(m=>m.geometry.type==='CylinderGeometry'&&m.material.color.getHexString()==='22252b'));
+ const body=a.getObjectByName('dt-camera-body');
+ assert.equal(body.children.length,20);assert.equal(body.scale.x,.6);
+ assert.equal(body.getObjectByName('body').material.color.getHexString(),'ff9f0a');
+ const screen=body.getObjectByName('rear-screen'),glass=body.getObjectByName('lens-glass');
+ assert.ok(screen.position.z<body.getObjectByName('body').position.z);
+ assert.equal(glass.position.z,0);assert.equal(glass.material.opacity,.55);
+ assert.equal(a.userData.frustumLines.length,9);
+ assert.equal(a.userData.frustumLines[0].material.color.getHexString(),'7ddcff');
+ assert.ok(body.children.every(mesh=>mesh.userData.dtObjectId===obj.id));
  assert.equal(body.children[0].geometry,b.getObjectByName('dt-camera-body').children[0].geometry);
  assert.notEqual(a.userData.frustumLines[0].geometry,b.userData.frustumLines[0].geometry);
  assert.equal(a.getObjectByName('dt-frustum').visible,true,'scene selection must not hide the frame');
@@ -22,8 +29,8 @@ test('yellow camera body and dark lens share resources; each frustum has indepen
 });
 test('every frustum corner projects to the actual render-camera boundary for all aspect ratios and FOVs',()=>{
  const{S,scope}=optics(),obj=object(),g=scope.makeCameraGizmo(T,obj),root=new T.Group();root.add(g);g.position.fromArray(obj.transform.position);S.sceneObjects.set(obj.id,g);
- for(const [label,ratio] of scope.ASPECT_RATIOS)for(const fov of [25,50,95]){
-  S.project.scene.aspectRatio=label==='9:16'?'21:9':'9:16';obj.aspectRatio=label;obj.fov=fov;obj.transform.rotation=[14,25,33];g.scale.set(1.5,.8,2);root.scale.set(2,3,4);root.rotation.set(.1,.4,0);
+ for(const [label,ratio] of scope.ASPECT_RATIOS)for(const fov of [25,50,95])for(const zoom of [1,1.35]){
+  S.project.scene.aspectRatio=label==='9:16'?'21:9':'9:16';obj.aspectRatio=label;obj.fov=fov;obj.zoom=zoom;obj.transform.rotation=[14,25,33];g.scale.set(1.5,.8,2);root.scale.set(2,3,4);root.rotation.set(.1,.4,0);
   scope.orientCameraGizmo(g,obj);scope.updateCameraFrustum(g,obj);root.updateMatrixWorld(true);
   const cam=new T.PerspectiveCamera(fov,ratio||1.5,.01,2000);scope.syncRenderCameraFromGizmo(cam,obj);cam.updateMatrixWorld(true);
   for(const line of g.userData.frustumLines.slice(0,4)){

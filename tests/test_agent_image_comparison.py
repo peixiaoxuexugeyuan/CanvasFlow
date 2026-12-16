@@ -180,6 +180,36 @@ class AgentImageComparisonTests(unittest.TestCase):
             result, _ = agent.execute_tool('list_voices',{'modelId':'speech','query':'配音'},ctx)
         self.assertEqual(result['voices'][0]['id'],'voice-actual')
 
+    def test_manual_preparation_uses_selected_model_and_keeps_ordered_references(self):
+        self.ctx.update(genMode='prepare', image_model_id='b')
+        result, effects = agent.execute_tool('prepare_generation', {
+            'kind':'image', 'prompt':'清晨的湖面', 'referenceNodeIds':['ref2','ref1']}, self.ctx)
+        self.assertEqual(result['status'], 'requires_manual_run')
+        self.assertEqual(effects[0]['modelId'], 'b')
+        self.assertEqual(effects[0]['copy'], '清晨的湖面')
+        self.assertEqual([edge['source'] for edge in effects[1]['edges']], ['ref2','ref1'])
+        self.assertEqual(self.requests, [])
+
+    def test_mixed_text_references_follow_live_draft_and_do_not_consume_image_slots(self):
+        working = self.ctx['canvas']
+        working.nodes.extend([{'id':'lighting', 'type':'prompt','copy':'逆光'},
+                              {'id':'location', 'type':'prompt','copy':'海边'}])
+        refs = ['ref2','location','ref1','lighting']
+        for kind in ('image','video'):
+            result, effects = agent.execute_tool('prepare_generation', {
+                'kind':kind, 'prompt':'日出', 'referenceNodeIds':refs}, self.ctx)
+            self.assertEqual(effects[0]['preparedGeneration']['boundMediaSlots'], {'image':2})
+            self.assertEqual([e['source'] for e in effects[1]['edges']], refs)
+            if kind == 'image':
+                target = result['nodeId']
+        self.assertFalse(self.requests)
+        working.node('location')['copy'] = '湖边'
+        result, effects = agent.execute_tool('generate_image', {'prompt':'日出','nodeId':target}, self.ctx)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(self.requests[0][1]['images'], self.expected[::-1])
+        self.assertEqual(self.requests[0][1]['prompt'], '湖边 / 逆光 / 日出')
+        self.assertEqual(effects[0]['copy'], '日出')
+
     def test_prepare_preserves_model_prompt_and_edges_without_upstream_calls(self):
         for kind, requested, refs in [('image','b',['ref2','ref1']),('video','offline',['ref1']),('audio','',[])]:
             with self.subTest(kind=kind):

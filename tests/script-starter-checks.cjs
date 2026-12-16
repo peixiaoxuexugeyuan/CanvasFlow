@@ -78,6 +78,12 @@ async function exerciseScriptStarter(page, origin, access) {
   await panel.locator('[data-script-close]').click();
   await waitSaved(manualProject,p => p.nodes.length === 2 && p.nodes.every(n => JSON.parse(n.shots || '[]').length === 1));
   await page.reload();
+  // The saved viewport follows the new script; pan back to the earlier card before opening it.
+  await previous.evaluate(node=>{
+    const wrap=document.querySelector('#canvasWrap'), bounds=wrap.getBoundingClientRect(), card=node.getBoundingClientRect();
+    wrap.dispatchEvent(new WheelEvent('wheel',{deltaX:card.x+card.width/2-bounds.x-bounds.width/2,
+      deltaY:card.y+card.height/2-bounds.y-bounds.height/2,bubbles:true,cancelable:true}));
+  });
   await previous.locator('[data-media-action="script-open"]').click();
   assert.match(await panel.innerText(),/原有镜头/);
   await panel.locator('[data-script-close]').click();
@@ -94,7 +100,7 @@ async function exerciseScriptStarter(page, origin, access) {
     await submit.waitFor();
     assert.equal(requests.length,index * 2);
     const source = stage.locator('[data-node-id="' + sources[0] + '"]');
-    let seed;
+    let seed, characterImages;
     if (mode === 'story') {
       seed = (await source.locator('.node-copy').textContent()).trim();
       assert.ok(seed.length > 50,'The sample story should be editable upstream text');
@@ -111,6 +117,21 @@ async function exerciseScriptStarter(page, origin, access) {
         })));
       assert.equal(new Set(urls).size,2);
       assert.ok(urls.every(url => url.startsWith('/media/')));
+      characterImages = urls;
+      const rich = page.locator('.pm-rich:visible');
+      await input.fill('🎬让走入画面');
+      await input.evaluate(el => el.setSelectionRange(3,3));
+      await input.press('@');
+      await page.getByRole('dialog',{name:'引用素材'}).getByRole('button',{name:'角色 2',exact:true}).click();
+      await rich.waitFor();
+      assert.equal(await rich.locator('.pm-chip').getAttribute('data-id'),sources[1]);
+      seed = '🎬让图片 2走入画面';
+      assert.equal(await input.inputValue(),seed);
+      await waitSaved(id,p => p.nodes.find(n => n.id === 'script')?.mediaPromptMentions?.[0]?.nodeId === sources[1]);
+      await page.reload();
+      await script.locator('.node-title').click();
+      assert.equal(await rich.locator('.pm-chip').getAttribute('data-id'),sources[1]);
+      assert.equal(await input.inputValue(),seed);
     }
     modelOutput = '模型返回了不完整的文本';
     await submit.click();
@@ -125,6 +146,7 @@ async function exerciseScriptStarter(page, origin, access) {
     assert.equal(request.purpose,'script_storyboard');
     assert.ok(request.prompt.includes(seed.trim().slice(0,30)));
     assert.equal((request.referenceImages || []).length,mode === 'characters' ? 2 : 0);
+    if (characterImages) assert.deepEqual(request.referenceImages,characterImages);
     const saved = await waitSaved(id,p => JSON.parse(p.nodes.find(n => n.id === 'script').shots || '[]').length === 2);
     const stored = saved.nodes.find(n => n.id === 'script');
     assert.equal(stored.scriptStyle,generated.style);

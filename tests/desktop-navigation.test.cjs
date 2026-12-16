@@ -7,20 +7,22 @@ const appDirectory=path.resolve(__dirname,'../tools/desktop/app');
 const source=fs.readFileSync(path.join(appDirectory,'main.cjs'),'utf8');
 async function harness() {
   const opened=[],downloads=[];
-  let prepareHeaders;
+  let prepareHeaders, requestPermission, checkPermission;
   class Window extends EventEmitter {
     constructor(options){super();this.options=options;this.webContents=new EventEmitter();this.webContents.setWindowOpenHandler=fn=>{this.openWindow=fn;};this.webContents.downloadURL=url=>downloads.push(url);}
     isDestroyed(){return false;} isVisible(){return true;} setTitle(){} async loadURL(url){this.loadedURL=url;}
   }
   const electron={BrowserWindow:Window,
     app:{setName(){},setAppUserModelId(){},setPath(){},getPath:()=>'/profile',requestSingleInstanceLock:()=>false,quit(){},getVersion:()=> '1.0.0'},
-    session:{defaultSession:{webRequest:{onBeforeSendHeaders(fn){prepareHeaders=fn;}},setPermissionRequestHandler(){},setPermissionCheckHandler(){},on(){}}},
+    session:{defaultSession:{webRequest:{onBeforeSendHeaders(fn){prepareHeaders=fn;}},
+      setPermissionRequestHandler(fn){requestPermission=fn;},setPermissionCheckHandler(fn){checkPermission=fn;},on(){}}},
     Menu:{buildFromTemplate:items=>items,setApplicationMenu(){}},
     ipcMain:{handle(){},on(){}},dialog:{showErrorBox(){}},
     shell:{openExternal:async url=>{opened.push(url);}}
   };
   const context=vm.createContext({require:name=>{
     if(name==='electron')return electron;
+    if(name==='./agent-browser.cjs')return {registerAgentBrowser(){}};
     if(name==='node:fs')return {existsSync:()=>false,readFileSync(){throw Error('missing fixture');}};
     if(name.startsWith('./'))return require(path.join(appDirectory,name));
     return require(name);
@@ -34,8 +36,26 @@ async function harness() {
     else window.webContents.emit(eventName,event);
     return prevented;
   }
-  return {window,opened,downloads,navigate,prepareHeaders};
+  return {window,opened,downloads,navigate,prepareHeaders,requestPermission,checkPermission};
 }
+test('microphone permission is limited to the CanvasFlow main frame and excludes video',async()=>{
+  const {window,requestPermission,checkPermission}=await harness();
+  const contents=window.webContents;
+  const origin='http://127.0.0.1:5173';
+  const request={isMainFrame:true,requestingUrl:origin+'/?project=fixture',mediaTypes:['audio']};
+  const check={isMainFrame:true,mediaType:'audio'};
+  requestPermission(contents,'media',allowed=>assert.equal(allowed,true),request);
+  assert.equal(checkPermission(contents,'media',origin,check),true);
+  for (const disallowed of [
+    {...request,isMainFrame:false}, {...request,requestingUrl:'https://example.com'},
+    {...request,mediaTypes:['audio','video']}, {...request,mediaTypes:['video']}, {...request,mediaTypes:[]},
+  ]) requestPermission(contents,'media',allowed=>assert.equal(allowed,false),disallowed);
+  requestPermission({},'media',allowed=>assert.equal(allowed,false),request);
+  assert.equal(checkPermission(contents,'media',origin,{...check,mediaType:'video'}),false);
+  assert.equal(checkPermission(contents,'media',origin,{...check,mediaType:'unknown'}),false);
+  assert.equal(checkPermission(contents,'media',origin,{...check,isMainFrame:false}),false);
+  assert.equal(checkPermission(contents,'media','https://example.com',check),false);
+});
 test('workbench subresources carry the local credential only at the authenticated service origin',async()=>{
   const {prepareHeaders}=await harness();
   let previous={Range:'bytes=0-1023'};

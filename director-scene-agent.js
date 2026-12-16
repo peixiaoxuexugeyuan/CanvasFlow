@@ -1,5 +1,10 @@
 /* Data-only scene commands. The model plans; this module validates and executes. */
-(function(root,factory){const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;if(typeof window==='object'||typeof module!=='object'||!module.exports)root.DirectorSceneAgent=api;})(typeof globalThis==='object'?globalThis:this,function(){
+(function(root,factory){
+ const common=typeof module==='object'&&module.exports;
+ const api=factory(common?require('./director-crowd.js'):root.DirectorCrowd);
+ if(common)module.exports=api;
+ if(typeof window==='object'||!common)root.DirectorSceneAgent=api;
+})(typeof globalThis==='object'?globalThis:this,function(Crowd){
 'use strict';
 const RECIPES=['box','sphere','cylinder','cone','torus','pyramid','building','road','wall','room','stairs','bridge','tree','car','table','chair','extrusion','mesh'];
 const SIZES={building:[6,5,6],road:[8,.08,20],wall:[5,3,.2],room:[8,3,8],stairs:[2,2,4],bridge:[4,3,12],tree:[2,4,2],car:[1.8,1.5,4.3],table:[1.6,.75,.9],chair:[.5,.95,.5]};
@@ -33,7 +38,7 @@ function recipe(raw={}){
 function fields(raw,creating=false){
  const out={};
  for(const key of ['position','rotation','scale'])if(raw[key]!==undefined||creating)out[key]=vector(raw[key],key==='scale'?[1,1,1]:[0,0,0],key==='scale'?.01:-500,key==='scale'?50:500);
- if(raw.name!==undefined||creating)out.name=text(raw.name,80)||'白模对象';
+ if(raw.name!==undefined||creating)out.name=text(raw.name,80)||(raw.kind==='empty'?'空对象':'白模对象');
  if(raw.color!==undefined||creating)out.color=color(raw.color);
  if(raw.visible!==undefined){if(typeof raw.visible!=='boolean')throw Error('可见状态无效');out.visible=raw.visible;}
  if(raw.bodyType!==undefined){if(!BODIES.includes(raw.bodyType))throw Error('角色类型无效');out.bodyType=raw.bodyType;}
@@ -51,23 +56,63 @@ function fields(raw,creating=false){
  }
  return out;
 }
+function memberRefs(value){
+ if(!Array.isArray(value)||value.length<2||value.length>50)throw Error('分组需要 2–50 个成员');
+ const ids=value.map(ident);
+ if(new Set(ids).size!==ids.length)throw Error('分组成员重复');
+ return ids;
+}
+const OUTPUT_RATIOS=['1:1','3:4','4:3','9:16','16:9','21:9'];
+function outputOptions(o){
+ const aspect_ratio=o.aspect_ratio??'16:9';
+ if(!OUTPUT_RATIOS.includes(aspect_ratio))throw Error('输出画幅无效');
+ if(o.op==='capture'){
+  const views=String(o.views??'current');if(!['current','4','12'].includes(views))throw Error('截图视角只支持当前、4 或 12 个视角');
+  return{op:o.op,views,aspect_ratio,...(o.ref===undefined?{}:{ref:ident(o.ref)})};
+ }
+ const resolution=o.resolution??'720p';if(!['720p','1080p'].includes(resolution))throw Error('录像分辨率无效');
+ return{op:o.op,aspect_ratio,resolution,...(o.continue_from===undefined?{}:{continue_from:ident(o.continue_from)})};
+}
 function parse(input){
  let raw;try{raw=typeof input==='string'?JSON.parse(input.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'')):input;}catch{throw Error('模型未返回有效场景指令，请重试');}
  if(!raw||typeof raw!=='object')throw Error('场景指令为空');
  // Older providers can still send the original objects protocol.
  if(!raw.operations&&Array.isArray(raw.objects))raw={message:raw.message,operations:raw.objects.map(o=>({op:o.operation==='update'?'update':'create',...o,id:o.id,recipe:o.kind==='geometry'?{type:o.type||'box',parameters:{size:[.8,.8,.8]}}:undefined}))};
  if(!Array.isArray(raw.operations)||raw.operations.length>180)throw Error('一次最多执行 180 条场景指令');
+ let read=false;const outputs=[];
  const operations=raw.operations.map((o,i)=>{
   if(!o||typeof o!=='object')throw Error('场景指令无效');const op=o.op;
+  if(op==='read'){read=true;return null;}
+  if(op==='capture'||op==='record'){outputs.push(outputOptions(o));return null;}
+  if(outputs.length)throw Error('请先完成场景修改，再提交截图或录制');
   if(['create','update'].includes(op)){
-   if(op==='create'&&!['geometry','character','camera'].includes(o.kind))throw Error('对象类型无效');
+   if(op==='create'&&o.kind==='sceneGroup')return{op,id:ident(o.id??'new-'+i),kind:o.kind,name:text(o.name)||'分组',members:memberRefs(o.members)};
+   if(op==='create'&&!['geometry','character','camera','empty'].includes(o.kind))throw Error('对象类型无效');
    const row={op,id:o.id===undefined&&op==='create'?'new-'+i:ident(o.id),...fields(o,op==='create')};
    if(op==='create')row.kind=o.kind;
+   if(op==='update'&&o.members!==undefined)row.members=memberRefs(o.members);
    return row;
   }
   if(op==='remove')return{op,id:ident(o.id)};
   if(op==='sequence')return{op,duration:number(o.duration,15,.1,3600)};
-  if(op==='environment')return{op,whitebox:!!o.whitebox,background:o.background===undefined?undefined:color(o.background),groundHeight:number(o.groundHeight,0,-100,100),showGround:o.showGround===undefined?undefined:!!o.showGround,gridOpacity:o.gridOpacity===undefined?undefined:number(o.gridOpacity,0,0,1),groundOpacity:o.groundOpacity===undefined?undefined:number(o.groundOpacity,0,0,1),showLabels:o.showLabels===undefined?undefined:!!o.showLabels};
+  if(op==='cutCamera'||op==='trimShot'){
+   if(!Number.isFinite(o.time))throw Error('机位片段需要以秒为单位指定时间');
+   const time=number(o.time,0,0,3600);
+   if(op==='cutCamera')return{op,id:ident(o.id),time};
+   if(!['start','end'].includes(o.edge))throw Error('请指定片段入点或出点');
+   return{op,shotId:ident(o.shotId),edge:o.edge,time};
+  }
+  if(op==='environment'){
+   const row={op};
+   for(const k of ['whitebox','showGround','showLabels'])if(o[k]!==undefined){
+    if(typeof o[k]!=='boolean')throw Error('环境开关必须为布尔值：'+k);
+    row[k]=o[k];
+   }
+   if(o.background!==undefined)row.background=color(o.background);
+   if(o.groundHeight!==undefined)row.groundHeight=number(o.groundHeight,0,-100,100);
+   for(const k of ['gridOpacity','groundOpacity'])if(o[k]!==undefined)row[k]=number(o[k],0,0,1);
+   return row;
+  }
   if(op==='camera'){
    const row={op,id:ident(o.id)};if(o.active!==undefined)row.active=!!o.active;
    for(const k of ['lookAtId','followId'])if(o[k]!==undefined)row[k]=o[k]===null?null:ident(o[k]);
@@ -88,8 +133,8 @@ function parse(input){
    return{op,id:ident(o.id),replace:o.replace!==false,keys:o.keys.map(k=>{const row={time:number(k.time,0,0,3600),...fields(k)};row.interp=k.interp||'linear';if(!['linear','ease','ease-in','ease-out','hold'].includes(row.interp))throw Error('插值类型无效');if(!['position','rotation','scale','target','fov','poseControls'].some(p=>row[p]!==undefined))throw Error('关键帧缺少属性');return row;})};
   }
   throw Error('不支持的场景操作：'+text(op));
- });
- return{message:text(raw.message,1200)||'已完成场景调整',operations};
+ }).filter(Boolean);
+ return{message:text(raw.message,1200)||'',operations,outputs,read};
 }
 // Recipes return bounded primitives in metres, with origin at the floor.
 function parts(spec){
@@ -148,15 +193,60 @@ function meshFor(T,spec,tint='#d5d7dc'){
  }
  return group;
 }
+// The stored transforms use three.js XYZ Euler angles. Express object centers in
+// scene coordinates before using them for a mixed group or a camera target.
+function parentPoint(project,A,object,frame,point,inverse=false){
+ const parents=[],seen=new Set([object.id]);
+ for(let id=object.parentId;id;){
+  if(seen.has(id))throw Error('对象父级形成循环');
+  const parent=project.objects.find(o=>o.id===id);if(!parent)break;
+  seen.add(id);parents.push(parent);id=parent.parentId;
+ }
+ let result=point.slice();
+ for(const parent of inverse?parents.reverse():parents){
+  const t=A.sampleObject(parent,project.objectAnimationTracks.find(t=>t.objectId===parent.id),frame).transform;
+  result=result.map((v,i)=>inverse?v-t.position[i]:v*t.scale[i]);
+  for(const axis of inverse?[0,1,2]:[2,1,0]){
+   const a=(axis+1)%3,b=(axis+2)%3,angle=t.rotation[axis]*Math.PI/180*(inverse?-1:1);
+   const x=result[a],y=result[b];result[a]=x*Math.cos(angle)-y*Math.sin(angle);result[b]=x*Math.sin(angle)+y*Math.cos(angle);
+  }
+  result=result.map((v,i)=>inverse?v/t.scale[i]:v+t.position[i]);
+ }
+ return result;
+}
+function targetPosition(project,A,target,frame=0){
+ const track=project.objectAnimationTracks.find(t=>t.objectId===target.id);
+ if(!target.memberIds)return parentPoint(project,A,target,frame,A.sampleObject(target,track,frame).transform.position);
+ if(target.transform&&track&&!track.muted&&A.GROUPS.position.some(ch=>track.channels?.[ch]?.length))return A.sampleObject(target,track,frame).transform.position;
+ const members=target.memberIds.map(id=>project.objects.find(o=>o.id===id)).filter(Boolean);
+ return members.reduce((center,o)=>{
+  const pos=targetPosition(project,A,o,frame);return center.map((v,i)=>v+pos[i]/members.length);
+ },[0,0,0]);
+}
 function apply(project,input,A){
- const plan=parse(input),next=clone(project),changed=new Set(),created=[];
- if(!plan.operations.length)return{project:next,changed:[],created:[],message:plan.message,operations:0};
+ return applyPlan(project,parse(input),A);
+}
+function resolveOutputs(project,outputs,aliases){
+ return outputs.map(output=>{
+  if(output.op!=='capture')return output;
+  const cameras=(project.objects||[]).filter(o=>o.kind==='camera');
+  const requested=output.ref?(aliases.get(output.ref)||output.ref):project.activeCameraId;
+  const camera=cameras.find(o=>o.id===requested)||(!output.ref&&cameras[0]);
+  if(!camera)throw Error(output.ref?'找不到截图机位：'+output.ref:'场景中没有可用的截图机位');
+  return{...output,ref:camera.id};
+ });
+}
+function applyPlan(project,plan,A,aliases=new Map()){
+ const next=clone(project),changed=new Set(),created=[];
+ const finish=()=>({project:next,changed:[...changed],created,message:plan.message,operations:plan.operations.length,outputs:resolveOutputs(next,plan.outputs,aliases),read:plan.read});
+ if(!plan.operations.length)return finish();
  next.objects||=[];next.objectAnimationTracks||=[];next.sequence||={fps:24,durationFrames:240};next.scene||={};next.cameraTrack||={clips:[]};
- const fps=next.sequence.fps||24,used=new Set(next.objects.map(o=>o.id)),aliases=new Map();let serial=0;
+ const fps=next.sequence.fps||24,used=new Set([...next.objects,...(next.sceneGroups||[])].map(o=>o.id));let serial=0;
  for(const op of plan.operations.filter(o=>o.op==='create')){
   if(aliases.has(op.id))throw Error('新增对象标识重复');let id=op.id;if(used.has(id)){do{id='ai-'+op.id+'-'+(++serial);}while(used.has(id));}aliases.set(op.id,id);used.add(id);
  }
  const idOf=id=>aliases.get(id)||id;
+ const groupOf=id=>next.sceneGroups?.find(g=>g.id===idOf(id));
  const object=id=>{const o=next.objects.find(o=>o.id===idOf(id));if(!o)throw Error('找不到对象：'+id);return o;};
  const locked=o=>{let p=o;const seen=new Set();while(p&&!seen.has(p.id)){seen.add(p.id);if(p.locked||next.objectAnimationTracks.find(t=>t.objectId===p.id)?.locked)throw Error('请先解锁对象：'+o.name);p=next.objects.find(x=>x.id===p.parentId);}};
  const track=o=>{let t=next.objectAnimationTracks.find(t=>t.objectId===o.id);if(!t){t={objectId:o.id,channels:{},keys:[]};next.objectAnimationTracks.push(t);}return A.normalizeTrack(t);};
@@ -167,32 +257,58 @@ function apply(project,input,A){
   if(o.kind==='character'){if(op.bodyType)o.bodyType=op.bodyType;if(op.pose){o.poseName=op.pose;o.agentPose=op.pose;}if(op.poseControls)o.poseControls={...o.poseControls,...op.poseControls};o.rigVersion=2;}
   if(o.kind==='camera'){if(op.target)o.target=op.target.slice();if(op.fov!==undefined)o.fov=op.fov;}
  }
- for(const op of plan.operations.filter(o=>o.op==='create')){
+ function setMembers(group,refs){
+  const occupied=new Set((next.sceneGroups||[]).filter(g=>g.id!==group.id).flatMap(g=>g.memberIds));
+  const members=refs.map(object);
+  if(members.some(o=>!['character','geometry','empty','camera'].includes(o.kind)||occupied.has(o.id)))throw Error('成员类型不支持或已加入其他分组');
+  const groupTrack=next.objectAnimationTracks.find(t=>t.objectId===group.id);
+  const center=groupTrack?.memberOffsets&&targetPosition(next,A,group);
+  group.memberIds=members.map(o=>o.id);
+  if(center)groupTrack.memberOffsets=Object.fromEntries(members.map(o=>[o.id,groupTrack.memberOffsets[o.id]||targetPosition(next,A,o).map((v,i)=>v-center[i])]));
+ }
+ for(const op of plan.operations.filter(o=>o.op==='create'&&o.kind!=='sceneGroup')){
   const o={id:idOf(op.id),kind:op.kind,name:op.name,visible:true,locked:false,color:op.color,transform:{position:[0,0,0],rotation:[0,0,0],scale:[1,1,1]}};
   if(o.kind==='geometry'){o.geometryType='whitebox';o.whitebox=op.recipe||recipe();}
   if(o.kind==='character'){o.bodyType=op.bodyType||'sam';o.poseName=op.pose||'站立';o.agentPose=o.poseName;o.rigVersion=2;}
   if(o.kind==='camera'){o.target=op.target||[0,1.2,0];o.fov=op.fov||50;o.aspectRatio='16:9';}
   assign(o,op);next.objects.push(o);created.push(o.id);changed.add(o.id);
  }
+ for(const op of plan.operations.filter(o=>o.op==='create'&&o.kind==='sceneGroup')){
+  const group={id:idOf(op.id),kind:'sceneGroup',name:op.name,memberIds:[]};
+  setMembers(group,op.members);(next.sceneGroups||=[]).push(group);created.push(group.id);changed.add(group.id);
+ }
  for(const op of plan.operations.filter(o=>o.op==='update')){
+  const group=groupOf(op.id);
+  if(group){
+   locked(group);
+   if(Object.keys(op).some(k=>!['op','id','name','members'].includes(k)))throw Error('分组可修改名称和成员');
+   if(op.members)setMembers(group,op.members);
+   if(op.name!==undefined)group.name=op.name;
+   changed.add(group.id);continue;
+  }
+  if(op.members)throw Error('只有分组可以调整成员');
   const o=object(op.id);locked(o);const old=o.transform.position.slice();assign(o,op);changed.add(o.id);
   if(op.position){const delta=op.position.map((n,i)=>n-old[i]),t=next.objectAnimationTracks.find(t=>t.objectId===o.id);if(t){for(let i=0;i<3;i++)for(const k of t.channels?.['position.'+'xyz'[i]]||[])k.value+=delta[i];if(t.path?.origin)t.path.origin=t.path.origin.map((v,i)=>v+delta[i]);for(const p of t.agentPaths||[])if(p.origin)p.origin=p.origin.map((v,i)=>v+delta[i]);}}
  }
  for(const op of plan.operations.filter(o=>o.op==='remove')){
-  const o=object(op.id),ids=new Set([o.id]);let repeat=true;while(repeat){repeat=false;for(const child of next.objects)if(ids.has(child.parentId)&&!ids.has(child.id)){ids.add(child.id);repeat=true;}}
+  const group=groupOf(op.id),o=group||object(op.id),ids=new Set([o.id]);let repeat=true;while(repeat){repeat=false;for(const child of next.objects)if(ids.has(child.parentId)&&!ids.has(child.id)){ids.add(child.id);repeat=true;}}
+  if(group){locked(group);next.sceneGroups=next.sceneGroups.filter(g=>g.id!==group.id);}
   for(const target of next.objects.filter(x=>ids.has(x.id)))locked(target);
+  for(const group of Crowd.dissolvedGroups(next,ids)){locked(group);ids.add(group.id);}
   next.objects=next.objects.filter(x=>!ids.has(x.id));next.objectAnimationTracks=next.objectAnimationTracks.filter(t=>!ids.has(t.objectId));next.cameraTrack.clips=next.cameraTrack.clips.filter(c=>!ids.has(c.cameraId));
+  Crowd.pruneSceneGroups(next);
   for(const x of next.objects){if(ids.has(x.lookAtTargetId)){delete x.lookAtTargetId;x.targetMode='manual';}if(ids.has(x.followTargetId)){delete x.followTargetId;delete x.followAnchor;delete x.followOffset;delete x.followViewMode;}}ids.forEach(id=>changed.add(id));
  }
- if(next.objects.length>600)throw Error('场景最多容纳 600 个可编辑对象');
+ if(next.objects.length+(next.sceneGroups?.length||0)>600)throw Error('场景最多容纳 600 个可编辑对象');
  const seq=plan.operations.filter(o=>o.op==='sequence').at(-1),seconds=seq?.duration;
  const required=Math.max(2,...plan.operations.filter(o=>o.op==='motion').map(o=>Math.ceil((o.start+o.duration)*fps)),...plan.operations.filter(o=>o.op==='keyframes').flatMap(o=>o.keys.map(k=>Math.round(k.time*fps)+1)));
  if(seq&&required>Math.ceil(seconds*fps)+1)throw Error('动画时间超出设定时长');
  const frames=seq?Math.max(2,Math.ceil(seconds*fps)):Math.max(next.sequence.durationFrames,required);
  if(frames!==next.sequence.durationFrames){next.sequence.durationFrames=frames;next.sequence.workArea=[0,frames-1];for(const t of next.objectAnimationTracks)for(const [ch,keys]of Object.entries(t.channels||{}))t.channels[ch]=keys.filter(k=>k.frame<frames);}
  for(const op of plan.operations.filter(o=>o.op==='environment')){
-  next.scene.groundHeight=op.groundHeight;if(op.background)next.scene.backgroundColor=op.background;
-  next.scene.whitebox=op.whitebox;
+  if(op.groundHeight!==undefined)next.scene.groundHeight=op.groundHeight;
+  if(op.background)next.scene.backgroundColor=op.background;
+  if(op.whitebox!==undefined)next.scene.whitebox=op.whitebox;
   if(op.whitebox){next.scene.backgroundColor=op.background||'#858d99';next.scene.panoramaData='';next.scene.panoramaUrl='';next.scene.panoramaName='';next.scene.showGround=true;for(const o of next.objects)if(o.kind==='character')o.color='#d5d7dc';}
   if(op.showGround!==undefined)next.scene.showGround=op.showGround;
   for(const key of ['gridOpacity','groundOpacity','showLabels'])if(op[key]!==undefined)next.scene[key]=op[key];
@@ -201,9 +317,9 @@ function apply(project,input,A){
   const cam=object(op.id);locked(cam);if(cam.kind!=='camera')throw Error('此对象不是机位');changed.add(cam.id);
   if(op.active)next.activeCameraId=cam.id;if(op.aspectRatio)cam.aspectRatio=op.aspectRatio;
   for(const key of ['lookAtId','followId'])if(op[key]!==undefined){
-   const target=op[key]===null?null:object(op[key]);if(target&&!['character','group'].includes(target.kind))throw Error('机位绑定目标需要是角色或分组');
+   const target=op[key]===null?null:groupOf(op[key])||object(op[key]);if(target&&!target.memberIds&&!['character','group','empty'].includes(target.kind))throw Error('机位绑定目标需要是角色、空对象或分组');
    if(key==='lookAtId'){cam.targetMode=target?'object':'manual';if(target)cam.lookAtTargetId=target.id;else delete cam.lookAtTargetId;}
-   else if(target){cam.followTargetId=target.id;cam.followAnchor=target.transform.position.slice();cam.followOffset=cam.transform.position.map((v,i)=>v-cam.followAnchor[i]);cam.followViewMode='thirdPerson';}
+   else if(target){cam.followTargetId=target.id;cam.followAnchor=parentPoint(next,A,cam,0,targetPosition(next,A,target),true);cam.followOffset=cam.transform.position.map((v,i)=>v-cam.followAnchor[i]);cam.followViewMode='thirdPerson';}
    else{delete cam.followTargetId;delete cam.followAnchor;delete cam.followOffset;delete cam.followViewMode;}
   }
  }
@@ -236,40 +352,94 @@ function apply(project,input,A){
   changed.add(o.id);
  }
  const camera=next.objects.find(o=>o.id===next.activeCameraId&&o.kind==='camera')||next.objects.find(o=>o.kind==='camera');next.activeCameraId=camera?.id||'';
- next.cameraTrack.clips=camera?[{id:'ai-selected-camera',cameraId:camera.id,startFrame:0,endFrame:frames}]:[];
+ next.cameraTrack.clips||=[];
+ if(frames!==project.sequence?.durationFrames){
+  for(const c of next.cameraTrack.clips)c.endFrame=c.endFrame===project.sequence?.durationFrames?frames:Math.min(c.endFrame,frames);
+  next.cameraTrack.clips=next.cameraTrack.clips.filter(c=>c.startFrame<c.endFrame);
+ }
+ if(camera&&!next.cameraTrack.clips.length)A.cutCamera(next,camera.id,0);
+ for(const op of plan.operations){
+  if(op.op==='cutCamera'){
+   const cam=object(op.id);locked(cam);
+   if(cam.kind!=='camera')throw Error('切入对象必须是机位');
+   const frame=Math.round(op.time*fps);
+   if(frame>=frames)throw Error('切入时间超出成片时长');
+   A.cutCamera(next,cam.id,frame);changed.add(cam.id);
+  }
+  if(op.op==='trimShot'){
+   const index=next.cameraTrack.clips.findIndex(c=>c.id===op.shotId);
+   if(index<0)throw Error('找不到要修剪的镜头片段');
+   const shots=A.cameraShots(next),i=shots.findIndex(s=>s.index===index);
+   if(i<0)throw Error('该镜头片段不在成片范围内');
+   const shot=shots[i],adjacent=shots[i+(op.edge==='start'?-1:1)];
+   locked(shot.camera);if(adjacent)locked(adjacent.camera);
+   const frame=Math.round(op.time*fps);
+   if(frame!==shot[op.edge]&&!A.trimCameraShot(next,index,op.edge,frame))throw Error('此片段边界无法继续修剪');
+   changed.add(shot.camera.id);
+  }
+ }
  A.migrate(next);
- return{project:next,changed:[...changed],created,message:plan.message,operations:plan.operations.length};
+ return finish();
 }
 function sceneContext(project,selectedId=''){
  const objects=(project.objects||[]).map(o=>({id:o.id,name:o.name,kind:o.kind,parentId:o.parentId,visible:o.visible,locked:o.locked,transform:o.transform,recipe:o.whitebox?.type==='mesh'?{type:'mesh',parameters:{size:o.whitebox.parameters.size},vertexCount:o.whitebox.parameters.vertices.length/3}:o.whitebox,bodyType:o.bodyType,pose:o.poseName,target:o.target,fov:o.fov,lookAtId:o.lookAtTargetId,followId:o.followTargetId,aspectRatio:o.aspectRatio}));
  const tracks=(project.objectAnimationTracks||[]).map(t=>({id:t.objectId,locked:t.locked,muted:t.muted,path:t.path,stages:t.agentPaths,channels:Object.fromEntries(Object.entries(t.channels||{}).map(([ch,keys])=>[ch,keys.length<=12?keys:keys.filter((_,i)=>i===0||i===keys.length-1||i%Math.ceil(keys.length/10)===0)]))}));
- return{units:'metres',up:'Y',scene:project.scene?{groundHeight:project.scene.groundHeight||0,whitebox:!!project.scene.whitebox}: {},selectedId,activeCameraId:project.activeCameraId,sequence:project.sequence,objects,tracks};
+ const fps=project.sequence?.fps||24;
+ const shots=(project.cameraTrack?.clips||[]).map(c=>({id:c.id,cameraId:c.cameraId,start:c.startFrame/fps,end:c.endFrame/fps}));
+ const groups=(project.sceneGroups||[]).map(g=>({id:g.id,name:g.name,members:g.memberIds.slice()}));
+ const scene=project.scene||{};
+ return{units:'metres',up:'Y',scene:{groundHeight:scene.groundHeight||0,whitebox:!!scene.whitebox,background:scene.backgroundColor,
+   gridOpacity:scene.gridOpacity,groundOpacity:scene.groundOpacity,showGround:scene.showGround,showLabels:scene.showLabels},
+   selectedId,activeCameraId:project.activeCameraId,sequence:project.sequence,shots,objects,groups,tracks};
 }
-function history(project){return Array.isArray(project.aiConversation)?project.aiConversation.filter(h=>['user','assistant'].includes(h.role)&&typeof h.content==='string').slice(-16).map(h=>({role:h.role,content:h.content})):[];}
-function remember(project,prompt,message,report){project.aiConversation=[...history(project),{role:'user',content:String(prompt||'')},{role:'assistant',content:String(message||'')}].slice(-20);project.aiLastReport={issues:(report?.issues||[]).slice(0,16),operations:report?.operations||0};}
-function request({prompt,project,selectedId='',reference='',feedback}){
+function transcript(project){
+ const entries=Array.isArray(project?.aiConversation)?project.aiConversation:[];
+ return entries.filter(entry=>entry&&['user','assistant'].includes(entry.role)&&typeof entry.content==='string');
+}
+function history(project){
+ return transcript(project).filter(entry=>!['failed','cancelled'].includes(entry.sceneStatus))
+   .slice(-16).map(({role,content})=>({role,content}));
+}
+function remember(project,prompt,message,report,status=report?.operations?'done':''){
+ const user={role:'user',content:String(prompt||'')},assistant={role:'assistant',content:String(message||'')};
+ if(status)assistant.sceneStatus=status;
+ if(status==='failed'||status==='cancelled')user.sceneStatus=status;
+ project.aiConversation=[...transcript(project),user,assistant].slice(-100);
+ if(report)project.aiLastReport={issues:(report.issues||[]).slice(0,16),operations:report.operations||0};
+}
+function request({prompt,project,selectedId='',reference='',feedback,mediaOutputs=true}){
  const protocol={message:'解释已完成的修改，不要声称工具不支持的功能已完成',operations:[
   {op:'create',id:'house1',kind:'geometry',name:'房屋',recipe:{type:'building',parameters:{size:[6,5,8],roof:'gable',floors:2}},position:[-6,0,0]},
+  {op:'create',id:'anchor1',kind:'empty',name:'机位注视点',position:[0,1,0]},
+  {op:'create',id:'cast1',kind:'sceneGroup',name:'表演组',members:['现有角色ID','anchor1']},
+  {op:'update',id:'现有分组ID',members:['角色ID','道具ID']},
   {op:'update',id:'现有对象ID',position:[0,0,2]},
   {op:'remove',id:'明确要求删除的对象ID'},
   {op:'sequence',duration:15},
+  {op:'cutCamera',id:'机位ID',time:3},
+  {op:'trimShot',shotId:'已有镜头片段ID',edge:'end',time:4},
   {op:'environment',whitebox:true,background:'#858d99',groundHeight:0},
   {op:'motion',id:'角色ID',type:'path',points:[[0,0,0],[0,0,8]],start:0,duration:15,follow:true,action:'walk'},
   {op:'motion',id:'机位ID',type:'circle',center:[0,0,0],radius:4,height:2,startAngle:0,angle:180,start:0,duration:15,follow:false,action:'none'},
   {op:'keyframes',id:'机位ID',replace:true,keys:[{time:0,position:[0,2,8],target:[0,1.2,0],fov:50},{time:15,position:[0,2,4],target:[0,1.2,0],fov:50,interp:'ease'}]},
-  {op:'camera',id:'机位ID',active:true,lookAtId:'角色ID',followId:null,aspectRatio:'16:9'}]};
- const guide='你是用户3D预演台内的场景Agent。使用数据工具搭建可编辑白模、安排角色动作和单机位运镜。只返回合法JSON，不返回代码。先理解需求、规划空间和时间，再发工具指令。'+
+  {op:'camera',id:'机位ID',active:true,lookAtId:'角色ID',followId:null,aspectRatio:'16:9'},{op:'read'}]};
+ if(mediaOutputs)protocol.operations.push({op:'capture',ref:'机位ID',views:'current',aspect_ratio:'16:9'},{op:'record',aspect_ratio:'16:9',resolution:'720p'});
+ const guide='你是用户3D预演台内的场景Agent。使用数据工具搭建可编辑白模、安排角色动作、运镜和镜头切换。只返回合法JSON，不返回代码。先理解需求、规划空间和时间，再发工具指令。'+
   '所有坐标为米，Y向上，地面默认Y=0；角度用度，时间用秒。角色约1.83米高。白模recipe原点在底面中心，size为宽高深；road高参数不影响薄路面。'+
   '可用几何工具：'+RECIPES.join(',')+'。building可设roof flat/gable、floors 1–24；stairs设steps；extrusion设二维XZ outline和size中的高度；mesh设vertices扁平三维坐标和indices三角形索引。复合模型整体可选择、移动、缩放和删除。'+
-  'create kind仅geometry/character/camera。角色bodyType为'+BODIES.join(',')+'，静态pose为站立/思考/单膝跪/双膝跪/招手/伸手。位置旋转缩放可用于create/update。'+
+  'create kind支持geometry/character/camera/empty/sceneGroup。角色bodyType为'+BODIES.join(',')+'，静态pose为站立/思考/单膝跪/双膝跪/招手/伸手。位置旋转缩放可用于实体对象create/update。'+
   '每轮优先修改已有对象ID，新增ID需在本轮唯一；不要重新生成未提及的场景。若选中对象，优先作用于它。尊重锁定和隐藏状态。只有用户明确要求删除才remove。不要删除用户未提及的对象。'+
   '搭建新白模场景时environment whitebox=true；调整已有场景时保留背景与设置。场景布局至少留出人物通路，禁止墙和房屋阻挡运动路径。'+
   '运动用motion world points，path/line；circle/rectangle可设center radius height。角色follow=true沿路径转身；action walk/run/auto/none，none只移动不摆动身体。'+
-  'camera lookAtId绑定角色/分组，followId可让机位跟随目标，null取消；绑定几何体时用target关键帧指向其中心。跟随绑定与绝对路径不要叠加同一运动。'+
-  'keyframes支持位置、旋转、缩放、target、fov和角色poseControls。poseControls只接受body/torso/head的yaw/pitch/roll，角度范围-90到90度，可与行走轨迹同时采样，用于回头、点头和上身转动。replace仅替换本轮提供的通道，其他动画保留。时间必须在sequence内。只保留一个当前机位，多个镜头通过该机位不同时刻的位置和注视点实现。'+
+  'empty是画面外的空间锚点。sceneGroup用members引用2–50个不同角色、道具、机位或空对象ID，已有分组的成员不能重复加入。已有分组可更新名称或成员；remove分组保留成员。'+
+  'camera lookAtId绑定角色、空对象或分组，followId可让机位跟随目标，null取消；绑定几何体时用target关键帧指向其中心。跟随绑定与绝对路径不要叠加同一运动。'+
+  'keyframes支持位置、旋转、缩放、target、fov和角色poseControls。poseControls只接受body/torso/head的yaw/pitch/roll，角度范围-90到90度，可与行走轨迹同时采样，用于回头、点头和上身转动。replace仅替换本轮提供的通道，其他动画保留。时间必须在sequence内。同一镜头的连续运镜使用关键帧。需要硬切时，使用cutCamera按秒将指定机位切入成片，需要修剪已有镜头时使用当前场景shots中的片段ID和trimShot。'+
+  '用户询问场景内容时用read，根据当前真实场景在message中直接回答，包括对象名或时间等实际信息。'+
+  (mediaOutputs?'仅当用户明确要求输出图片或视频时才在修改指令末尾加入capture或record。capture可指定机位ref，views为current/4/12。record支持720p/1080p，可用continue_from引用画布内现有视频节点。两者支持画幅'+OUTPUT_RATIOS.join('/')+'；未指定时使用16:9。普通运镜、视觉复核、询问操作方法都不应导出文件。':'')+
   '一次最多180条指令，场景最多600个对象。不支持的复杂模型先用组合白模表达并解释。不要编造外部资产URL。无操作时operations=[]并解释。'+
   '\n工具协议示例（只用本轮必要操作，示例中的ID不是真实对象）：'+JSON.stringify(protocol);
- return guide+'\n最近对话：'+JSON.stringify(history(project))+'\n当前真实场景：'+JSON.stringify(sceneContext(project,selectedId))+'\n参考图分析：'+reference+'\n用户需求：'+prompt+(feedback?'\n执行后检查：'+JSON.stringify(feedback)+'\n仅修正这些问题，保留已完成的其他操作；无法修正则operations=[]说明原因。':'');
+ const followup=feedback?.sceneRead?'\n场景读取结果：'+JSON.stringify(feedback.sceneRead)+'\n根据读取结果直接回答用户，operations=[]。':feedback?'\n执行后检查：'+JSON.stringify(feedback)+'\n仅修正这些问题，保留已完成的其他操作；无法修正则operations=[]说明原因。':'';
+ return guide+'\n最近对话：'+JSON.stringify(history(project))+'\n当前真实场景：'+JSON.stringify(sceneContext(project,selectedId))+'\n参考图分析：'+reference+'\n用户需求：'+prompt+followup;
 }
 // Broad-phase checks deliberately report warnings, not destructive auto-fixes.
 function inspect(project,A){
@@ -292,11 +462,17 @@ function inspect(project,A){
   }
  }
  if(cam){
-  const subjects=cam.lookAtTargetId?[byId.get(cam.lookAtTargetId)].filter(Boolean):objects.filter(o=>o.kind==='character'&&o.visible!==false&&!o.parentId).slice(0,4);
+  const targetOf=id=>byId.get(id)||project.sceneGroups?.find(g=>g.id===id);
+  const gaze=targetOf(cam.lookAtTargetId),follow=targetOf(cam.followTargetId);
+  const subjects=cam.lookAtTargetId?[gaze].filter(Boolean):objects.filter(o=>o.kind==='character'&&o.visible!==false&&!o.parentId).slice(0,4);
   for(const subject of subjects)for(const f of [0,Math.floor((frames-1)/2),frames-1]){
-   const c=sample(cam,f),s=sample(subject,f),eye=c.transform.position.slice(),point=s.transform.position.map((v,i)=>v+(i===1?1.1*s.transform.scale[1]:0));
-   if(cam.followTargetId){const target=byId.get(cam.followTargetId);if(target){const now=sample(target,f).transform.position,anchor=cam.followAnchor||target.transform.position;eye.forEach((_,i)=>eye[i]+=now[i]-anchor[i]);}}
-   const target=cam.targetMode==='object'&&byId.has(cam.lookAtTargetId)?sample(byId.get(cam.lookAtTargetId),f).transform.position.map((v,i)=>v+(i===1?1.2:0)):(c.target||[0,1.2,0]);
+   const c=sample(cam,f),eye=c.transform.position.slice();
+   const localCenter=o=>parentPoint(project,A,cam,f,targetPosition(project,A,o,f),true);
+   const point=localCenter(subject);
+   if(subject.kind==='character')point[1]+=1.1*sample(subject,f).transform.scale[1];
+   if(follow){const now=localCenter(follow),anchor=cam.followAnchor||parentPoint(project,A,cam,0,targetPosition(project,A,follow,0),true);eye.forEach((_,i)=>eye[i]+=now[i]-anchor[i]);}
+   const target=cam.targetMode==='object'&&gaze?localCenter(gaze):c.target||[0,1.2,0];
+   if(cam.targetMode==='object'&&gaze?.kind==='character')target[1]+=1.2;
    const a=target.map((v,i)=>v-eye[i]),b=point.map((v,i)=>v-eye[i]),la=Math.hypot(...a),lb=Math.hypot(...b);if(lb<.2){push('camera-close',cam.id,'机位可能与'+subject.name+'过近');continue;}
    const angle=Math.acos(clamp(a.reduce((n,v,i)=>n+v*b[i],0)/(la*lb||1),-1,1))*180/Math.PI;
    if(angle>c.fov*.55)push('framing',cam.id,subject.name+'在 '+(f/fps).toFixed(1)+' 秒可能超出机位中心视野');
@@ -304,16 +480,84 @@ function inspect(project,A){
  }
  return{objects:objects.length,cameraId:project.activeCameraId,duration:frames/fps,issues};
 }
+function outputIntent(prompt){
+ const allowed=new Set(),source=String(prompt||'').toLowerCase();
+ const patterns={
+  capture:[
+   /(?:^|请|帮我|给我|再|先|并|同时|顺便|后|从.{0,20}机位|用.{0,20}机位)(?:截图|截屏|抓图|拍照|截(?:取)?(?:一|几|两|三|四|12|4)?张)/,
+   /(?:输出|生成|导出|保存|给我|拍摄|拍|截取|截).{0,24}(?:截图|截屏|定帧图|静帧|视图|照片|张.{0,8}图|画面图)/,
+   /截取(?:当前|这个|该)?(?:镜头|机位|视口|画面)/,
+   /\b(?:capture|export|save|take|render)\b.{0,36}\b(?:images?|stills?|snapshots?|screenshots?|views?|frames?|photos?)\b/,
+   /^(?:please\s+)?(?:screenshot|snapshot)(?:\s|$)/
+  ],
+  record:[
+   /(?:^|请|帮我|给我|再|先|并|同时|顺便|后|从.{0,20}机位|用.{0,20}机位)(?:录制|录像|录屏|录下来|录(?:一|个|段|下))/,
+   /(?:输出|生成|导出|保存|渲染|给我|录制|录).{0,24}(?:视频|录像|动画文件|成片|短片)/,
+   /\b(?:record|export|save|render|generate)\b.{0,36}\b(?:videos?|movies?|films?|clips?|animations?|footage)\b/,
+   /^(?:please\s+)?record(?:\s+(?:this|the|our|my)\s+(?:scene|sequence)|\s*$)/
+  ]
+ };
+ for(const clause of source.split(/[，,。；;！!\n]|但是?|而是|\bbut\b|(?=不要|不用|无需|不必|不需要|禁止)/)){
+  if(/如何|怎么|为什么|能否|是否|能不能|可不可以|能.{0,12}吗|支持.{0,20}吗|[吗么？?]\s*$|教程|哪里|在哪|功能介绍|\b(?:how|what|where|whether|can you|is it possible)\b/.test(clause))continue;
+  const negated=/不要|别|不用|无需|不必|不需要|禁止|不要再|不(?:进行|用)?(?:截图|截屏|录制|录像|导出)|\b(?:no|not|never|without|don't)\b/.test(clause);
+  const content=clause.replace(/^.{0,16}?(?:不要|不用|无需|不必|不需要|禁止|别|without|never|don't)\s*/,'')
+    .replace(/(?:这张|这段|参考)?(?:截图|截屏|录像|录制)(?:中|里|上|内|功能|按钮|界面|素材|的)/g,'参考资料')
+    .replace(/^\s*(?:要|请把(?:当前)?(?:机位|镜头|场景)|把(?:当前)?(?:机位|镜头|场景))\s*/,'').trim();
+  for(const [op,commands] of Object.entries(patterns)){
+   if(!commands.some(pattern=>pattern.test(content)))continue;
+   if(negated)allowed.delete(op);else allowed.add(op);
+  }
+ }
+ return allowed;
+}
+function readSummary(project){
+ const scene=sceneContext(project);
+ const names=scene.objects.slice(0,12).map(o=>o.name||o.id);
+ return '当前场景有 '+scene.objects.length+' 个对象、'+scene.groups.length+' 个分组和 '+scene.shots.length+' 个镜头片段。'+(names.length?'对象包括'+names.join('、')+'。':'');
+}
+function readOnlyIntent(prompt){
+ const source=String(prompt||'');
+ if(/只读|(?:仅|只)(?:需|要)?(?:查看|检查|查询|列出|读取|分析|描述|告诉)|不要(?:修改|改动)场景|\bread.only\b/i.test(source))return true;
+ if(/添加|新增|创建|新建|调整|改为|修改|移动|改成|删除|清空|布置|搭建|生成|帮我做|\b(?:add|create|change|delete|edit|move|build)\b/i.test(source))return false;
+ return /(?:场景|对象|角色|演员|机位|分组|镜头|时间轴|选中).{0,25}(?:有哪些|有几|有多少|是什么|叫什么|在哪|有没有|是谁|多长)|(?:有哪些|有几|有多少).{0,18}(?:对象|角色|演员|机位|分组|镜头)|(?:list|describe|how many|what are|which is).{0,30}(?:objects?|actors?|groups?|cameras?|shots?|scene)\b/i.test(source);
+}
 async function run({project,prompt,selectedId='',referenceImage='',modelId,previs=true,animation:A,buildScene,prepare=async()=>{},preview=()=>null,current=()=>true,progress=()=>{}}){
  const check=()=>{if(!current())throw Error('场景已改变或预演台已关闭，请根据最新场景重新提交');};
- const original=clone(project);let candidate=original,result,feedback,previewImage='',operationCount=0,messages=[],changed=new Set(),created=new Set(),reviewUnavailable='';
+ const original=clone(project),allowed=outputIntent(prompt),readOnly=readOnlyIntent(prompt),outputs=new Map(),outputAliases=new Map();
+ let candidate=original,result,feedback,previewImage='',operationCount=0,messages=[],changed=new Set(),created=new Set(),reviewUnavailable='',appliedBatch,read=false;
  for(let round=0;round<2;round++){
   check();progress(round?'正在检查并调整场景…':'正在规划白模、动作和运镜…');
-  let response;try{response=await buildScene({prompt,scene:candidate.objects,project:candidate,selectedId,referenceImage:round?'':referenceImage,feedback,feedbackImage:previewImage,modelId,previs});}catch(error){check();if(round&&operationCount){reviewUnavailable='自动检查未完成：'+error.message;break;}throw error;}check();if(feedback?.visualReviewUnavailable)reviewUnavailable=feedback.visualReviewUnavailable;
-  try{result=apply(candidate,response,A);}catch(error){
+  let response;try{response=await buildScene({prompt,scene:candidate.objects,project:candidate,selectedId,referenceImage:round?'':referenceImage,feedback,feedbackImage:previewImage,modelId,previs});}catch(error){check();if(feedback?.sceneRead&&result)break;if(round&&operationCount){reviewUnavailable='自动检查未完成：'+error.message;break;}throw error;}check();if(feedback?.visualReviewUnavailable)reviewUnavailable=feedback.visualReviewUnavailable;
+  try{
+   const plan=parse(response),answering=!!feedback?.sceneRead;
+   if(answering||readOnly){
+    if(!answering&&plan.operations.length)plan.message='';
+    plan.operations=[];plan.read=true;
+   }
+   const eligible=answering?[]:plan.outputs.filter(o=>allowed.has(o.op));
+   if(eligible.length!==plan.outputs.length)plan.message='';
+   const batch=JSON.stringify(plan.operations),aliases=new Map(),replay=round&&batch===appliedBatch;
+   // A visual review can echo the successful edits; collect its outputs without
+   // executing the edits again. Renderers consume only the final accepted plan.
+   const edit=applyPlan(candidate,{...plan,operations:replay?[]:plan.operations,outputs:[]},A,aliases);
+   const combined=new Map([...outputAliases,...aliases]);
+   const resolved=resolveOutputs(edit.project,eligible,combined);
+   for(const [ref,id] of aliases)outputAliases.set(ref,id);
+   for(const o of resolved)outputs.set(JSON.stringify(o),o);
+   read||=plan.read;result=edit;appliedBatch=batch;
+   if(replay&&!answering)break;
+  }catch(error){
    if(round)throw error;feedback={issues:[{code:'invalid-command',message:error.message}],rejectedResponse:text(response,12000)};continue;
   }
-  candidate=result.project;operationCount+=result.operations;result.changed.forEach(id=>changed.add(id));result.created.forEach(id=>created.add(id));messages.push(result.message);
+  candidate=result.project;operationCount+=result.operations;result.changed.forEach(id=>changed.add(id));result.created.forEach(id=>created.add(id));if(result.message)messages.push(result.message);
+  if(!result.operations){
+   // The request already contains the live scene. A bare read asks for that
+   // data explicitly; give the model one turn to interpret the returned data.
+   if(!round&&read&&(!result.message||/^(?:已|正在|将|我来)?(?:读取|查看|检查)(?:了)?(?:当前)?场景(?:信息|数据)?[。！…]*$/.test(result.message))){
+    messages=[];feedback={sceneRead:sceneContext(candidate,selectedId)};continue;
+   }
+   break;
+  }
   progress('正在构建白模与动画…');await prepare(candidate);check();
   const report=inspect(candidate,A);progress('正在检查路径和镜头画面…');
   try{const visual=preview(candidate);previewImage=visual?.image||'';if(visual?.issues)report.issues.push(...visual.issues);}catch(error){reviewUnavailable='预览检查失败：'+error.message;}
@@ -323,8 +567,9 @@ async function run({project,prompt,selectedId='',referenceImage='',modelId,previ
  }
  if(!result)throw Error('模型未返回可执行的场景调整');
  const report=inspect(candidate,A);report.issues.push(...(feedback?.issues||[]).filter(i=>['out-of-frame','occluded'].includes(i.code)));report.operations=operationCount;if(reviewUnavailable)report.issues.push({code:'review-unavailable',message:reviewUnavailable});
- const message=messages.filter(Boolean).join('\n');remember(candidate,prompt,message,report);
- return{project:candidate,message,report,changed:[...changed],created:[...created],operations:operationCount};
+ const acceptedOutputs=resolveOutputs(candidate,[...outputs.values()],new Map());
+ const message=messages.filter(Boolean).join('\n')||(read?readSummary(candidate):operationCount?'已完成场景调整':acceptedOutputs.length?'已准备输出。':'场景未改动。');remember(candidate,prompt,message,report);
+ return{project:candidate,message,report,changed:[...changed],created:[...created],operations:operationCount,outputs:acceptedOutputs,read};
 }
-return{RECIPES,parse,recipe,parts,meshFor,apply,sceneContext,history,remember,request,inspect,run};
+return{RECIPES,parse,recipe,parts,meshFor,apply,sceneContext,transcript,history,remember,request,inspect,run};
 });

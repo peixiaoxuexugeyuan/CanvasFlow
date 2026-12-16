@@ -14,7 +14,8 @@ function visit(node) {
 visit(acorn.parse(source, {ecmaVersion: 'latest'}));
 
 function fixture() {
-  const buttons = Array.from({length: 14}, () => ({dataset: {}, hidden: false, disabled: true, hasAttribute: () => false}));
+  const buttons = Array.from({length: 15}, () => ({dataset: {}, hidden: false, disabled: true, hasAttribute: () => false}));
+  buttons[9].dataset.quickTool = 'grid-split';
   const toolbar = {hidden: false, querySelector: () => null};
   function imageNode() {
     const preview = {dataset: {}, style: {}, classList: {add() {}}, querySelector: () => null};
@@ -25,9 +26,11 @@ function fixture() {
   const node = imageNode();
   const scope = {Image: class {}, document: {contains: () => true}, selected: node,
     $: selector => selector === '#nodeQuickToolbar' ? toolbar : null,
-    $$: () => buttons, singleSelectedNode: () => scope.selected};
+    $$: () => buttons, singleSelectedNode: () => scope.selected,
+    state: {multiSelection:new Set()}, canvasReferencePicker:null, canvasAgentHoveredNode:null,
+    wrap:{classList:{contains:()=>false}}, syncCanvasAgentContext:null};
   vm.createContext(scope);
-  vm.runInContext(['nodeImageHandles', 'nodeHasUsableImage', 'quickToolbarGroup',
+  vm.runInContext(['nodeImageHandles', 'nodeHasUsableImage', 'quickToolbarGroup', 'quickToolbarNode',
     'syncQuickToolbarLabels', 'syncQuickToolAvailability', 'refreshQuickToolbarState', 'setMediaNodeImage',
     'setMediaNodeImageUrl'].map(name => functions[name]).join('\n'), scope);
   return {scope, node, buttons, imageNode};

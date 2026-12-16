@@ -38,7 +38,7 @@ test('studio preserves concrete pixels and auto, sends ordered references, local
   assert.equal(adapter.submissionCount({count:'9000'}),1);
   assert.ok(!('n' in request.modelOptions));
   assert.equal(adapter.validate(settings,refs),'');
-  assert.match(adapter.validate(settings,{referenceImages:[{},{},{}]}),/最多支持 2 张/);
+  assert.equal(adapter.validate(settings,{referenceImages:[{},{},{}]}),'');
 });
 test('studio keeps independent media aspect, size and provider-specific options without canvas state',()=>{
   const adapter=studioImage([studioRow('aspectRatio','aspect_ratio',['auto','3:2']),
@@ -46,12 +46,12 @@ test('studio keeps independent media aspect, size and provider-specific options 
     {mediaGenerate:true,imageReferences:{min:0,max:0}});
   const settings={aspectRatio:'auto',resolution:'2K',background:'transparent'};
   const req=adapter.payload(settings,{},'草地');
-  assert.equal(adapter.references(settings).length,0);assert.equal(req.size,'auto');
+  assert.equal(adapter.references(settings)[0].max,Infinity);assert.equal(req.size,'auto');
   assert.equal(req.imageSpec.aspectRatio,'auto');assert.equal(req.imageSpec.resolution,'2K');
   assert.equal(req.modelOptions.background,'transparent');
   assert.ok(!('quality' in req));assert.ok(!('prompt' in req));
 });
-test('image studio validates required prompt, input dimensions and reference-dependent channel rules',()=>{
+test('image studio validates prompt and dimensions while deferring reference counts to the provider',()=>{
   const contract={params:[{name:'size',type:'input',label:'自定义尺寸'}, {name:'prompt',type:'textarea',required:true}],
     channel_constraints:[{capability_rules:[{effect:'reject',when:[{param:'images',op:'count_gt',value:2}]}]}]};
   const adapter=studioImage([studioRow('aspectRatio','aspect_ratio',['auto','1:1']),
@@ -59,7 +59,7 @@ test('image studio validates required prompt, input dimensions and reference-dep
   const settings={sizeMode:'custom',customSize:'1536x864'};
   assert.match(adapter.validate(settings,{referenceImages:[{}]},''),/需要提示词/);
   assert.match(adapter.validate({...settings,customSize:'1000x1000'},{},'测试'),/16 的倍数/);
-  assert.match(adapter.validate(settings,{referenceImages:[{},{},{}]},'测试'),/线路/);
+  assert.equal(adapter.validate(settings,{referenceImages:[{},{},{}]},'测试'),'');
   assert.equal(adapter.validate(settings,{},'测试'),'');
   const req=adapter.payload(settings,{},'测试');
   assert.equal(req.size,'1536x864');assert.equal(req.modelOptions.size,'1536x864');
@@ -90,13 +90,13 @@ function fixture(){
  fetchMediaUrlAsDataUrl:async url=>'data:image/png;base64,'+url,
  IMAGE_PROMPT_PLACEHOLDER:'描述想生成的图片',promptInput:{value:''},collectImagePrompt:()=> '完整提示词'.repeat(500),
  nodeFilmCamera:()=>({enabled:false}),filmGenerationParams:()=>({}),
- enforceImageModelSettings(){},showToast:(...args)=>toasts.push(args),loadI2tModels:async()=>{},normalizeImageGenerationSettings:x=>x,
+ enforceImageModelSettings(){},syncPromptSendState(){},slashPresetOf:()=>null,showToast:(...args)=>toasts.push(args),loadI2tModels:async()=>{},normalizeImageGenerationSettings:x=>x,
  IMAGE_MODE_OPTIONS:[{id:'text-to-image',name:'文生图'},{id:'image-to-image',name:'图生图'}],t2iModelId:()=> 'model',
  runImageGenerationJob:async p=>{calls.push(p);return {image:'data:image/png;base64,RESULT'};},
  applyGeneratedImage(){},appendNode:()=>node('extra'),scheduleSave(){},saveProject(){},workspaceHeader:()=>({}),
  document:{contains:()=>true},nodeLabelEl:()=>null,GROUP_COLORS:['blue'],clearNodeSelection(){},renderGroups(){},syncNodeOverlays(){},revealBounds(){},updateNodeCount(){}};
  scope.state.roleSnapshots=new Map();
- vm.createContext(scope);vm.runInContext(['generationContext','generationContextActive','roleInputsForGeneration','collectImageReferenceImages','generateImage'].map(n=>functions[n]).join('\n'),scope);
+ vm.createContext(scope);vm.runInContext(['generationContext','generationContextActive','roleInputsForGeneration','collectImageReferenceImages','hasImageGenerationPrompt','generateImage'].map(n=>functions[n]).join('\n'),scope);
  return {scope,target,up,edges,calls,toasts};
 }
 test('default text-to-image still submits upstream reference, full prompt, quality, size and requested count',async()=>{

@@ -5,6 +5,7 @@ const {spawn} = require('node:child_process');
 const {createInterface} = require('node:readline');
 const {sameOrigin, externalURL, downloadName, parseDesktopConfig} = require('./policy.cjs');
 const product = require('./product.cjs');
+const {registerAgentBrowser} = require('./agent-browser.cjs');
 app.setName(product.name);
 app.setAppUserModelId(product.appId);
 let mainWindow, host, origin = '', rendererReady = false, closing = false, allowClose = false, quitting = false;
@@ -37,6 +38,7 @@ function stopHost() {
 function validSender(event) {
   return mainWindow && event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame && sameOrigin(event.senderFrame.url, origin);
 }
+registerAgentBrowser(() => mainWindow, validSender, () => origin);
 const closePreferencesFile = path.join(profile, 'close-preferences.json');
 function readCloseAction() {
   try {
@@ -338,9 +340,15 @@ function configureSession() {
   });
   const allowed = permission => ['clipboard-sanitized-write', 'fullscreen'].includes(permission);
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
-    callback(contents === mainWindow?.webContents && sameOrigin(details.requestingUrl || contents.getURL(), origin) && allowed(permission));
+    const trusted = contents === mainWindow?.webContents && sameOrigin(details.requestingUrl || contents.getURL(), origin);
+    const microphone = permission === 'media' && details.isMainFrame && sameOrigin(details.requestingUrl, origin)
+      && details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio';
+    callback(trusted && (allowed(permission) || microphone));
   });
-  session.defaultSession.setPermissionCheckHandler((contents, permission, requestingOrigin) => contents === mainWindow?.webContents && sameOrigin(requestingOrigin, origin) && allowed(permission));
+  session.defaultSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
+    if (contents !== mainWindow?.webContents || !sameOrigin(requestingOrigin, origin)) return false;
+    return allowed(permission) || Boolean(permission === 'media' && details?.isMainFrame && details.mediaType === 'audio');
+  });
   session.defaultSession.on('will-download', (_event, item) => item.setSaveDialogOptions({title:'保存 CanvasFlow 文件', defaultPath:path.join(app.getPath('downloads'), downloadName(item.getFilename()))}));
 }
 

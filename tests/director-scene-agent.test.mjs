@@ -9,6 +9,59 @@ import * as T from '../vendor/three/three.module.js';
 const copy=v=>JSON.parse(JSON.stringify(v));
 function project(){return A.migrate({version:3,scene:{groundHeight:0},objects:[{id:'actor',name:'演员',kind:'character',bodyType:'sam',visible:true,transform:{position:[0,0,0],rotation:[0,0,0],scale:[1,1,1]}},{id:'cam',kind:'camera',name:'机位',visible:true,target:[0,1.2,0],fov:50,transform:{position:[0,2,8],rotation:[0,0,0],scale:[1,1,1]}}],activeCameraId:'cam',sequence:{fps:24,durationFrames:240},objectAnimationTracks:[]});}
 const execute=(p,operations)=>Agent.apply(p,{operations},A);
+test('capture, record and read are validated outputs separate from scene mutations',()=>{
+ const operations=[{op:'create',kind:'camera',id:'cam'},{op:'read'},
+  {op:'capture',ref:'cam',views:4,aspect_ratio:'3:4'},{op:'record',continue_from:'video-1'}];
+ const result=execute(project(),operations);
+ assert.deepEqual(result.created,['ai-cam-1']);assert.equal(result.operations,1);assert.equal(result.read,true);
+ assert.deepEqual(result.outputs,[{op:'capture',ref:'ai-cam-1',views:'4',aspect_ratio:'3:4'},{op:'record',continue_from:'video-1',resolution:'720p',aspect_ratio:'16:9'}]);
+ assert.deepEqual(execute(project(),[{op:'capture'}]).outputs,[{op:'capture',ref:'cam',views:'current',aspect_ratio:'16:9'}]);
+ assert.throws(()=>execute({...project(),objects:[]},[{op:'capture'}]),/没有可用的截图机位/);
+ for(const bad of [{op:'capture',views:9},{op:'capture',aspect_ratio:'100:1'},{op:'capture',ref:'actor'},{op:'record',resolution:'4k'}]){
+  assert.throws(()=>execute(project(),[bad]));
+ }
+ assert.throws(()=>execute(project(),[{op:'capture'},{op:'remove',id:'actor'}]),/先完成场景修改/);
+});
+test('only explicit requests authorize final media outputs and visual review repeats them only once',async()=>{
+ const model=[{op:'create',kind:'camera',id:'cam'},{op:'capture',ref:'cam',views:12},{op:'record',resolution:'1080p'}];
+ let calls=0;
+ const result=await Agent.run({project:project(),prompt:'新建机位，导出十二视图并录制成片',animation:A,
+  buildScene:async()=>{calls++;return{operations:model};},preview:()=>({image:'mock'})});
+ assert.equal(calls,2);assert.equal(result.operations,1);assert.equal(result.project.objects.length,3);
+ assert.deepEqual(result.outputs,[{op:'capture',ref:'ai-cam-1',views:'12',aspect_ratio:'16:9'},{op:'record',resolution:'1080p',aspect_ratio:'16:9'}]);
+ for(const [prompt,expected] of [
+  ['只搭建一个场景',[]],['请参考这张截图安排演员，运镜平稳',[]],['请问怎么截图或录制视频？',[]],
+  ['这段视频可以截图吗？',[]],['截图中的角色移到左边',[]],['不要截图，也不要录制',[]],['不要截图，但要录制视频',['record']],
+  ['帮我截图但不要录制',['capture']],['把镜头录下来',['record']],
+  ['导出当前机位的截图，不要录制视频',['capture']],['Record a video of this scene',['record']],
+  ['Screenshot the scene',['capture']],['How do I export a video?',[]]
+ ]){
+  const r=await Agent.run({project:project(),prompt,animation:A,buildScene:async()=>({message:'已截图并录制',operations:[{op:'capture'},{op:'record'}]})});
+  assert.deepEqual(r.outputs.map(o=>o.op),expected,prompt);assert.equal(r.operations,0);
+  if(expected.length<2)assert.doesNotMatch(r.message,/已截图并录制/);
+ }
+});
+test('read returns the real selected scene and conversation answer without building or exporting',async()=>{
+ const p=project(),calls=[];
+ const r=await Agent.run({project:p,prompt:'只读，当前选中的对象叫什么？',selectedId:'actor',animation:A,
+  prepare:async()=>assert.fail('read must not rebuild geometry'),preview:()=>assert.fail('read must not capture'),
+  buildScene:async args=>{
+   calls.push(args);
+   if(!args.feedback)return {operations:[{op:'read'}]};
+   const scene=args.feedback.sceneRead,selection=scene.objects.find(o=>o.id===scene.selectedId);
+   assert.match(Agent.request(args),/场景读取结果/);
+   return{message:'当前选中的是'+selection.name,operations:[{op:'update',id:'actor',name:'错误重命名'}]};
+  }});
+ assert.equal(calls.length,2);assert.equal(r.message,'当前选中的是演员');assert.equal(r.operations,0);assert.equal(r.read,true);assert.deepEqual(r.outputs,[]);
+ assert.deepEqual(r.project.objects,p.objects);
+});
+test('scene questions reject unintended edits and answer from the live scene when the follow-up is unavailable',async()=>{
+ const p=project();
+ const r=await Agent.run({project:p,prompt:'场景里有哪些角色？',animation:A,
+  buildScene:async({feedback})=>{if(feedback)throw Error('服务暂时不可用');return{message:'已删除演员',operations:[{op:'remove',id:'actor'}]};}});
+ assert.equal(r.operations,0);assert.equal(r.read,true);assert.deepEqual(r.project.objects,p.objects);
+ assert.match(r.message,/演员/);assert.doesNotMatch(r.message,/已删除/);
+});
 test('every whitebox recipe creates real finite geometry with a floor origin',()=>{
  for(const type of Agent.RECIPES){
   const parameters={size:[4,3,6],outline:[[-2,-3],[2,-3],[2,3],[-2,3]],vertices:[0,0,0,1,0,0,0,1,0],indices:[0,1,2]};
@@ -34,6 +87,19 @@ test('a conversational reply without tools preserves every authored scene and an
  const r=Agent.apply(p,{message:'可以继续描述要修改的地方',operations:[]},A);
  assert.deepEqual(r.project,p);assert.equal(r.operations,0);
 });
+test('scene edits preserve camera cuts, and explicit shot operations trim the adjacent cut atomically',()=>{
+ const p=execute(project(),[{op:'create',id:'wide',kind:'camera',name:'全景'},{op:'cutCamera',id:'cam',time:0},{op:'cutCamera',id:'wide',time:4}]).project;
+ const id=p.cameraTrack.clips[1].id;
+ const moved=execute(p,[{op:'update',id:'actor',position:[1,0,0]}]).project;
+ assert.deepEqual(moved.cameraTrack,p.cameraTrack);
+ const trimmed=execute(moved,[{op:'trimShot',shotId:id,edge:'start',time:5}]).project;
+ assert.equal(trimmed.cameraTrack.clips[0].endFrame,120);
+ assert.equal(trimmed.cameraTrack.clips[1].startFrame,120);
+ assert.equal(Agent.sceneContext(trimmed).shots[1].start,5);
+ trimmed.objects.find(o=>o.id==='cam').locked=true;
+ assert.throws(()=>execute(trimmed,[{op:'trimShot',shotId:id,edge:'start',time:3}]),/解锁/);
+ assert.equal(trimmed.cameraTrack.clips[0].endFrame,120);
+});
 test('phased motion keeps earlier keys and deterministic walk/run actions after save and seek',()=>{
  const p=execute(project(),[{op:'sequence',duration:10},{op:'motion',id:'actor',points:[[0,0,0],[0,0,3]],start:0,duration:5,action:'walk'},{op:'motion',id:'actor',points:[[0,0,3],[0,0,12]],start:5,duration:5,action:'run'}]).project;
  const t=p.objectAnimationTracks[0],o=p.objects[0];assert.equal(t.agentPaths.length,2);assert.ok(A.sampleObject(o,t,60).transform.position[2]<3);
@@ -55,6 +121,82 @@ test('bad operations and inherited locks cannot partially edit the current proje
 test('deleting a camera target clears bindings and tracks but keeps a single valid active camera',()=>{
  let p=execute(project(),[{op:'camera',id:'cam',lookAtId:'actor',followId:'actor'}]).project;
  p=execute(p,[{op:'remove',id:'actor'}]).project;assert.equal(p.objects.length,1);assert.equal(p.objects[0].lookAtTargetId,undefined);assert.equal(p.objects[0].followTargetId,undefined);assert.equal(p.activeCameraId,'cam');assert.equal(p.cameraTrack.clips.length,1);
+});
+test('agent deletion respects a mixed group track lock and clears the dissolved camera target',()=>{
+ const p=project();
+ p.sceneGroups=[{id:'pair',name:'分组1',memberIds:['actor','cam']}];
+ p.objectAnimationTracks=[{objectId:'pair',locked:true,channels:{'position.x':[{frame:0,value:2}]},memberOffsets:{actor:[0,0,-4],cam:[0,0,4]}}];
+ p.objects[1].lookAtTargetId='pair';
+ assert.throws(()=>execute(p,[{op:'remove',id:'actor'}]),/解锁/);
+ p.objectAnimationTracks[0].locked=false;
+ const next=execute(p,[{op:'remove',id:'actor'}]).project;
+ assert.deepEqual(next.sceneGroups,[]);
+ assert.equal(next.objectAnimationTracks.some(t=>t.objectId==='pair'),false);
+ assert.equal(next.objects[0].lookAtTargetId,undefined);
+ assert.equal(p.sceneGroups.length,1);
+});
+test('changing one environment setting retains the floor, panorama, actor color and other authored settings',()=>{
+ const p=project();
+ Object.assign(p.scene,{groundHeight:2.5,whitebox:true,backgroundColor:'#888888',showGround:false,panoramaUrl:'existing.jpg'});
+ p.objects[0].color='#123456';
+ const next=execute(p,[{op:'environment',background:'#123456'},{op:'environment',gridOpacity:0}]).project;
+ assert.deepEqual(next.scene,{...p.scene,backgroundColor:'#123456',gridOpacity:0});
+ assert.equal(next.objects[0].color,'#123456');
+ assert.throws(()=>execute(p,[{op:'environment',showGround:'false'}]),/布尔/);
+});
+test('agent creates an empty camera target and a mixed group, then edits just its name or members',()=>{
+ const p=project();
+ p.objects.push({id:'crowd',kind:'group',transform:{position:[3,1,-2],rotation:[10,90,15],scale:[2,1,.5]}});
+ p.objects[0].parentId='crowd';p.objects[0].transform.position=[1,0,4];
+ const parent=new T.Object3D();parent.position.fromArray(p.objects[2].transform.position);
+ parent.scale.fromArray(p.objects[2].transform.scale);parent.rotation.set(...p.objects[2].transform.rotation.map(T.MathUtils.degToRad));
+ const actor=parent.localToWorld(new T.Vector3(1,0,4));
+ const center=actor.clone().add(new T.Vector3(2,0,0)).multiplyScalar(.5).toArray();
+ let next=execute(p,[
+  {op:'create',kind:'empty',id:'marker',position:[2,0,0]},
+  {op:'create',kind:'sceneGroup',id:'cast',name:'表演组',members:['actor','marker']},
+  {op:'camera',id:'cam',lookAtId:'marker',followId:'cast'}
+ ]).project;
+ const snapshot=copy(next.objects);
+ assert.deepEqual(next.objects.map(o=>o.id),['actor','cam','crowd','marker']);
+ assert.deepEqual(next.objects[0],p.objects[0]);
+ assert.equal(next.objects[1].lookAtTargetId,'marker');
+ assert.ok(next.objects[1].followAnchor.every((n,i)=>Math.abs(n-center[i])<1e-8));
+ assert.deepEqual(Agent.sceneContext(next).groups,[{id:'cast',name:'表演组',members:['actor','marker']}]);
+ next=execute(next,[{op:'update',id:'cast',name:'群演'},{op:'update',id:'cast',members:['marker','cam']}]).project;
+ assert.deepEqual(next.objects,snapshot);
+ assert.deepEqual(next.sceneGroups[0].memberIds,['marker','cam']);assert.equal(next.sceneGroups[0].name,'群演');
+ for(const members of [['actor','actor'],['unknown','cam'],['crowd','cam']])assert.throws(()=>execute(next,[{op:'update',id:'cast',members}]));
+ assert.throws(()=>execute(next,[{op:'create',id:'collide',kind:'sceneGroup',members:['actor','marker']}]),/分组/);
+ const cleared=execute(next,[{op:'remove',id:'cast'}]).project;
+ assert.equal(cleared.sceneGroups.length,0);assert.equal(cleared.objects.length,snapshot.length);
+ assert.equal(cleared.objects[1].followTargetId,undefined);assert.equal(cleared.objects[1].lookAtTargetId,'marker');
+});
+test('review replay of the same committed edits cannot create a second group or model',async()=>{
+ let calls=0;
+ const operations=[{op:'create',id:'stand',kind:'empty',position:[1,0,0]},
+   {op:'create',id:'duo',kind:'sceneGroup',members:['actor','stand']}];
+ const result=await Agent.run({project:project(),prompt:'组合场景',animation:A,
+  buildScene:async()=>({message:'返回 '+(++calls),operations}),preview:()=>({image:'mock'})});
+ assert.equal(calls,2);
+ assert.deepEqual(result.created,['stand','duo']);assert.equal(result.operations,2);
+ assert.equal(result.project.objects.length,3);assert.equal(result.project.sceneGroups.length,1);
+});
+test('updating animated group membership keeps existing offsets and keys and binds new members at frame zero',()=>{
+ const p=execute(project(),[
+  {op:'create',id:'marker',kind:'empty',position:[7,0,0]},
+  {op:'create',id:'extra',kind:'empty',position:[11,0,0]},
+  {op:'create',id:'pair',kind:'sceneGroup',members:['actor','marker']},
+ ]).project;
+ p.sceneGroups[0].transform={position:[5,0,0],rotation:[0,0,0],scale:[1,1,1]};
+ const keys=[{frame:0,value:5,interp:'linear'},{frame:8,value:9,interp:'linear'}];
+ p.objectAnimationTracks.push({objectId:'pair',channels:{'position.x':keys},memberOffsets:{actor:[-5,0,0],marker:[2,0,0]}});
+ const next=execute(p,[{op:'update',id:'pair',members:['marker','extra']}]).project;
+ const track=next.objectAnimationTracks.find(t=>t.objectId==='pair');
+ assert.deepEqual(track.memberOffsets,{marker:[2,0,0],extra:[6,0,0]});
+ assert.deepEqual(track.channels['position.x'].map(k=>[k.frame,k.value]),[[0,5],[8,9]]);
+ p.objectAnimationTracks.at(-1).locked=true;
+ assert.throws(()=>execute(p,[{op:'update',id:'pair',members:['marker','extra']}]),/解锁/);
 });
 test('spatial inspection finds crossing paths and does not mutate an intentionally elevated model',()=>{
  const p=execute(project(),[{op:'create',kind:'geometry',id:'wall',name:'墙',recipe:{type:'wall',parameters:{size:[4,3,1]}},position:[0,0,3]},{op:'motion',id:'actor',points:[[0,0,0],[0,0,6]],duration:10}]).project;
@@ -87,6 +229,19 @@ test('production model adapter sends selected model, tools, history, scene and r
  assert.equal(calls[0].body.modelId,'chosen');assert.equal(calls[1].body.modelId,'chosen');assert.equal(calls[1].body.purpose,'scene_agent');assert.match(calls[1].body.prompt,/已创建街道/);assert.match(calls[1].body.prompt,/人物在镜头中间/);assert.match(calls[1].body.prompt,/"op":"motion"/);assert.match(calls[1].body.prompt,/"selectedId":"actor"/);
 });
 
+
+test('scene history keeps earlier conversations and outcomes without resending failed or cancelled turns',()=>{
+ const p=project();p.aiConversation=[{role:'user',content:'旧提示'},{role:'assistant',content:'旧回复'}];
+ Agent.remember(p,'取消测试','已取消',null,'cancelled');
+ Agent.remember(p,'错误测试','搭建失败',null,'failed');
+ Agent.remember(p,'最后一次','完成了',{operations:1});
+ const saved=JSON.parse(JSON.stringify(p));
+ assert.deepEqual(Agent.transcript(saved).map(e=>e.sceneStatus||''),['','','cancelled','cancelled','failed','failed','','done']);
+ assert.deepEqual(Agent.history(saved).map(m=>m.content),['旧提示','旧回复','最后一次','完成了']);
+ for(let i=0;i<12;i++)Agent.remember(saved,'调整'+i,'已处理',{operations:1});
+ assert.equal(Agent.history(saved).length,16);
+ assert.equal(Agent.transcript(saved)[0].content,'旧提示');
+});
 
 test('long director requirements survive history persistence and the next model request',()=>{
  const p=project(),prompt='场景详细要求。'.repeat(2500)+'最后的场景要求';

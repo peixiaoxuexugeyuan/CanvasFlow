@@ -6,7 +6,7 @@ const source = fs.readFileSync('director.js','utf8');
 test('canvas panorama upload adapter returns only a persisted media URL',async()=>{
   const app=fs.readFileSync('app.js','utf8'),start=app.indexOf('    window.CanvasFlowDirectorUploadPanorama =');
   const scope={window:{},uploadMediaFile:async()=>({url:'/media/saved.png'})};
-  vm.runInNewContext(app.slice(start,app.indexOf('    window.CanvasFlowDirectorExport =',start)),scope);
+  vm.runInNewContext(app.slice(start,app.indexOf('    window.CanvasFlowDirectorPanoramaModel =',start)),scope);
   assert.equal(await scope.window.CanvasFlowDirectorUploadPanorama({}),'/media/saved.png');
   scope.uploadMediaFile=async()=>null;
   await assert.rejects(scope.window.CanvasFlowDirectorUploadPanorama({}),/保存失败/);

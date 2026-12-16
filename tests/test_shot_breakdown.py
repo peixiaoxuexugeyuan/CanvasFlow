@@ -91,6 +91,18 @@ class ShotBreakdownTests(unittest.TestCase):
             self.assertEqual(sum(frame['key_frame'] for frame in json.loads(flags)['frames']), 1)
             duration, has_audio = shots.probe(clip, root)
             self.assertEqual((duration, has_audio), (2, False))
+            cuts = shots.detect_scene_cuts(clip, root, duration)
+            self.assertEqual(cuts, [1.0])
+            self.assertEqual(shots.detect_scene_cuts(clip, root, 1.5, start=.25), [.75])
+            visual = [{'key': 'storyboard', 'items': [
+                {'start': 0, 'end': 1.2, 'text': '红'},
+                {'start': 1.2, 'end': 2, 'text': '蓝'},
+            ]}]
+            shots.align_visual_boundaries(visual, cuts)
+            self.assertEqual([(row['start'], row['end']) for row in visual[0]['items']], [(0, 1), (1, 2)])
+            text = shots.instruction(['storyboard'], duration, True, frame_times=[.7, 1.2], scene_cuts=cuts)
+            self.assertIn('1.000', text)
+            self.assertNotIn('文件没有音轨', text)
             times = (.25, .99, 1.01, 1.99)
             rows = [{'start': t - .005, 'end': t + .005, 'text': str(t)} for t in times]
             groups = [{'key': 'storyboard', 'items': rows}, {'key': 'musicRef', 'items': []}]

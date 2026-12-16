@@ -63,24 +63,20 @@ def service_handler(host, user, workspace, preferred_model=None):
             if error:raise ValueError(error)
             return {'text':result}
         if verb=='image':
-            if len(payload.get('files',[]))>18:raise ValueError('参考文件过多')
             result,error=host['agent_billed_call'](user,entry,prompt,lambda trace:image_request(
                 host,entry,prompt,args,payload.get('files',[]),trace))
             if error:raise ValueError(error)
             return media_result(result)
         if verb in ('tts','music','sfx','video'):
             if verb=='video':
-                source_videos=[]
-                if args.get('video'):
-                    videos=[f for f in payload.get('files',[]) if f.get('role')=='video']
-                    if len(videos)!=1:raise ValueError('需要读取一个本地参考视频')
-                    source_videos=[upload_video_reference(host,entry,videos[0])]
+                videos = [f for f in payload.get('files', []) if f.get('role') == 'video']
+                if args.get('video') and not videos:
+                    raise ValueError('未读取到本地参考视频')
+                source_videos = [upload_video_reference(host, entry, video) for video in videos]
                 image_files=[f for f in payload.get('files',[]) if f.get('role') not in ('audio','voice','video')]
-                if len(image_files)>2: raise ValueError('当前 CanvasFlow 视频接口最多接受两张参考图')
                 refs=['data:'+(f.get('mime') or mimetypes.guess_type(f['path'])[0] or 'image/png')+';base64,'+f['base64'] for f in image_files]
                 audios=['data:'+(f.get('mime') or mimetypes.guess_type(f['path'])[0] or 'audio/mpeg')+';base64,'+f['base64'] for f in payload.get('files',[]) if f.get('role') in ('audio','voice')]
-                if len(audios)>1: raise ValueError('当前视频接口仅支持一段参考音频，请选择 audio 或 voice 之一')
-                mode='video2video' if source_videos else 'mixed2video' if audios and refs else 'audio2video' if audios else 'frames2video' if args.get('last-frame') else 'image2video' if args.get('input-reference') else 'singleImage2video' if refs else 'text2video'
+                mode='video2video' if source_videos else 'mixed2video' if audios and refs else 'audio2video' if audios else 'frames2video' if args.get('last-frame') else 'image2video' if len(refs)>1 or args.get('input-reference') else 'singleImage2video' if refs else 'text2video'
                 incoming={'prompt':prompt,'generationSettings':{'modelId':wanted,'duration':args.get('duration') or args.get('dur') or 4,
                     'aspectRatio':args.get('aspect-ratio') or args.get('ratio') or '16:9','referenceMode':mode,
                     **({'resolution':args['resolution']} if args.get('resolution') else {}),

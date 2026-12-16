@@ -20,7 +20,7 @@ function fixture() {
     pollGenerationJob: async () => ({ image: 'image', imageUrl: '/media/file.png', jobId: 'job' }),
     nodeHasUsableImage: () => false, audioNodeTrack: () => null,
     applyGeneratedImage: (...args) => applied.push(args), applyGeneratedAudio: (...args) => applied.push(args),
-    saveProject: () => saved.push(true), showToast() {},
+    saveProject: () => saved.push(true), showToast() {}, syncPromptSendState() {},
   };
   vm.createContext(scope);
   load(scope, ['generationContext', 'generationContextActive', 'prepareGenerationSubmission', 'bindGenerationJob', 'resumeGenerationJobs']);

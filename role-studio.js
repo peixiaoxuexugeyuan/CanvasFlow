@@ -51,7 +51,6 @@
       } else if(cached.base!==currentBase) cached=null;
     } else cached=null;
     let submission=cached?.submission;
-    const maxOutfits=16;
     const uploadedOutfits=new Map();
     const initial = {name:official ? `${role.name.slice(0,35)} - 副本` : role.name,
       controls:{...role.styling?.controls},outfitUrls:role.styling?.outfitUrls ?? (role.styling?.outfitUrl ? [role.styling.outfitUrl] : [])};
@@ -394,9 +393,9 @@
         return `<section class="rs-field"><strong>${esc(f.displayLabel||f.label)}</strong>${note}<div class="${cls}" role="group" aria-label="${label}">${choicesHtml}${custom}</div></section>`;
       });
       if(mode.id==='outfit' && tab.id==='ai') {
-        const refs=wardrobeUrls(), full=refs.length >= maxOutfits;
+        const refs=wardrobeUrls();
         const thumbs=refs.map((url,i)=>`<div class="rs-outfit-item"><img class="rs-outfit-thumb" src="${esc(url)}" alt="服装参考图 ${i+1}"><span>${i+1}</span><button type="button" data-action="remove-outfit" data-index="${i}" aria-label="移除第 ${i+1} 张参考图" title="移除参考图">×</button></div>`).join('');
-        const reference = `<section class="rs-field"><strong>造型参考图</strong><div class="rs-outfit-list">${thumbs}</div><div class="rs-reference-actions"><button type="button" data-action="upload-outfit" ${full?'disabled':''}>本地上传</button><button type="button" data-action="pick-history" ${full?'disabled':''}>生成历史</button><button type="button" data-action="pick-reference" ${full?'disabled':''}>画布与素材库</button></div><input hidden multiple class="rs-upload" type="file" accept="image/png,image/jpeg,image/webp" aria-label="上传参考图"></section>`;
+        const reference = `<section class="rs-field"><strong>造型参考图</strong><div class="rs-outfit-list">${thumbs}</div><div class="rs-reference-actions"><button type="button" data-action="upload-outfit">本地上传</button><button type="button" data-action="pick-history">生成历史</button><button type="button" data-action="pick-reference">画布与素材库</button></div><input hidden multiple class="rs-upload" type="file" accept="image/png,image/jpeg,image/webp" aria-label="上传参考图"></section>`;
         parts.splice(visible.findIndex(f => f.id === 'stylingSkill'), 0, reference);
       }
       if(mode.id==='features') {
@@ -439,7 +438,6 @@
     }
     function appendOutfit(url) {
       if (!url || wardrobeUrls().includes(url)) return;
-      if (wardrobeUrls().length >= maxOutfits) throw Error('最多可添加 '+maxOutfits+' 张造型参考图。');
       draft.outfitUrls=[...wardrobeUrls(),url];
       delete draft.outfitUrl;
       commit(); renderFields(); preview();
@@ -459,7 +457,6 @@
           const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer()))).join('.');
           let url=uploadedOutfits.get(hash);
           if (!url) {
-            if (wardrobeUrls().length>=maxOutfits) throw Error('最多可添加 '+maxOutfits+' 张造型参考图。');
             url=await upload(file);
             uploadedOutfits.set(hash,url);
           }
@@ -780,7 +777,7 @@
         case 'pick-history':case 'pick-reference':
           if (!pickReference) return $('.rs-upload')?.click();
           return work(async () => {
-            await pickReference(b.dataset.action==='pick-history'?'history':'canvas',maxOutfits-wardrobeUrls().length,appendOutfit);
+            await pickReference(b.dataset.action==='pick-history'?'history':'canvas',Infinity,appendOutfit);
             status.textContent = '';
           }).finally(() => action(b.dataset.action)?.focus({preventScroll:true}));
         case 'remove-outfit':
@@ -860,9 +857,7 @@
       try {
         const [list]=await Promise.all([renderer.models(), initialLoad && refreshPrompts?.()]);
         if(!dialog.isConnected)return;
-        const needsIdentity=(role.images||[]).some(Boolean)||(role.styling?.sourceImages||[]).some(Boolean);
-        models=needsIdentity?list.filter(m=>m.maxReferences!==0):list;
-        if(list.length&&!models.length)placeholder='暂无支持参考图的模型';
+        models=list;
       } catch {
         if(!dialog.isConnected)return;
         models=[];failed=true;placeholder='图片模型加载失败';

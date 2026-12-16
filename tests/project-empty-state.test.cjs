@@ -13,7 +13,7 @@ function context(names, extra={}) {
   const notices=[],views=[],calls=[];
   const state={projectId:'only',lastOpenedProjectId:'only',projectLoadPending:false,projectName:'Only',projectRevision:1,saveTimer:null,workspaceProjectCount:1};
   let cached={projectId:'only'};
-  const scope={state,notices,views,calls,navigationEpoch:0,clearTimeout,URL,location:{href:'http://127.0.0.1:5173/?project=only'},history:{replaceState:(_a,_b,url)=>calls.push(['url',url])},window:{history:{}},
+  const scope={state,notices,views,calls,closeGridSplitPopover(){},stage:{querySelectorAll:()=>[]},navigationEpoch:0,clearTimeout,URL,location:{href:'http://127.0.0.1:5173/?project=only'},history:{replaceState:(_a,_b,url)=>calls.push(['url',url])},window:{history:{}},
     $:()=>null,$$:()=>[],workspaceHeader:()=>({'X-Workspace-Id':'test-workspace'}),showToast:message=>notices.push(message),openView:view=>views.push(view),stopJobPolling:()=>calls.push(['stop']),
     projectSaveQueue:{discard:id=>calls.push(['discard',id])},safeStorage:{get:()=>cached,set:value=>{cached=value;}},promptInput:{value:'old'},
     resetCanvasNodes:()=>calls.push(['reset']),resetHistoryBaseline:()=>{},renderDockRefs:()=>{},syncInspectorToNode:()=>{},
@@ -93,7 +93,7 @@ function workflowContext(){
     agentState:{running:false,pendingAsk:null},agentEls:{input:{value:''}},
     agentLeaveFilm:()=>{},agentAutoGrow:()=>{},agentRenderHighlight:()=>{},
     agentStartNewConversation:()=>{},agentToggle:()=>{},
-    agentPrepareSkillTokens:async()=>{},
+    agentPrepareSkillTokens:async()=>[],
   });
   env.newProject=async()=>{env.calls.push('create');env.state.projectId='workflow';env.state.canvasEpoch=1;env.navigationEpoch++;return 'workflow';};
   env.saveProject=async()=>{assert.equal(env.state.draftPersistenceRequested,true);env.calls.push('save');return true;};
@@ -312,4 +312,59 @@ test('offline save reports storage failure, retains the draft, and can persist i
   assert.equal(env.state.projectIsDraft,false);
   assert.equal(env.findLocalProject('draft-uuid').nodes[0].copy,'hello');
   assert.match(labels.saveStatus.textContent,/已保存到本机/);
+});
+
+test('unchanged online saves do not overwrite another window; preview edits and missing caches are persisted',async()=>{
+  const {env,nodes}=draftSavingContext(async()=>({project:{revision:2}}));
+  env.state.projectIsDraft=false;
+  const cache=new Map([['canvasflow-projects','[]']]);
+  const writes=[];
+  let failCurrent=false;
+  env.localStorage={getItem:k=>cache.get(k)??null,setItem:(k,v)=>{
+    if(failCurrent && k==='canvasflow-project')throw Error('quota');
+    writes.push(k);cache.set(k,v);
+  }};
+  vm.runInContext(source.slice(source.indexOf('    const safeStorage'),source.indexOf('    const sidebarStorage'))
+    + ['readLocalProjects','writeLocalProject','findLocalProject'].map(name=>functions.get(name)).join('\n'),env);
+  await env.saveProject();
+  assert.equal(writes.length,2);
+  await env.saveProject();
+  assert.equal(writes.length,2);
+  nodes[0].previewData='new preview';
+  await env.saveProject();
+  assert.equal(env.findLocalProject('draft-uuid').nodes[0].previewData,'new preview');
+  cache.delete('canvasflow-project');
+  await env.saveProject();
+  assert.equal(JSON.parse(cache.get('canvasflow-project')).nodes[0].previewData,'new preview');
+  cache.delete('canvasflow-projects');
+  env.localProjectSeed=()=>[];
+  await env.saveProject();
+  assert.equal(env.findLocalProject('draft-uuid').nodes[0].previewData,'new preview');
+  failCurrent=true;
+  nodes[0].previewData='retry me';
+  await env.saveProject();
+  failCurrent=false;
+  await env.saveProject();
+  assert.equal(JSON.parse(cache.get('canvasflow-project')).nodes[0].previewData,'retry me');
+  const other=JSON.parse(cache.get('canvasflow-projects'));
+  other[0].nodes[0].copy='newer';other.push({id:'other'});
+  cache.set('canvasflow-projects',JSON.stringify(other));
+  cache.set('canvasflow-project',JSON.stringify(other[0]));
+  await env.saveProject();
+  assert.equal(env.findLocalProject('draft-uuid').nodes[0].copy,'newer');
+  assert.equal(JSON.parse(cache.get('canvasflow-project')).nodes[0].copy,'newer');
+  // The other window has only one surviving mirror. Do not seed it with this window's stale edit.
+  cache.delete('canvasflow-project');
+  await env.saveProject();
+  assert.equal(env.findLocalProject('draft-uuid').nodes[0].copy,'newer');
+  assert.equal(JSON.parse(cache.get('canvasflow-project')).nodes[0].copy,'newer');
+  cache.delete('canvasflow-projects');
+  await env.saveProject();
+  assert.equal(JSON.parse(cache.get('canvasflow-project')).nodes[0].copy,'newer');
+  assert.equal(env.findLocalProject('draft-uuid').nodes[0].copy,'newer');
+  cache.set('canvasflow-projects',JSON.stringify(other));
+  nodes[0].copy='new edit';
+  await env.saveProject();
+  assert.equal(env.findLocalProject('draft-uuid').nodes[0].copy,'new edit');
+  assert.equal(env.findLocalProject('other').id,'other');
 });

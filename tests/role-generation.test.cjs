@@ -56,7 +56,7 @@ test('role image generation uses chosen model, uploaded clothing and official im
   const [registered] = await api.models();
   assert.equal(registered.id, model.id);
   assert.equal(registered.isDefault, true);
-  assert.equal(registered.maxReferences, 4);
+  assert.equal(registered.maxReferences, null);
   const progress = [];
   const result = await api.generate({modelId:model.id, prompt:'蓝色衣服', slot:1, preview:'half',
     referenceImages:['/media/outfit.png', 'role-library/web/001-1.jpg', 'file:///C:/old/_legacy_roles/web/002-1.jpg', image],
@@ -114,12 +114,12 @@ test('each role asset uses its own composition and the existing setting sheet pr
   }
 });
 
-test('role generation rejects incompatible model reference count before preparing images or submitting', async () => {
+test('role generation preserves images even when the local catalog advertises zero references', async () => {
   const f = fixture();
   f.model.imageReferences.max = 0;
-  await assert.rejects(f.api.generate({modelId:f.model.id, prompt:'肖像', referenceImages:['role-library/web/001-1.jpg']}), /最多支持 0/);
-  assert.equal(f.reads.length, 0);
-  assert.equal(f.requests.filter(r => r.body).length, 0);
+  await f.api.generate({modelId:f.model.id, prompt:'肖像', referenceImages:['role-library/web/001-1.jpg']});
+  assert.equal(f.reads.length, 1);
+  assert.equal(f.requests.find(r=>r.body).body.referenceImages.length,1);
 });
 
 test('closed editor and failed supplier jobs never apply or automatically resubmit an image', async () => {
@@ -286,25 +286,26 @@ test('full asset generation resumes following failure using current identity and
   setFailure(3);
   await assert.rejects(renderer.generateAssets(input), /fixture paused/);
   assert.equal(calls.length, 3);
-  assert.deepEqual(calls[1].referenceImages, [full, '/media/original-face.png', input.outfitUrl]);
-  assert.deepEqual(calls[2].referenceImages, ['/media/rendered-2.png', full, input.outfitUrl]);
-  assert.match(calls[2].prompt, /记者[\s\S]*蓝发[\s\S]*参考图 3 仅用于服装/);
+  assert.deepEqual(calls[1].referenceImages, [full, '/media/original-face.png', '/media/original-body.png',input.outfitUrl]);
+  assert.deepEqual(calls[2].referenceImages.slice(0,2), ['/media/rendered-2.png', full]);
+  assert.equal(calls[2].referenceImages.at(-1), input.outfitUrl);
+  assert.match(calls[2].prompt, new RegExp('记者[\\s\\S]*蓝发[\\s\\S]*参考图 '+calls[2].referenceImages.length+' 仅用于服装'));
   setFailure(0);
   const assets = Array.from(await renderer.generateAssets(input));
   assert.deepEqual(assets, [full,'/media/rendered-2.png','/media/rendered-4.png','/media/rendered-5.png']);
-  assert.deepEqual(calls[4].referenceImages, [full,assets[1],input.outfitUrl]);
+  assert.deepEqual(calls[4].referenceImages.slice(0,2), [full,assets[1]]);
+  assert.equal(calls[4].referenceImages.at(-1),input.outfitUrl);
   assert.deepEqual(Array.from(await renderer.generateAssets(input)), assets);
   assert.equal(calls.length, 5);
   assert.ok(progress.some(p => p.total === 2 && p.completed === 2));
 });
 
-test('zero-reference models require a text-only character and cannot discard image identity or wardrobe', async () => {
+test('preserve source and wardrobe when a stale model catalog advertises zero references', async () => {
   const {renderer, calls, input, model} = rendererFixture();
   model.imageReferences.max = 0;
-  await assert.rejects(renderer.generateView({...input, slot:1}), /服装参考图/);
-  assert.equal(calls.length, 0);
-  await assert.rejects(renderer.generateView({...input, slot:1, outfitUrl:''}),/身份参考图/);
-  assert.equal(calls.length,0);
+  await renderer.generateView({...input, slot:1});
+  assert.ok(calls[0].referenceImages.includes(input.outfitUrl));
+  assert.ok(calls[0].referenceImages.includes('/media/original-face.png'));
   const empty=rendererFixture({name:'林遥',value:'记者',images:[]});
   empty.model.imageReferences.max=0;
   await empty.renderer.generateView({...empty.input,slot:1,outfitUrl:''});
@@ -332,44 +333,45 @@ test('slot-specific edited portraits survive view switches and partial failures 
   assert.equal(renderer.persistence(input.controls,input.outfitUrl).renderModelId,input.modelId);
 });
 
-test('one available reference carries original identity together with edited appearance',async()=>{
+test('edited appearance and original identity are both submitted',async()=>{
   const {renderer,input,model,calls}=rendererFixture();
   model.imageReferences.max=1;
   await renderer.generateView({...input,slot:1,outfitUrl:'',previewFor:()=>({url:'/media/face-with-edits.jpg',label:'脸部造型'})});
-  assert.deepEqual(calls[0].referenceImages,['/media/face-with-edits.jpg']);
-  assert.match(calls[0].prompt,/保持角色身份并还原脸部造型/);
+  assert.deepEqual(calls[0].referenceImages,['/media/original-face.png','/media/original-body.png','/media/face-with-edits.jpg']);
+  assert.match(calls[0].prompt,/用于还原脸部造型/);
 });
 
 test('a single-reference model cannot silently replace the original character with an outfit photo', async () => {
   const {renderer, calls, input, model} = rendererFixture();
   model.imageReferences.max = 1;
-  await assert.rejects(renderer.generateAssets(input), /至少两张参考图/);
-  assert.equal(calls.length, 0);
+  await renderer.generateAssets(input);
+  assert.ok(calls[0].referenceImages.includes(input.outfitUrl));
+  assert.ok(calls[0].referenceImages.includes('/media/original-body.png'));
 });
 
-test('style card images respect identity and outfit priority and describe overflow by name', async () => {
+test('style card images keep identity, wardrobe and all named visual references', async () => {
   const {renderer, calls, input, model, progress} = rendererFixture();
   model.imageReferences.max = 3;
   const mark = {label:'定位后的雀斑', url:'/media/composited-mark.png'};
   const hair = {label:'卷发造型', url:'/media/curly-hair.jpg'};
   const result = await renderer.generateView({...input,slot:1,visualReferences:[mark,hair]});
-  assert.deepEqual(calls[0].referenceImages,['/media/original-face.png',input.outfitUrl,mark.url]);
-  assert.match(calls[0].prompt,/参考图 3 用于还原定位后的雀斑/);
-  assert.match(calls[0].prompt,/按文字设定绘制：卷发造型/);
-  assert.ok(progress.some(event=>event.omittedReferences?.includes(hair.label)));
+  assert.deepEqual(calls[0].referenceImages,['/media/original-face.png','/media/original-body.png',input.outfitUrl,mark.url,hair.url]);
+  assert.match(calls[0].prompt,/参考图 4 用于还原定位后的雀斑/);
+  assert.match(calls[0].prompt,/参考图 5 用于还原卷发造型/);
+  assert.ok(!progress.some(event=>event.omittedReferences?.includes(hair.label)));
   const assets = await renderer.generateAssets({...input,visualReferences:[hair]});
   assert.equal(assets.length,4);
   assert.notEqual(assets[1],result);
   assert.equal(calls.length,5);
-  assert.deepEqual(calls[1].referenceImages,['/media/original-body.png',input.outfitUrl,hair.url]);
+  assert.deepEqual(calls[1].referenceImages.slice(-2),[input.outfitUrl,hair.url]);
 });
 
-test('a one-reference model keeps the source identity and preserves card labels as text', async () => {
+test('style references stay attached when the catalog reports a single input', async () => {
   const {renderer, calls, input, model} = rendererFixture();
   model.imageReferences.max = 1;
   await renderer.generateView({...input,slot:1,outfitUrl:'',visualReferences:[{label:'妆色样图',url:'/media/makeup.jpg'}]});
-  assert.deepEqual(calls[0].referenceImages,['/media/original-face.png']);
-  assert.match(calls[0].prompt,/按文字设定绘制：妆色样图/);
+  assert.deepEqual(calls[0].referenceImages,['/media/original-face.png','/media/original-body.png','/media/makeup.jpg']);
+  assert.match(calls[0].prompt,/用于还原妆色样图/);
 });
 
 test('reopening remembers generated slots, underlying identity, and half-preview status', async () => {
@@ -476,9 +478,10 @@ test('full image uses the original full body and downstream assets keep a newly 
   await f.renderer.models();
   const images=Array.from(await f.renderer.generateAssets({...input,previewFor:()=>({url:'/media/edited-original',label:'局部调整'})}));
   assert.equal(images[0],full);
-  assert.deepEqual(f.calls[2].referenceImages,[half]);
-  assert.deepEqual(f.calls[3].referenceImages,[half]);
-  assert.deepEqual(f.calls[4].referenceImages,[full]);
+  assert.equal(f.calls[2].referenceImages[0],half);
+  assert.equal(f.calls[3].referenceImages[0],half);
+  assert.equal(f.calls[4].referenceImages[0],full);
+  assert.ok(f.calls.slice(2).every(call=>call.referenceImages.includes('/media/edited-original')));
 });
 
 test('ordered wardrobe references are included and changing a secondary outfit changes the visual cache', async () => {
@@ -493,8 +496,8 @@ test('ordered wardrobe references are included and changing a secondary outfit c
   assert.equal(f.renderer.persistence(input.controls,outfits).renderBasisKey.length,32);
   const limit=rendererFixture();
   limit.model.imageReferences.max=2;
-  await assert.rejects(limit.renderer.generateView({...input,modelId:limit.model.id}),/减少服装参考图/);
-  assert.equal(limit.calls.length,0);
+  await limit.renderer.generateView({...input,modelId:limit.model.id});
+  assert.deepEqual(limit.calls[0].referenceImages.slice(-2),outfits);
 });
 
 test('recovering a draft with ungenerated changes keeps the last confirmed picture of an initially text-only role', async () => {
@@ -509,8 +512,8 @@ test('recovering a draft with ungenerated changes keeps the last confirmed pictu
   assert.equal(reopened.renderer.remaining(chosen,''),3);
   assert.equal(reopened.renderer.remaining(next,''),4);
   reopened.model.imageReferences.max=0;
-  await assert.rejects(reopened.renderer.generateView({...reopened.input,slot:0,outfitUrl:'',controls:next}),/身份参考图/);
-  assert.equal(reopened.calls.length,0);
+  await reopened.renderer.generateView({...reopened.input,slot:0,outfitUrl:'',controls:next});
+  assert.ok(reopened.calls[0].referenceImages.includes(image));
 });
 
 test('a receipt from a different visual state survives draft restore and reuses the submitted job without enabling the old model', async () => {

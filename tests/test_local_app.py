@@ -408,9 +408,8 @@ class LocalAppTest(unittest.TestCase):
         self.assertEqual(server.image_reference_limits(entry), {'min': 0, 'max': 14})
         self.assertEqual(server.image_reference_limits({**entry, 'model': 'gk-image-2.0'})['max'], 3)
         self.assertEqual(server.image_reference_limits({**entry, 'model': 'tt-image-2.5'})['max'], 16)
-        self.assertEqual(server.image_reference_limits({'imageTransport': 'generation-input-image'})['max'], 1)
-        with self.assertRaisesRegex(ValueError, '参考图数量'):
-            server.image_entry_options(entry, {'referenceImages': ['fixture'] * 15})
+        self.assertIsNone(server.image_reference_limits({'imageTransport': 'generation-input-image'})['max'])
+        server.image_entry_options(entry, {'referenceImages': ['fixture'] * 15})
         for size, quality in [('1024x1536', 'medium'), ('auto', 'auto')]:
             with self.subTest(size=size), patch.object(server, 'request_json_candidates',
                     return_value=({'task_id': 'fixture'}, 'fixture', None)) as upstream:
@@ -428,8 +427,30 @@ class LocalAppTest(unittest.TestCase):
             self.assertEqual(self.api('/api/agent/community-skills', headers={'Origin':'https://untrusted.invalid'})[0], 403)
             self.assertEqual(catalog.call_count, 1)
         with patch.object(server.COMMUNITY_SKILLS, 'detail', side_effect=server.CommunityError('已下架', 404)) as detail:
-            self.assertEqual(self.api('/api/agent/community-skills/community-test')[0], 404)
-            detail.assert_called_once_with('community-test')
+            self.assertEqual(self.api('/api/agent/community-skills/community-test?sessionId=snapshot')[0], 404)
+            detail.assert_called_once_with('community-test', 'snapshot')
+
+    def test_community_credentials_and_account_controls(self):
+        session_path = '/api/agent/community-session'
+        status, signed_out = self.api(session_path)
+        self.assertEqual((status, signed_out), (200, {'account':None, 'sessionId':''}))
+        key, csrf = 'x'*43, 'c'*43
+        remote = {'user':{'id':'one','name':'用户一','email':'private@example.test'},'csrf':csrf}, key
+        payload = dict(email='one@example.test', password='fixture-password', sessionId='')
+        with patch.object(server.COMMUNITY_SKILLS, 'fetch', return_value=remote) as call:
+            self.assertEqual(self.api(session_path+'/login', 'POST', payload, headers={'Origin':'https://untrusted.invalid'})[0], 403)
+            call.assert_not_called()
+            status, logged_in = self.api(session_path+'/login', 'POST', payload)
+            self.assertEqual(status, 200)
+            self.assertEqual(logged_in['account'], {'id':'one','name':'用户一'})
+            self.assertEqual(set(logged_in), {'account','sessionId'})
+            stored = server.COMMUNITY_SESSION_FILE.read_text(encoding='utf-8')
+            self.assertNotIn(payload['password'], stored)
+            if os.name == 'nt':
+                self.assertNotIn(key, stored)
+                self.assertNotIn(csrf, stored)
+            self.assertEqual(self.api(session_path+'/logout', 'POST', {'sessionId':'other'})[0], 409)
+            self.assertEqual(self.api(session_path+'/logout', 'POST', {'sessionId':logged_in['sessionId']})[1], signed_out)
 
     def test_skill_editor_preserves_identity_and_prevents_overwrite(self):
         self.assertEqual(server.agent.session_title_from('更新我的 Skill「Example」\n\nCurrent instructions'), '更新我的 Skill')
@@ -783,7 +804,8 @@ class LocalAppTest(unittest.TestCase):
         allowed = server.ACCOUNT_STORAGE.can_read
         with patch.object(server.ACCOUNT_STORAGE,'can_read',side_effect=lambda media,user:media != foreign['mediaId'] and allowed(media,user)):
             self.assertEqual(save({**style,'outfitUrls':[first['url'],foreign['url']]})[0],400)
-        for urls in [first['url'], [renamed['url']], ['/media/media-'+'a'*32+'.mp3'], ['https://invalid.test/f.png'], [first['url']]*17]:
+        self.assertEqual(save({**style,'outfitUrls':[first['url']]*17})[0],200)
+        for urls in [first['url'], [renamed['url']], ['/media/media-'+'a'*32+'.mp3'], ['https://invalid.test/f.png']]:
             with self.subTest(urls=urls): self.assertGreaterEqual(save({**style,'outfitUrls':urls})[0],400)
         cleared = server._clean_role({**record,'styling':{**style,'outfitUrls':[],'outfitUrl':first['url']}})['styling']
         self.assertNotIn('outfitUrl',cleared)
@@ -1125,7 +1147,7 @@ class LocalAppTest(unittest.TestCase):
                 self.assertIn('海浪',body['prompt'])
 
     def test_music_composer_uses_model_specific_forms_and_lyric_sections(self):
-        entry = {'model':'mureka-8', 'requestProfile':'openai-audio-generation'}
+        entry = {'model':'mureka-8', 'requestProfile':'openai-audio-generation', 'baseUrl':'https://fixture.invalid/v1', 'authMode':'none'}
         music = server.audio_workflow_capabilities(entry)['music']
         self.assertEqual((music['lyrics'], music['instrumental'], music['singingVoice'], music['maxSelected']), (True, True, True, 5))
         composer = {'mode':'music', 'inputType':'lyrics', 'styleTags':['Piano','Jazz']}
@@ -1135,14 +1157,28 @@ class LocalAppTest(unittest.TestCase):
         self.assertEqual(result['audioComposer']['styleTags'], ['Piano','Jazz'])
         with self.assertRaisesRegex(ValueError, '最多选择 5'):
             server.prepare_audio_composition('local-device', entry, {**payload,'audioComposer':{**composer,'styleTags':['a','b','c','d','e','f']}})
-        with self.assertRaisesRegex(ValueError, '字数限制'):
-            server.prepare_audio_composition('local-device', entry, {**payload,'text':'音'*5001})
+        long_text = '音' * 5001 + '尾声'
+        ready = server.prepare_audio_composition('local-device', entry, {**payload,'text':long_text})
+        with patch.object(server, 'request_bytes_candidates', return_value=(b'ID3', '', None)) as request:
+            server.call_audio_composer(entry, ready['text'], job={}, composer=ready['audioComposer'],
+                                       mode='music', refs=[], spec=ready['spec'])
+        self.assertEqual(request.call_args.args[1]['lyrics'], long_text)
         other = {**entry, 'model':'mureka-9'}
         music = server.audio_workflow_capabilities(other)['music']
         self.assertFalse(music['lyrics'])
         self.assertFalse(music['singingVoice'])
         with self.assertRaisesRegex(ValueError, '歌词输入'):
             server.prepare_audio_composition('local-device', other, payload)
+
+    def test_multiple_audio_references_survive_parameter_sanitization(self):
+        model = {'model':'fixture','requestProfile':'openai-audio-generation',
+                 'baseUrl':'https://example.invalid', 'authMode':'none'}
+        refs = [f'https://example.invalid/{i}.wav' for i in range(6)]
+        with patch.object(server, 'request_bytes_candidates', return_value=(None,'','fixture')) as send:
+            for mode in ('speech', 'sound-effect'):
+                server.call_audio_composer(model, '声音', job={}, composer={'mode':mode},
+                                           mode=mode, refs=refs, spec={})
+                self.assertEqual(send.call_args.args[1]['reference_audio'],refs)
 
     def test_audio_node_speech_instructions_are_not_read_aloud(self):
         model = {'id':'speech','model':'gpt-4o-mini-tts'}
@@ -1151,7 +1187,7 @@ class LocalAppTest(unittest.TestCase):
         self.assertEqual(ready['text'],'Hello')
         self.assertEqual(ready['voice'],'coral')
         self.assertIn('柔和',ready['spec']['instructions'])
-        with self.assertRaisesRegex(ValueError,'不接收参考'):
+        with self.assertRaisesRegex(ValueError,'有效文件或链接'):
             server.prepare_audio_composition('local-device',model,{'text':'Hello','mode':'speech','sourceAudios':['example'],
                 'audioComposer':{'mode':'speech'}})
 
@@ -1169,8 +1205,8 @@ class LocalAppTest(unittest.TestCase):
         body = request.call_args.args[1]
         self.assertEqual(body['speakers'], [{'voiceUrl':item['voiceUrl']} for item in reversed(speakers)])
         self.assertEqual((body['expression'], body['language']), ('丰富', 'ja'))
-        with self.assertRaisesRegex(ValueError,'引用对应的音色'):
-            server.prepare_audio_composition('local-device', model, {**incoming, 'text':'你好'})
+        ready = server.prepare_audio_composition('local-device', model, {**incoming, 'text':'你好'})
+        self.assertEqual(ready['audioComposer']['speakerInputs'], [{'voiceUrl':item['voiceUrl']} for item in speakers])
         with self.assertRaisesRegex(ValueError,'已移除'):
             server.prepare_audio_composition('local-device', model, {**incoming, 'text':'{{Voice 8}}你好'})
         vocal = server.prepare_audio_composition('local-device', {'model':'vocal-v3'}, {
@@ -1431,6 +1467,25 @@ class LocalAppTest(unittest.TestCase):
             self.assertIn(value, body)
         self.assertNotIn(b'must not replace prompt', body)
         text_only.assert_not_called()
+
+    def test_builtin_sunburst_uses_ordered_generation_images_unless_editor_is_explicit(self):
+        refs = ['data:image/png;base64,' + base64.b64encode(bytes([i])).decode() for i in range(5)]
+        for model in ('gpt-image-2.6-sunburst','gpt-image-2.5-sunburst'):
+            entry = {'model':model, 'baseUrl':server.BUILTIN_PROVIDER_FIELDS['baseUrl'], 'authMode':'none'}
+            for generate in (server.call_image_generation, server.submit_image_generation):
+                result = {'data':[{'b64_json':base64.b64encode(b'generated').decode()}]}
+                with patch.object(server, 'request_json_candidates', return_value=(result, '', None)) as request, \
+                     patch.object(server, 'request_body_candidates') as multipart:
+                    _, error = generate(entry, 'prompt', reference_images=refs)
+                self.assertIsNone(error)
+                request.assert_called_once()
+                multipart.assert_not_called()
+                endpoints, body = request.call_args.args
+                self.assertTrue(endpoints[0].endswith('/v1/images/generations'))
+                self.assertEqual(body['images'], refs)
+                self.assertEqual(body['response_format'], 'b64_json')
+            for override in ({'baseUrl':'https://fixture.invalid'}, {'imageEditPath':'custom/edit'}, {'imageTransport':'openai-images'}):
+                self.assertEqual(server.resolve_image_transport({**entry, **override}), 'openai-images')
 
     def test_image_edit_sync_and_async_uploads_are_parsed_as_files(self):
         entry = {'model': 'gpt-image-2.6', 'baseUrl': 'https://fixture.invalid', 'apiKey': 'fixture-only',

@@ -48,6 +48,8 @@ class FilmMediaTests(unittest.TestCase):
             self.host['request_json_candidates'].return_value=({'data':[{'b64_json':base64.b64encode(svg).decode()}]},'endpoint',None)
             result,error=image_request(self.host,self.entry,'test',{'format':'svg'},[],{});self.assertIsNone(result);self.assertTrue(error)
     def test_local_video_uses_configured_upload_and_never_invents_public_localhost_url(self):
+        limits = {'video_reference_limits': lambda entry: {'image':9}}
+        self.assertIsNone(video_capabilities({**self.host,**limits},self.entry)['refs'])
         self.assertFalse(video_capabilities(self.host,self.entry)['clip'])
         with self.assertRaises(ValueError):upload_video_reference(self.host,self.entry,file('video','video/mp4'))
         self.entry['fileUploadPath']='v1/upload';self.host['request_body_candidates'].return_value=({'data':{'url':'https://cdn.invalid/clip.mp4'}},'',None)

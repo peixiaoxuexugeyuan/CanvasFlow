@@ -3,13 +3,14 @@
   'use strict';
   const make=(tag,cls,text)=>{const n=document.createElement(tag);n.className=cls;if(text!=null)n.textContent=text;return n;};
   const btn=(text,cls,run)=>{const n=make('button',cls,text);n.type='button';n.addEventListener('click',run);return n;};
-  const paths={hand:'M8 12V5a1.5 1.5 0 0 1 3 0v6-8a1.5 1.5 0 0 1 3 0v8-6a1.5 1.5 0 0 1 3 0v7-4a1.5 1.5 0 0 1 3 0v6c0 5-3 7-6 7h-1c-2 0-3-1-4-2l-5-6a1.5 1.5 0 0 1 2-2l2 2',auto:'m10 2-6 12h7l-1 8 10-13h-8l2-7M16 2h-6',upload:'M12 16V3m-5 5 5-5 5 5M4 15v6h16v-6',folder:'M3 7h7l2 3h9l-2 11H4L3 7Zm0 0V4h7l2 3h7v3',chat:'M8 3H3v15h4v4l5-4h9V8M17 2v8m-4-4h8',file:'M14 3H5v18h14V8l-5-5Zm0 0v5h5M8 13h8M8 17h5',cube:'m12 3 9 5v8l-9 5-9-5V8l9-5Zm0 10 9-5M12 13 3 8m9 5v8',check:'m5 12 4 4L19 6',tool:'m14 6 4-4a6 6 0 0 1-7 8L4 20a2 2 0 0 1-3-3l10-7a6 6 0 0 1 8-7l-5 3Z'};
+  const paths={smart:'M4 7h16v13H4zM12 7V3H9M9 12v3m6-3v3M2 12v3m20-3v3',hand:'M8 12V5a1.5 1.5 0 0 1 3 0v6-8a1.5 1.5 0 0 1 3 0v8-6a1.5 1.5 0 0 1 3 0v7-4a1.5 1.5 0 0 1 3 0v6c0 5-3 7-6 7h-1c-2 0-3-1-4-2l-5-6a1.5 1.5 0 0 1 2-2l2 2',auto:'m10 2-6 12h7l-1 8 10-13h-8l2-7M16 2h-6',upload:'M12 16V3m-5 5 5-5 5 5M4 15v6h16v-6',folder:'M3 7h7l2 3h9l-2 11H4L3 7Zm0 0V4h7l2 3h7v3',chat:'M8 3H3v15h4v4l5-4h9V8M17 2v8m-4-4h8',file:'M14 3H5v18h14V8l-5-5Zm0 0v5h5M8 13h8M8 17h5',cube:'m12 3 9 5v8l-9 5-9-5V8l9-5Zm0 10 9-5M12 13 3 8m9 5v8',check:'m5 12 4 4L19 6',tool:'m14 6 4-4a6 6 0 0 1-7 8L4 20a2 2 0 0 1-3-3l10-7a6 6 0 0 1 8-7l-5 3Z'};
   const svg=name=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name]||paths.file}"/></svg>`;
   function mount(o){
     const {root,deps}=o,events=new AbortController();let alive=true,pop=null,anchor=null,subMenu=null,subAnchor=null,kind='',request=0,modelTab='text',skillTab='all',skillQuery='',attachments=o.attachments||[],busy=false;
     const listen=(target,event,fn)=>target.addEventListener(event,fn,{signal:events.signal});
     function closeSub(focus=false){subMenu?.remove();subMenu=null;subAnchor?.setAttribute('aria-expanded','false');if(focus)subAnchor?.focus();subAnchor=null;}
-    function close(focus=false){closeSub();request++;pop?.remove();pop=null;anchor?.setAttribute('aria-expanded','false');if(focus)anchor?.focus();anchor=null;kind='';}
+    let refreshSkillPicker=null;
+    function close(focus=false){refreshSkillPicker=null;closeSub();request++;pop?.remove();pop=null;anchor?.setAttribute('aria-expanded','false');if(focus)anchor?.focus();anchor=null;kind='';}
     function positionSub(){if(!subMenu||!subAnchor)return;const r=subAnchor.getBoundingClientRect(),w=subMenu.offsetWidth,h=subMenu.offsetHeight;subMenu.style.left=Math.max(10,Math.min(r.right-w,innerWidth-w-10))+'px';subMenu.style.top=Math.max(10,Math.min(r.bottom+4,innerHeight-h-10))+'px';}
     function position(){if(!pop||!anchor)return;const r=anchor.getBoundingClientRect(),w=pop.offsetWidth,h=pop.offsetHeight;let x=r.left+r.width/2-w/2,y=r.bottom+10;
       if(kind==='create')x=r.right-w;
@@ -46,12 +47,27 @@
       heading.append(make('h3','','Skill'),create,btn('全部','cah-inline-button',()=>{close();o.showAll();}));const controls=make('div','cah-picker-controls'),tabs=make('div','cah-picker-tabs');tabs.setAttribute('role','tablist');tabs.setAttribute('aria-label','选择技能来源');
       const search=make('input','cah-picker-search');search.type='search';search.placeholder='搜索 Skill';search.setAttribute('aria-label','搜索可选 Skill');search.value=skillQuery;const list=make('div','cah-pop-list');
       function render(){tabs.replaceChildren();for(const [key,label] of [['all','通用'],['fav','收藏'],['mine','我的']]){const b=btn(label,skillTab===key?'is-active':'',()=>{skillTab=key;render();});b.setAttribute('role','tab');b.setAttribute('aria-selected',String(skillTab===key));tabs.append(b);}list.replaceChildren();
-        const q=skillQuery.trim().toLowerCase(),items=o.skills().filter(s=>skillTab==='mine'?s.owned:skillTab==='fav'?deps.favorites().includes(s.id):!s.owned).filter(s=>`${s.title} ${s.desc} ${s.id}`.toLowerCase().includes(q));
+        const q=skillQuery.trim().toLowerCase(),items=o.skills(skillTab).filter(s=>`${s.title} ${s.desc} ${s.id}`.toLowerCase().includes(q));
         for(const s of items){const b=row(s.title,s.desc,'tool',()=>{o.select(s);close();});const slug=s.prompt?.match(/^name:\s*(\S+)/m)?.[1]||s.id.replace(/^hub-/,'');b.querySelector('strong').append(make('code','',`/${slug}`));b.setAttribute('aria-pressed',String(o.selected()?.id===s.id));list.append(b);}if(!items.length)list.append(make('p','cah-pop-empty','当前暂无Skill'));position();
-      }listen(search,'input',()=>{skillQuery=search.value;render();});controls.append(tabs,search);p.append(heading,controls,list);render();ready();
+      }refreshSkillPicker=render;listen(search,'input',()=>{skillQuery=search.value;render();});controls.append(tabs,search);p.append(heading,controls,list);render();ready();
     }
-    function sync(){const gen=root.querySelector('[data-action="gen"]');if(gen){const auto=deps.genMode?.()==='auto';gen.innerHTML=svg(auto?'auto':'hand');gen.title=gen.ariaLabel=auto?'自动生成':'手动生成';}}
-    function generation(trigger){const p=open('gen',trigger,'生成方式');if(!p)return;for(const [id,title,desc,icon] of [['manual','手动生成','CanvasFlow Agent 每次生成前询问','hand'],['auto','自动生成','CanvasFlow Agent 可直接提交生成任务','auto']]){const b=row(title,desc,icon,()=>{deps.setGenMode(id);sync();close(true);});const chosen=(deps.genMode?.()||'manual')===id;b.setAttribute('aria-pressed',String(chosen));b.append(make('span','cah-option-mark',chosen?'✓':''));p.append(b);}ready();}
+    const genIcon = id => id === 'manual' ? 'hand' : id;
+    function sync(){
+      const gen=root.querySelector('[data-action="gen"]');
+      const mode=window.CanvasFlowAgentPreferences.modes.find(m=>m.id===deps.genMode?.());
+      if(gen && mode){gen.innerHTML=svg(genIcon(mode.id));gen.title=gen.ariaLabel=mode.label;}
+    }
+    listen(window, 'canvasflow-agent-mode', sync);
+    function generation(trigger){
+      const p=open('gen',trigger,'生成方式');if(!p)return;
+      for(const {id,label,desc} of window.CanvasFlowAgentPreferences.modes){
+        const b=row(label,desc,genIcon(id),()=>{deps.setGenMode(id);close(true);});
+        const chosen=deps.genMode?.()===id;
+        b.setAttribute('aria-pressed',String(chosen));b.append(make('span','cah-option-mark',chosen?'✓':''));p.append(b);
+      }
+      ready();
+    }
+
     function paintAttachments(){const area=root.querySelector('.cah-attachments');area.replaceChildren();area.hidden=!attachments.length;attachments.forEach((item,i)=>{const chip=make('span','cah-attachment');if(item.kind==='image'&&(item.thumbnail||item.url)){const img=make('img','');img.src=item.thumbnail||item.url;img.alt='';chip.append(img);}chip.append(make('span','',item.name),btn('×','',()=>{attachments.splice(i,1);paintAttachments();}));chip.lastChild.setAttribute('aria-label',`移除附件：${item.name}`);area.append(chip);});o.changeAttachments(attachments.slice());}
     const add=rows=>{for(const row of rows)if(!attachments.some(a=>a.id===row.id))attachments.push(row);paintAttachments();};
     function attach(trigger){const p=open('attach',trigger,'添加附件');if(!p)return;p.append(row('本地上传','','upload',()=>{close();root.querySelector('.cah-upload').click();}),row('素材库添加','','folder',()=>library(trigger)));ready();}
@@ -68,6 +84,7 @@
     listen(document,'keydown',e=>{if(e.key==='Escape'&&pop){e.preventDefault();e.stopPropagation();if(subMenu)closeSub(true);else close(true);}});
     listen(window,'resize',position);document.addEventListener('scroll',position,{capture:true,signal:events.signal});
     listen(window,'canvasflow:models-changed',()=>{if(kind==='model'){const a=anchor;close();models(a);}});
+    listen(window,'canvasflow:skill-favorites-changed',()=>refreshSkillPicker?.());
     sync();paintAttachments();
     return {createMenu,close,refresh:sync,attachments:()=>attachments.slice(),clearAttachments:()=>{attachments=[];paintAttachments();},dispose(){alive=false;events.abort();close();}};
   }

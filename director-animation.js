@@ -74,17 +74,19 @@
   function sampleKeys(keys, frame, rotation = false) {
     if (!keys?.length) return undefined;
     if (frame <= keys[0].frame) return keys[0].value;
-    for (let i=1; i<keys.length; i++) {
-      const b=keys[i], a=keys[i-1];
-      if (frame === b.frame) return b.value; // Hold must change on the exact destination frame.
-      if (frame < b.frame) {
-        const t=ease((frame-a.frame)/(b.frame-a.frame),a.interp);
-        let delta=b.value-a.value;
-        if (rotation && !a.unwrapped) delta=((delta+180)%360+360)%360-180;
-        return a.value+delta*t;
-      }
+    if (!(frame < keys[keys.length-1].frame)) return keys[keys.length-1].value;
+    let low = 1, high = keys.length-1;
+    while (low < high) {
+      const middle = Math.floor((low+high)/2);
+      if (keys[middle].frame < frame) low = middle+1;
+      else high = middle;
     }
-    return keys[keys.length-1].value;
+    const b=keys[low], a=keys[low-1];
+    if (frame === b.frame) return b.value; // Hold changes on the exact destination frame.
+    const t=ease((frame-a.frame)/(b.frame-a.frame),a.interp);
+    let delta=b.value-a.value;
+    if (rotation && !a.unwrapped) delta=((delta+180)%360+360)%360-180;
+    return a.value+delta*t;
   }
   function sampleObject(object, track, frame) {
     const out = {...object, transform: clone(object.transform), target: object.target?.slice(), poseControls: {...object.poseControls}};
@@ -98,28 +100,37 @@
 
 
   function samplePathWalk(object, track, frame, fps) {
-    if(track?.agentPaths?.length){const p=track.agentPaths.filter(p=>frame>=p.startFrame&&frame<p.startFrame+Math.round(p.duration*fps)-1).at(-1);if(!p)return null;track={...track,path:p};}
-    if(object.kind!=='character'||!track?.path||track.muted||track.path.enabled===false||!Number.isFinite(frame))return null;
-    if(track.path.action==='none')return null;
+    if(object.kind!=='character'||!track||track.muted||!Number.isFinite(frame))return null;
     fps=number(fps,24);if(fps<=0)return null;
-    const keys=entries(track,'position').filter(e=>e.key.source==='path');
-    if(keys.length<2)return null;
-    const start=Math.min(...keys.map(e=>e.key.frame)),end=Math.max(...keys.map(e=>e.key.frame));
-    if(frame<start||frame>=end)return null;
-    // A held key jumps to its destination; it is not a continuous walk.
-    const interpolating=GROUPS.position.some(ch=>(track.channels[ch]||[]).some((k,i,list)=>{
-      const next=list[i+1];return next&&frame>=k.frame&&frame<next.frame&&k.value!==next.value&&!['hold','step'].includes(k.interp);
-    }));
-    if(!interpolating)return null;
+    const path=track.agentPaths?.length
+      ? track.agentPaths.findLast(p=>frame>=p.startFrame&&frame<p.startFrame+Math.round(p.duration*fps)-1)
+      : track.path;
+    if(!path||path.enabled===false||path.action==='none')return null;
+    const axes=GROUPS.position.map(channel=>track.channels?.[channel]||[]);
+    let start=Infinity, end=-Infinity, moving=false;
+    for(const keys of axes){
+      for(let i=0;i<keys.length;i++){
+        const key=keys[i], next=keys[i+1];
+        if(key.source==='path'){start=Math.min(start,key.frame);end=Math.max(end,key.frame);}
+        if(next&&frame>=key.frame&&frame<next.frame&&key.value!==next.value&&key.interp!=='hold'&&key.interp!=='step')moving=true;
+      }
+    }
+    if(!moving||frame<start||frame>=end)return null;
+    const positionAt=time=>axes.map((keys,i)=>sampleKeys(keys,time)??object.transform.position[i]);
     const a=Math.max(start,frame-fps*.05),b=Math.min(end,frame+fps*.05);
-    const p=sampleObject(object,track,a).transform.position,q=sampleObject(object,track,b).transform.position;
-    const speed=Math.hypot(...q.map((v,i)=>v-p[i]))*fps/(b-a);
+    const p=positionAt(a),q=positionAt(b);
+    const speed=Math.hypot(q[0]-p[0],q[1]-p[1],q[2]-p[2])*fps/(b-a);
     if(speed<=.05)return null;
-    if(!track.path.action)return{seconds:frame/fps,speed};
+    if(!path.action)return{seconds:frame/fps,speed};
     // Integrate authored distance for cadence, so seeks and exports share the same gait.
-    const steps=Math.min(200,Math.max(1,Math.ceil(frame-start))),step=(frame-start)/steps;let distance=0,previous=sampleObject(object,track,start).transform.position;
-    for(let i=1;i<=steps;i++){const point=sampleObject(object,track,start+i*step).transform.position;distance+=Math.hypot(...point.map((v,k)=>v-previous[k]));previous=point;}
-    const action=track.path.action==='auto'?(speed>2.4?'run':'walk'):track.path.action;
+    const steps=Math.min(200,Math.max(1,Math.ceil(frame-start))),step=(frame-start)/steps;
+    let distance=0, previous=positionAt(start);
+    for(let i=1;i<=steps;i++){
+      const point=positionAt(start+i*step);
+      distance+=Math.hypot(point[0]-previous[0],point[1]-previous[1],point[2]-previous[2]);
+      previous=point;
+    }
+    const action=path.action==='auto'?(speed>2.4?'run':'walk'):path.action;
     return{seconds:distance/(action==='run'?2.8:1.35),speed,action};
   }
   function migrate(project) {
@@ -131,6 +142,7 @@
     delete project.characterTracks;
     for(const o of project.objects||[])if(o.kind==='character')o.poseMode='static';
     project.cameraTrack ||= {clips:[]}; project.cameraTrack.clips ||= [];
+    for(const clip of project.cameraTrack.clips)if(!clip.id)clip.id=id();
     project.timeline ||= {unit:'s',zoom:3,loop:false,autoKey:false};
     const max=project.sequence.durationFrames-1;
     project.sequence.workArea ||= [0,max];
@@ -159,8 +171,51 @@
     return delta;
   }
   function cameraAt(project, frame) {
-    const cuts=(project.cameraTrack?.clips || []).filter(c=>c.startFrame<=frame && frame<c.endFrame).sort((a,b)=>b.startFrame-a.startFrame);
-    return cuts[0]?.cameraId || project.activeCameraId;
+    let inside, previous, first;
+    for(const clip of project.cameraTrack?.clips || []) {
+      if(!(clip.endFrame>clip.startFrame))continue;
+      if(!first||clip.startFrame<first.startFrame)first=clip;
+      if(clip.startFrame>frame)continue;
+      if(!previous||clip.startFrame>previous.startFrame)previous=clip;
+      if(frame<clip.endFrame&&(!inside||clip.startFrame>inside.startFrame))inside=clip;
+    }
+    return (inside||previous||first)?.cameraId || project.activeCameraId;
+  }
+  function cameraShots(project) {
+    const duration=project.sequence.durationFrames;
+    const cameras=new Map(project.objects.filter(o=>o.kind==='camera').map(o=>[o.id,o]));
+    const shots=[];
+    for(const [index,clip] of (project.cameraTrack?.clips||[]).entries()){
+      const camera=cameras.get(clip.cameraId);
+      const start=clamp(clip.startFrame,0,duration),end=clamp(clip.endFrame,0,duration);
+      if(camera&&end>start)shots.push({index,camera,start,end});
+    }
+    if(!shots.length){
+      const camera=cameras.get(project.activeCameraId)||cameras.values().next().value;
+      if(camera)shots.push({index:-1,camera,start:0,end:duration});
+    }
+    return shots.sort((a,b)=>a.start-b.start);
+  }
+  function trimCameraShot(project,index,edge,frame) {
+    if(!Number.isFinite(frame)||!['start','end'].includes(edge))return false;
+    const shots=cameraShots(project),i=shots.findIndex(s=>s.index===index);
+    if(shots.length<2||i<0)return false;
+    const shot=shots[i],before=edge==='start',neighbor=shots[i+(before?-1:1)];
+    const minLength=Math.max(1,Math.ceil(project.sequence.fps/2));
+    const low=before?(neighbor?neighbor.start+minLength:0):shot.start+minLength;
+    const high=before?shot.end-minLength:(neighbor?neighbor.end-minLength:project.sequence.durationFrames);
+    if(low>high)return false;
+    const next=clamp(Math.round(frame),low,high);
+    if(next===shot[edge])return false;
+    const clips=project.cameraTrack.clips;
+    if(before){
+      clips[index].startFrame=next;
+      if(neighbor)clips[neighbor.index].endFrame=neighbor.end===shot.start?next:Math.min(neighbor.end,next);
+    }else{
+      clips[index].endFrame=next;
+      if(neighbor)clips[neighbor.index].startFrame=neighbor.start===shot.end?next:Math.max(neighbor.start,next);
+    }
+    return true;
   }
   function cutCamera(project, cameraId, frame) {
     const end=project.sequence.durationFrames;
@@ -287,5 +342,5 @@
     const frames = entries(track || {channels:{}}).map(e=>e.key.frame);
     return frames.length ? frames.reduce((range,f)=>({start:Math.min(range.start,f),end:Math.max(range.end,f)}),{start:Infinity,end:-Infinity}) : null;
   }
-  return {GROUPS,clone,clamp,channels,read,write,normalizeTrack,putKey,entries,sampleKeys,sampleObject,samplePathWalk,migrate,moveKeys,cameraAt,cutCamera,pathPoints,pathToWorld,pathToLocal,pathPreset,pathFromAnchors,upgradePath,editPathAnchor,setAnchorMode,resamplePath,bakePath,exportPlan,trackRange};
+  return {GROUPS,clone,clamp,channels,read,write,normalizeTrack,putKey,entries,sampleKeys,sampleObject,samplePathWalk,migrate,moveKeys,cameraAt,cameraShots,trimCameraShot,cutCamera,pathPoints,pathToWorld,pathToLocal,pathPreset,pathFromAnchors,upgradePath,editPathAnchor,setAnchorMode,resamplePath,bakePath,exportPlan,trackRange};
 });

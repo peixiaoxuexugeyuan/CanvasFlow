@@ -9,13 +9,8 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
   const values = (window.CanvasFlowConnections?.getEdges?.() || [])
     .filter(edge => edge.target === output?.dataset.nodeId)
     .map(edge => nodes.get(edge.source)).filter(node => node?.dataset.node === 'audio');
-  const resolved = new Map();
   for (const node of values) {
     const value = canvasAudioReference(node);
-    if (resolved.has(value)) {
-      slots?.set(node.dataset.nodeId, {kind:'audio', index:resolved.get(value)});
-      continue;
-    }
     const prior = inputs.length;
     const local = value.startsWith(location.origin + '/media/') ? value.slice(location.origin.length) : value;
     if (/^\/media\/[\w.-]+(?:\?[^#]*)?$/.test(local)) inputs.push(local);
@@ -36,7 +31,6 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
       inputs.push(inline);
     } else if (requireAll) throw Error('已连接的音频节点还没有可读取的音频');
     if (inputs.length > prior) {
-      resolved.set(value, inputs.length);
       slots?.set(node.dataset.nodeId, {kind:'audio',index:inputs.length});
     }
   }
@@ -57,7 +51,7 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
 
 
 
-    const defaultGenerationSettings = () => ({ modelId: 'wan-2.1', videoMode: 'image-to-video', aspectRatio: '16:9', resolution: '720P', duration: '5 秒', cameraMove: '无运镜', referenceMode: 'mixed2video', generateAudio: true, generateCount: 1 });
+    const defaultGenerationSettings = () => ({ modelId: 'wan-2.1', videoMode: 'image-to-video', aspectRatio: 'adaptive', resolution: '720P', duration: '5 秒', cameraMove: '无运镜', referenceMode: 'mixed2video', generateAudio: true, generateCount: 1 });
 
     const VIDEO_RESOLUTION_OPTIONS = ['480P', '720P', '768P', '1080P', '2K', '4K'];
     const MODEL_OPTIONS = [
@@ -147,7 +141,7 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
       let resolution = isValidImageResolution(src.resolution) ? src.resolution
         : IMAGE_RESOLUTION_OPTIONS.some(option => option.value === src.resolution) ? src.resolution
         : '1024x1024';
-      const aspect = IMAGE_ASPECT_RATIOS?.includes(src.aspect) ? src.aspect : '16:9';
+      const aspect = IMAGE_ASPECT_RATIOS.includes(src.aspect) ? src.aspect : IMAGE_ASPECT_RATIOS.includes('1:1') ? '1:1' : IMAGE_ASPECT_RATIOS[0] || '1:1';
       // ★★★ 比例与分辨率必须一致：出图时只发 `resolution`（见 generateImage 的 generateSize），
       //   两者不一致 = 用户选了比例也不生效。老数据里存过 `1024x1024` + `16:9`
       //   （旧版选比例时没有重算分辨率）→ 用户选 16:9 却拿到正方形图（2026-09-24 用户实测报的就是这个）。
@@ -317,7 +311,8 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
       const video = model?.params?.video || model?.modelParams?.video || {};
       const apiModes = (doc?.providerContract || model?.providerContract)?.apiReferenceModes;
       const modes = video.modes || video.modeTypes;
-      const hasModeSpec = apiModes?.length || modes?.length || doc?.params?.length || videoModelNeedsSourceVideo(model);
+      const hasModeSpec = apiModes?.length || modes?.length || doc?.params?.some(field => field.type === 'upload')
+        || videoModelNeedsSourceVideo(model);
       return VIDEO_GEN_MODES.filter(mode => {
         if (apiModes?.length && !apiModes.includes(mode.key)) return false;
         if (modes?.length && !modes.includes(mode.key)) return false;
@@ -359,60 +354,10 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
 
 
 
-    const VIDEO_GEN_MODE_CHECKS = {
-      text2video: ({ inputs, prompt }) => {
-        const reasons = [];
-        if (inputs.images + inputs.videos + inputs.audios > 0) reasons.push('已连接媒体输入，无法使用纯文生视频');
-        if (!prompt) reasons.push('文生视频需要填写提示词');
-        return { reasons, warnings: [] };
-      },
-      singleImage2video: ({ inputs }) => ({
-        reasons: inputs.images >= 1 ? [] : ['需要连接图片节点（1 个）'],
-        warnings: inputs.videos || inputs.audios ? [`该模式将忽略已连接的${[inputs.videos ? '视频' : '', inputs.audios ? '音频' : ''].filter(Boolean).join('、')}输入`] : [],
-      }),
-      frames2video: ({ inputs }) => ({
-        reasons: inputs.images >= 2 ? [] : [`当前图片数量 ${inputs.images} 个，需要 2 个（首帧 + 尾帧）`],
-        warnings: inputs.videos || inputs.audios ? [`该模式将忽略已连接的${[inputs.videos ? '视频' : '', inputs.audios ? '音频' : ''].filter(Boolean).join('、')}输入`] : [],
-      }),
-      image2video: ({ inputs }) => ({
-        reasons: inputs.images >= 1 ? [] : ['需要连接图片节点（1 个以上）'],
-        warnings: [],
-      }),
-      video2video: ({ inputs }) => ({
-        reasons: inputs.videos >= 1 ? [] : ['需要连接视频节点（1 个）'],
-        warnings: inputs.images || inputs.audios ? [`该模式将忽略已连接的${[inputs.images ? '图片' : '', inputs.audios ? '音频' : ''].filter(Boolean).join('、')}输入`] : [],
-      }),
-      videoEdit2video: ({ inputs }) => ({
-        reasons: inputs.videos >= 1 ? [] : ['需要连接视频节点（1 个）'],
-        warnings: inputs.images || inputs.audios ? [`该模式将忽略已连接的${[inputs.images ? '图片' : '', inputs.audios ? '音频' : ''].filter(Boolean).join('、')}输入`] : [],
-      }),
-      audio2video: ({ inputs }) => ({
-        reasons: inputs.audios >= 1 ? [] : ['需要连接音频节点（1 个）'],
-        warnings: [],
-      }),
-      // 混参类（mixed2video / videoExtend2video / longVideo2video）：图视音任一项都行；
-      // 都没有时还能靠纯提示词跑，所以只提醒不拦。
-      mixed2video: ({ inputs, prompt }) => ({
-        reasons: (inputs.images + inputs.videos + inputs.audios) > 0 || prompt ? [] : ['需要连接图片 / 视频 / 音频节点，或填写提示词'],
-        warnings: [],
-      }),
-      videoExtend2video: ({ inputs }) => ({ reasons: inputs.videos >= 1 ? [] : ['需要连接视频节点（1 个）'], warnings: [] }),
-      longVideo2video: ({ inputs, prompt }) => ({
-        reasons: (inputs.images + inputs.videos + inputs.audios) > 0 || prompt ? [] : ['需要连接图片 / 视频 / 音频节点，或填写提示词'],
-        warnings: ['超长视频为 Beta 能力，时长与稳定性取决于上游模型'],
-      }),
-    };
-    // 评估某个模式当前能不能生成。返回 `{canGenerate, reasons[], warnings[]}`。
-    function evaluateVideoGenMode(value, inputs, options = {}) {
-      const key = normalizeReferenceMode(value);
-      const check = VIDEO_GEN_MODE_CHECKS[key];
-      if (!check) return { canGenerate: true, reasons: [], warnings: [] };
-      const result = check({
-        inputs: inputs || { images: 0, videos: 0, audios: 0 },
-        prompt: String(options.prompt || '').trim(),
-      }) || {};
-      const reasons = Array.isArray(result.reasons) ? result.reasons.filter(Boolean) : [];
-      return { canGenerate: reasons.length === 0, reasons, warnings: Array.isArray(result.warnings) ? result.warnings.filter(Boolean) : [] };
+    // Reference requirements belong to the upstream service. Only block an empty draft.
+    function evaluateVideoGenMode(value, inputs = {}, options = {}) {
+      const empty = !String(options.prompt || '').trim() && !inputs?.images && !inputs?.videos && !inputs?.audios;
+      return {canGenerate:!empty, reasons:empty ? ['请填写提示词或添加参考素材'] : [], warnings:[]};
     }
     // 校验结果的唯一落点：模式按钮的告警态 + 底栏提示条 + 生成按钮的可用性。
     // ★ 挂在 syncGenerationControls 里，同时被连线变化（connections-change）调用 ——
@@ -510,6 +455,7 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
       jobTimer: null,
       // 进入画布时不预选任何节点：初始为空，只有用户点击卡片才产生选中态。
       activeNodeId: null,
+      multiSelection: new Set(),
       modelPrompt: '',
       advancedSettings: defaultAdvancedSettings(),
       generationSettings: defaultGenerationSettings(),
@@ -577,15 +523,111 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
 
     const wrap = $('#canvasWrap');
     const stage = $('#canvasStage');
+    let linkingSequenceDrop = false;
+    const sequenceDemoAudio = new WeakMap();
+    const sequenceNodes = window.CanvasFlowSequence({
+      stage, label:nodeLabel, media:getSequenceMedia, upload:uploadSequenceFiles, openEditor:openSequenceEditor,
+      notify:message => showToast(message, 'ⓘ'),
+      edges:() => window.CanvasFlowConnections?.getEdges() || [],
+      replaceEdges:edges => { remember(); setGraphEdges(edges); },
+      connect:(source, target) => window.CanvasFlowConnections?.connect(source.querySelector('.port-right'), target.querySelector('.port-left')),
+      canConnect:(source, target) => window.CanvasFlowConnections?.canConnect(source.querySelector('.port-right'), target.querySelector('.port-left')),
+      disconnect:id => window.CanvasFlowConnections?.removeEdge(id, {silent:true}),
+    });
+
+    function getSequenceMedia(node) {
+      const type = node.dataset.node;
+      if (type === 'image') {
+        const {previewMedia, previewData} = nodeImageHandles(node);
+        const url = [previewMedia, previewData].find(value => validElementMediaUrl(value, 'image')) || '';
+        return {kind:'image', url};
+      }
+      if (type === 'audio') {
+        let url = canvasAudioReference(node);
+        if (!url && node.dataset.trackId) {
+          const cached = sequenceDemoAudio.get(node);
+          if (cached?.id === node.dataset.trackId) url = cached.url;
+          else {
+            url = audioNodeData(node);
+            sequenceDemoAudio.set(node, {id:node.dataset.trackId, url});
+          }
+        }
+        const valid = validElementMediaUrl(url, 'audio') || /^data:audio\/[\w.+-]+;base64,/i.test(url);
+        return {kind:'audio', url:valid ? url : ''};
+      }
+      const {url, poster, trim} = shotVideoSource(node) || {};
+      return {kind:'video', url:validElementMediaUrl(url, 'video') ? url : '', poster, trim};
+    }
+
+    async function uploadSequenceFiles(target, files) {
+      const context = generationContext(target);
+      const graph = window.CanvasFlowConnections;
+      if (!graph || !requireCurrentProject()) return;
+      const uploads = [], failures = [];
+      for (const file of files) {
+        if (!generationContextActive(context)) return;
+        try {
+          if (!window.CanvasFlowFileFormats.kindFor(file)) throw new Error('请选择图片、视频或音频');
+          const media = await uploadMediaFile(file, {throwOnError:true});
+          if (!media?.url || !['image', 'video', 'audio'].includes(media.kind)) throw new Error('无法读取素材');
+          uploads.push({...media, name:file.name});
+        } catch (error) { failures.push(file.name + '：' + error.message); }
+      }
+      if (!generationContextActive(context)) return;
+      const available = Math.max(0, window.CanvasFlowSequence.maxClips - graph.getEdges().filter(edge => edge.target === target.dataset.nodeId).length);
+      const before = historySnapshot();
+      let added = 0;
+      graph.batchChanges(() => {
+        libraryReferenceUndo = before;
+        try {
+          for (const media of uploads.slice(0, available)) {
+            const type = media.kind === 'video' ? 'output' : media.kind;
+            const node = appendNode(type, {title:media.name, top:target.offsetTop});
+            if (!node) continue;
+            node.dataset.titleCustom = '1';
+            node.style.left = (target.offsetLeft - node.offsetWidth - 70) + 'px';
+            nudgeOffOccupiedSpot(node);
+            if (type === 'image') setMediaNodeImageUrl(node, media.url, media.name, '', '已上传');
+            else if (type === 'output') setOutputVideoPreview(node, media.url);
+            else applyAudioTrack(node, saveAudioToLibrary(media.name, media.url));
+            if (graph.connect(node.querySelector('.port-right'), target.querySelector('.port-left'))) added++;
+            else node.remove();
+          }
+        } finally { libraryReferenceUndo = null; }
+      });
+      if (added) { updateNodeCount(); renderAssetPanel(); }
+      if (failures.length || available < uploads.length) showToast(failures[0] || '序列最多可添加 50 个片段', 'ⓘ');
+    }
     const grid = $('#canvasGrid');
     const canvasCursorIndicator = $('#canvasCursorIndicator');
     let quickActionMenu = null;
+    let canvasAgentHoveredNode = null;
+    let canvasSelectionRevision = 0;
+    let syncCanvasAgentContext;
+    let positionCanvasAgentMarks;
     const inspector = $('#promptDock');
+    let observedCard = null;
+    const cardSizeObserver = new ResizeObserver(entries => {
+      if (!observedCard?.isConnected || !entries.some(entry => entry.target === observedCard)) return;
+      const groupId = observedCard.dataset.groupId;
+      if (groupId) {
+        const frame = stage.querySelector(`.group-frame[data-group-id="${CSS.escape(groupId)}"]`);
+        if (frame && !frame.classList.contains('collapsed')) {
+          positionGroupFrame(frame, groupMemberBounds(groupMembers(groupId)));
+        }
+      }
+      positionQuickToolbar();
+      positionDockToNode();
+      window.CanvasFlowConnections?.draw?.();
+    });
+    new ResizeObserver(positionDockToNode).observe(inspector);
+    let dockPopover = null;
     let expandedImageStackNode = null;
     let canvasReferencePicker = null;
     let libraryReferenceUndo = null;
     const toast = $('#toast');
     let promptInput = $('#promptInput');
+    let textGenerationPending = false;
     /** Marks programmatic prompt synchronization; slash shortcuts only use keydown. */
     let promptValueSyncing = false;
     /**
@@ -606,6 +648,7 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
      */
     let lastPromptEmpty = null;
     let promptHighlight = $('#promptHighlight');
+    let agentPromptReveal = null;
     const inspectorContent = $('.inspector-content');
     const generatePanel = $('.generate-panel');
     const inspectorSettingsMarkup = inspectorContent?.innerHTML || '';
@@ -624,8 +667,8 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
       if (!canvasCursorIndicator) return;
       const target = event.target;
       const isInsideCanvas = target === wrap || target === grid || target === stage || target.closest?.('#canvasWrap');
-      const isInteractiveCanvasSurface = target.closest?.('.flow-node, .canvas-toolbar, .mini-map, .canvas-legend, .connection-layer, .asset-panel, .library-panel, #nodeQuickToolbar, #ftvTransformToolbar, #multiAngleEditor, #relightEditor');
-      if (!isInsideCanvas || isInteractiveCanvasSurface) return hideCanvasCursorIndicator();
+      const isInteractiveCanvasSurface = target.closest?.('.flow-node, .canvas-toolbar, .canvas-agent-dock, .canvas-agent-home, .canvas-crew-seat, .mini-map, .canvas-legend, .connection-layer, .asset-panel, .library-panel, #nodeQuickToolbar, #ftvTransformToolbar, #multiAngleEditor, #relightEditor');
+      if (!isInsideCanvas || isInteractiveCanvasSurface || wrap.classList.contains('canvas-agent-marking')) return hideCanvasCursorIndicator();
       const rect = wrap.getBoundingClientRect();
       // Match the 12px / 12px hotspot used by the CSS SVG cursor asset.
       canvasCursorIndicator.style.left = `${event.clientX - rect.left - 12}px`;
@@ -647,7 +690,10 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
 
     const safeStorage = {
       get() { try { return JSON.parse(localStorage.getItem('canvasflow-project') || 'null'); } catch { return null; } },
-      set(value) { try { localStorage.setItem('canvasflow-project', JSON.stringify(value)); } catch { /* private browsing */ } },
+      set(value, serialized) {
+        try { localStorage.setItem('canvasflow-project', serialized ?? JSON.stringify(value)); return true; }
+        catch { return false; }
+      },
     };
 
     const localProjectsStorage = {
@@ -712,11 +758,96 @@ async function canvasflowVideoAudioInputs(output, requireAll = false, slots) {
     function findLocalProject(projectId) {
       return readLocalProjects().find(project => project.id === projectId) || null;
     }
+    // Open tabs belong to this window. Only empty, unsaved canvases need a local snapshot.
+    const openProjectTabs = new Map();
+    const projectTabList = $('#projectTabList');
+    function renderProjectTabs() {
+      if (!projectTabList) return;
+      const active = !state.projectLoadPending ? state.projectId : '';
+      $('#canvasAgentGuideReplay').hidden = !active || $('#canvasWrap').classList.contains('view-hidden');
+      if (active) {
+        const tab = openProjectTabs.get(active) || {};
+        tab.name = state.projectName;
+        if (!state.projectIsDraft) delete tab.draft;
+        openProjectTabs.set(active, tab);
+      }
+      const focus = document.activeElement;
+      const scrollLeft = projectTabList.scrollLeft;
+      const focusedId = focus?.dataset.openProjectTab || focus?.dataset.closeProjectTab;
+      projectTabList.innerHTML = Array.from(openProjectTabs, ([id, tab]) => {
+        const name = escapeHtml(tab.name || '未命名创作项目');
+        const key = escapeHtml(id);
+        return '<div class="project-tab' + (id === active ? ' is-active' : '') + '">'
+          + '<button type="button" class="project-tab-title" data-open-project-tab="' + key + '" title="' + name + '"'
+          + (id === active ? ' aria-current="true"' : '') + '>' + name + '</button>'
+          + '<button type="button" class="project-tab-close" data-close-project-tab="' + key + '" title="关闭标签" aria-label="关闭 ' + name + '">×</button></div>';
+      }).join('');
+      projectTabList.scrollLeft = scrollLeft;
+      if (focusedId) projectTabList.querySelector('[data-' + (focus.dataset.closeProjectTab ? 'close' : 'open') + '-project-tab="' + CSS.escape(focusedId) + '"]')?.focus({preventScroll:true});
+      projectTabList.querySelector('[aria-current="true"]')?.scrollIntoView({block:'nearest', inline:'nearest'});
+    }
+
+    const projectNameLabel = $('#projectName');
+    if (projectNameLabel) new MutationObserver(renderProjectTabs).observe(projectNameLabel, {childList:true});
+
+    function rememberDraftProjectTab() {
+      if (!state.projectIsDraft || !state.projectId) return;
+      openProjectTabs.set(state.projectId, {name:state.projectName, draft:structuredClone({
+        ...projectSnapshot(), id:state.projectId, ownerId:state.projectOwnerId, ownerName:state.projectOwnerName, ownerAvatar:state.projectOwnerAvatar
+      })});
+    }
+
+    function forgetProjectTab(id) {
+      if (openProjectTabs.delete(id)) renderProjectTabs();
+    }
+
+    let projectTabActionPending = false;
+    async function handleProjectTabAction(event) {
+      const button = event.target.closest('button');
+      if (!button || projectTabActionPending || workspaceNavigationPending) return;
+      const {openProjectTab, closeProjectTab} = button.dataset;
+      projectTabActionPending = true;
+      try {
+        if (button.id === 'projectTabAdd') await newProject();
+        else if (openProjectTab) await openProject(openProjectTab);
+        else if (closeProjectTab === state.projectId) {
+          const ids = [...openProjectTabs.keys()];
+          const index = ids.indexOf(closeProjectTab);
+          const next = ids[index + 1] || ids[index - 1];
+          if (next) {
+            if (!await openProject(next)) return;
+          } else {
+            if (!await saveBeforeOpeningProject()) return;
+            if (state.projectId !== closeProjectTab) return;
+            clearCurrentProject();
+            openView('projects');
+          }
+          forgetProjectTab(closeProjectTab);
+          const selected = projectTabList.querySelector('[aria-current="true"]');
+          (selected || $('#breadcrumbProjectsBtn'))?.focus({preventScroll:true});
+        } else if (closeProjectTab) forgetProjectTab(closeProjectTab);
+      } finally {
+        projectTabActionPending = false;
+      }
+    }
+    projectTabList?.addEventListener('click', handleProjectTabAction);
+    projectTabList?.addEventListener('wheel', event => {
+      if (projectTabList.scrollWidth <= projectTabList.clientWidth + 1) return;
+      const rawDelta = Math.abs(event.deltaX) >= Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (!rawDelta) return;
+      const delta = event.deltaMode === 1 ? rawDelta * 16
+        : event.deltaMode === 2 ? rawDelta * projectTabList.clientWidth
+        : rawDelta;
+      const before = projectTabList.scrollLeft;
+      projectTabList.scrollLeft = before + delta;
+      if (projectTabList.scrollLeft !== before) event.preventDefault();
+    }, {passive:false});
+    $('#projectTabAdd')?.addEventListener('click', handleProjectTabAction);
+
     function setHeaderContext(isCanvas) {
-      const separator = $('.breadcrumb-separator');
-      const projectName = $('#projectName');
       const editTitle = $('#editTitleBtn');
-      [separator, projectName, editTitle].forEach(element => { if (element) element.hidden = !isCanvas; });
+      if (editTitle) editTitle.hidden = !isCanvas;
+      renderProjectTabs();
     }
 
     function setSidebarHidden(hidden, notify = true) {
@@ -815,6 +946,10 @@ return {local:true,amount:0,requiredBalance:0,balance:0,canAfford:true};
 return {box:null,refresh(){},dispose(){}};
     }
     window.CanvasFlowMountQuote=mountSurfaceQuote;
+    const directorCanvasJobs=new WeakMap(),directorAttachJobs=new WeakMap();
+    let directorComposerNode=null,directorModelRequest=0,directorMentionMenu=null;
+    let directorModelOptions = [{value:'', label:'项目文本模型'}];
+    let directorModelPreference = '';
     for(const type of ['input','change','click'])document.addEventListener(type,()=>{for(const item of surfaceQuotes)item.schedule();});
     setInterval(()=>{if(!document.hidden)for(const item of surfaceQuotes)item.refresh();},5000);
 
@@ -843,6 +978,9 @@ return {box:null,refresh(){},dispose(){}};
     }
     function enforceVideoModelSettings(){
       const model=currentVideoModelEntry();if(!model)return;const rows=specRowsFor('video',model),doc=currentModelContract(model),settings=state.generationSettings;
+      // A project can finish loading after the registry and restore a stale model ID.
+      // Submit the same available model whose controls we display.
+      settings.modelId = model.id;
       if (videoHasDuration(rows, doc, model)) settings.duration = `${videoDurationSeconds(settings.duration)} 秒`;
       else delete settings.duration;
       if (!rows) return;
@@ -975,7 +1113,14 @@ return {box:null,refresh(){},dispose(){}};
       const headers = { 'Content-Type': 'application/json', ...workspaceHeader(), ...(fetchOptions.headers || {}) };
       try {
         // headers 必须在 fetchOptions 之后展开，否则调用方传了 headers 就会把工作区标识整个顶掉。
-        if (String(fetchOptions.method||'GET').toUpperCase()==='POST' && BILLABLE_API_PATHS.has(path)) await preflightGeneration(path,JSON.parse(fetchOptions.body||'{}'));
+        if (String(fetchOptions.method||'GET').toUpperCase()==='POST' && BILLABLE_API_PATHS.has(path)) {
+          const request = JSON.parse(fetchOptions.body || '{}');
+          if (fetchOptions.body?.length >= 4000000) {
+            await storeInlineReferences([request.referenceImages, request.sourceAudios], headers);
+            fetchOptions.body = JSON.stringify(request);
+          }
+          await preflightGeneration(path, request);
+        }
         const response = await fetch(path, { ...fetchOptions, headers });
         const payload = await response.json().catch(() => ({}));
         if (!response.ok) {
@@ -996,7 +1141,7 @@ return {box:null,refresh(){},dispose(){}};
     // 大文件（视频等）上传：**发原始二进制**，不走 api() 的 JSON 通道。
     // 原因：read_json 有 8MB 上限且要过 JSON/base64（体积再涨 33%），视频必然爆。
     // 返回 {mediaId, url, kind, size}，url 形如 `/media/media-<uuid>.mp4`。
-    async function uploadMediaFile(file, {throwOnError = false} = {}) {
+    async function uploadMediaFile(file, {throwOnError = false, scope = workspaceHeader()} = {}) {
       if (!file) return null;
       try {
         const response = await fetch('/api/media', {
@@ -1005,12 +1150,16 @@ return {box:null,refresh(){},dispose(){}};
             'Content-Type': file.type || 'application/octet-stream',
             'X-Media-Type': file.type || '',
             'X-Media-Name': encodeURIComponent(file.name || ''),
-            ...workspaceHeader(),
+            ...scope,
           },
           body: file,
         });
         const payload = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(payload.message || payload.error || `HTTP ${response.status}`);
+        if (!response.ok) {
+          const error = new Error(payload.message || payload.error || `HTTP ${response.status}`);
+          error.code = payload.error;
+          throw error;
+        }
         return payload.media || null;
       } catch (error) {
         console.warn('[CanvasFlow Media]', error.message);
@@ -1062,12 +1211,14 @@ return {box:null,refresh(){},dispose(){}};
         ...(node.dataset.audioComposer ? {audioComposer: readAudioComposer(node)} : {}),
         generationJobId: node.dataset.generationJobId || '',
         appliedGenerationJobId: node.dataset.appliedGenerationJobId || '',
+        ...(node.dataset.dubbingJobId ? {dubbingJobId:node.dataset.dubbingJobId, dubbingLanguage:node.dataset.dubbingLanguage} : {}),
         ...(node.dataset.mediaReplaced === 'true' ? {mediaReplaced: true} : {}),
         generated: node.dataset.generated === 'true',
         jobStatus: node.dataset.jobStatus || '',
         jobError: node.dataset.jobError || '',
         videoUrl: node.dataset.videoUrl || node.querySelector('.output-preview')?.dataset.videoUrl || '',
         sourceDirectorId: node.dataset.sourceDirectorId || '',
+        ...(node.dataset.directorContinueFromNodeKey ? {directorContinueFromNodeKey:node.dataset.directorContinueFromNodeKey} : {}),
         ...(node.dataset.trimEnd !== undefined ? {trimStart:Number(node.dataset.trimStart || 0),trimEnd:Number(node.dataset.trimEnd)} : {}),
         ...(node.dataset.videoTool === 'depth' ? {videoTool:'depth', depthProviderName:node.dataset.depthProviderName} : {}),
         jobId: node.dataset.jobId || '',
@@ -1084,6 +1235,7 @@ return {box:null,refresh(){},dispose(){}};
 
         imageProjection: node.dataset.imageProjection || '',
         aspectRatio: node.dataset.aspectRatio || '',
+        ...(node.dataset.frameAspect ? {frameAspect:node.dataset.frameAspect} : {}),
         resolution: node.dataset.resolution || '',
         dimension: node.querySelector('.media-dimension')?.textContent?.trim() || '',
         // ★★★ 节点级整体缩放（角色参考卡片 0.6 / 三视图按行宽算）与媒体真实比例（高/宽）。
@@ -1104,13 +1256,16 @@ return {box:null,refresh(){},dispose(){}};
         } : {}),
         ...(node.dataset.node === 'director' ? {
           directorProject: node.dataset.directorProject || '',
+          ...(node.dataset.directorComposer ? {directorComposer: JSON.parse(node.dataset.directorComposer)} : {}),
         } : {}),
         // 文本节点支持富文本：只有真的带标签时才写 copyHtml，纯文本继续走 copy 字段（旧数据零迁移）。
         ...(node.dataset.node === 'prompt' ? {
           copyHtml: promptCopyHtml(node),
           textInstruction: node.dataset.textInstruction || '',
         } : {}),
-        imageHistory: node.dataset.imageHistory || '',
+        ...(node.dataset.imageHistory ? {imageHistory: readImageHistory(node)} : {}),
+        ...(node.dataset.outpaintDraft ? {outpaintDraft:readOutpaintDraft(node)} : {}),
+        ...(node.dataset.outpaintHistory ? {outpaintHistory:JSON.parse(node.dataset.outpaintHistory)} : {}),
         groupId: node.dataset.groupId || '',
 
 
@@ -1138,7 +1293,7 @@ return {box:null,refresh(){},dispose(){}};
 
     function historySnapshot() {
       const editor = singleSelectedNode();
-      return { ...graphSnapshot(), modelPrompt:state.modelPrompt || '', zoom: state.zoom, panX: state.panX, panY: state.panY, projectName: state.projectName,
+      return { ...graphSnapshot(), modelPrompt:state.modelPrompt || '', ...savedCanvasViewport(), projectName: state.projectName,
         ...(editor?.dataset.node === 'element-replace' ? {elementEditorId:editor.dataset.nodeId} : {}) };
     }
 
@@ -1270,8 +1425,17 @@ return {box:null,refresh(){},dispose(){}};
       //   关闭编辑器时由 closeMultiAngleEditor / closeRelightEditor 调这里恢复。
       if (multiAngleSession || relightSession) { dock.classList.remove('is-open'); return; }
       const node = singleSelectedNode();
-
-      if (!node || !node.offsetParent || ['director','shot-breakdown','element-replace'].includes(node.dataset.node) || (node.dataset.mediaPromptAbsent && !node.dataset.generationProfile)) {
+      if (node !== observedCard) {
+        cardSizeObserver.disconnect();
+        observedCard = node;
+        if (node) cardSizeObserver.observe(node);
+      }
+      const director=node?.dataset.node==='director';
+      if(directorComposerNode!==node&&directorComposerNode){directorMentionMenu?.close();const waiting=directorCanvasJobs.get(directorComposerNode);if(waiting)waiting.openAfter=false;}
+      if(!director)directorComposerNode=null;
+      dock.classList.toggle('director-node-composer',director);
+      $('#directorCanvasComposer').hidden=!director;
+      if (!node || !node.offsetParent || ['shot-breakdown','element-replace','sourcefile','sequence'].includes(node.dataset.node) || (!director&&node.dataset.mediaPromptAbsent && !node.dataset.generationProfile)) {
         disposeAudioRecording();
         dock.classList.remove('is-open');
         return;
@@ -1286,80 +1450,28 @@ return {box:null,refresh(){},dispose(){}};
       const useAudioViewport = node.dataset.node === 'audio' && wrapRect.width < 360;
       dock.toggleAttribute('data-audio-viewport', useAudioViewport);
       if (useAudioViewport) return;
-      // 贴卡下方、水平居中于卡片；间距屏幕恒定 14px。dock 的 offsetParent 就是 #canvasWrap
-      // （position:relative），所以直接用 wrap 内坐标写 left/top。
-      //
-      // ★★★ r877：**水平方向也要夹**。r876 只夹了竖直方向，线上仍然溢出 —— 因为
-      //   `.prompt-dock.dock-attached:not(.non-video-context){ width:min(880px,100vw-48px) }`
-      //   在视频节点下把底栏撑到 **880px**，而 `#canvasWrap` 的宽度是 `视口 - 侧栏`，
-      //   1080 窗口下只有 **840px** —— **底栏天生比画布宽 40px**，再叠加「居中于节点」
-      //   （节点靠右/靠左时中心偏出去）→ 左或右单边能溢出到 200px+，
-      //   症状就是用户截图里「底栏右半边（含 系统 胶囊、发送键、提醒条右端）被切掉」。
-      //   实测（1080×726，选中靠右视频节点）：dock 880px，`l:459 r:1339`，画布 `l:240 r:1080`
-      //   → **右缘溢出 259px**；竖直夹取已生效（`clamped:1`）却仍有残边，就是这一层。
-      //
-      // 夹取统一规则（三段，顺序不能换）：
-      //   ① 先按「贴节点下方 + 居中于节点」赋 left/top 并**强制重排**，读到真实宽高
-      //      （提醒条是 `[hidden]` 切换的，底栏高度会在 281↔321 之间变）；
-      //   ② 水平：`transform:translateX(-50%)` 意味着 left 是**中心**，所以要把 `center ± w/2`
-      //      收进 `[GAP, usableW-GAP]`。★ 底栏比画布宽时（上面的 880 vs 840）**改为左对齐**，
-      //      即 `center = GAP + w/2`，让它在画布内尽量靠左铺开（比居中两边都裁要好）；
-      //   ③ 竖直：下方空间不够 → 整体上移保住下缘；上移后顶到画布顶 → 反向下压保住上缘。
-      //      ★ 极端情况（底栏比画布还高）下「上缘优先」：允许底部溢出，因为顶部被裁会让
-      //        用户连输入框都看不到。
-      const wantedLeft = rect.left - wrapRect.left + rect.width / 2;   // 期望中心（wrap 内坐标）
-      const wantedTop = rect.bottom - wrapRect.top + 14;
-      // ★★★ r877 关键一步：**先把底栏宽度上限压到画布宽度**，再摆位。
-      //   否则「880px 的底栏放进 840px 的画布」无论怎么摆都会溢出 40px（数学上无解）——
-      //   只夹位置不改宽度 = 白夹。（这是 r876 修不干净的最后一层根因。）
-      //   用 maxWidth 而不是 width，这样窄画布时才生效、宽画布保持 CSS 的 880px 原样。
-      // ★ dock 是 #canvasWrap 的直接子节点、在 #canvasStage 之外 → **不吃画布缩放**，
-      //   所以它的 offsetWidth/Height 就是 wrap 坐标系里的真实尺寸，不需要任何缩放换算。
-      const GAP = 8;                       // 与画布边缘保留的呼吸距离
-      const usableW = wrapRect.width;
-      const usableH = wrapRect.height;     // 画布可视高度（= dock 的定位坐标空间高度）
-      // ★★★ 收敛测量：压宽度会让「一行装不下的」底栏内容**换行 → 高度变大**，
-      //   而「高度变大」又会让竖直夹取的位置变化。所以不能在写完 maxWidth 的同一次读里
-      //   就定稿 —— 要「写宽度 → 读尺寸 → 摆位」迭代到稳定（通常 2 轮，上限 5 轮兜底）。
-      //   ★★ 踩过的坑：把 `dock.style.maxWidth=...` 写在循环**外面** → 第一次读到的还是
-      //      「换行前」的旧高度（247），算出来的 top=405，但渲染后底栏已经变成 281 高 →
-      //      下缘照样溢出 26px。**必须在每轮迭代里都重写一次 maxWidth 触发重排**，
-      //      第二轮才读得到换行后的真实高度。
-      const maxW = Math.max(usableW - GAP * 2, 160);
-      let dockW = 0;
-      let dockH = 0;
-      let left = wantedLeft;
-      let top = wantedTop;
-      for (let iter = 0; iter < 5; iter += 1) {
-        dock.style.maxWidth = `${maxW}px`;      // ★ 每轮都写 → 强制重排，读到当前真实尺寸
-        dock.style.left = `${wantedLeft}px`;
-        dock.style.top = `${wantedTop}px`;
-        const w = dock.offsetWidth || 0;
-        const h = dock.offsetHeight || 0;
-        // ---- ② 水平夹取（`translateX(-50%)` ⇒ left 是中心，要保证 center±w/2 在界内）----
-        let nextLeft = wantedLeft;
-        if (w > usableW - GAP * 2) {
-          nextLeft = GAP + w / 2;                                   // 仍比画布宽（极小视口）→ 左对齐
-        } else {
-          const minC = GAP + w / 2;
-          const maxC = usableW - GAP - w / 2;
-          if (nextLeft < minC) nextLeft = minC;                     // 左缘收进画布
-          if (nextLeft > maxC) nextLeft = maxC;                     // 右缘收进画布
-        }
-        // ---- ③ 竖直夹取 ----
-        let nextTop = wantedTop;
-        if (nextTop + h > usableH - GAP) nextTop = usableH - GAP - h;   // 下缘收进画布
-        if (nextTop < GAP) nextTop = GAP;                               // 上缘收进画布
-        const settled = (w === dockW && h === dockH && nextLeft === left && nextTop === top);
-        dockW = w; dockH = h; left = nextLeft; top = nextTop;
-        dock.style.left = `${left}px`;
-        dock.style.top = `${top}px`;
-        if (settled) break;
-      }
+      // Nodes scale in canvas space. The composer lives outside the zoomed stage
+      // and keeps its CSS size, with a gap measured in canvas units.
+      const wantedLeft = rect.left - wrapRect.left + rect.width / 2;
+      const wantedTop = rect.bottom - wrapRect.top + (director ? 12 : 16) * state.zoom;
+      const inset = 8;
+      dock.style.maxWidth = Math.max(0, wrapRect.width - 2 * inset) + 'px';
+      const halfWidth = dock.offsetWidth / 2;
+      const left = Math.max(inset + halfWidth, Math.min(wantedLeft, wrapRect.width - inset - halfWidth));
+      const composer = $('#agentComposerDock');
+      const composerRect = composer?.getBoundingClientRect();
+      const overlapsComposer = composerRect && composer.checkVisibility({checkVisibilityCSS: true})
+        && wrapRect.left + left + halfWidth > composerRect.left
+        && wrapRect.left + left - halfWidth < composerRect.right;
+      const bottom = overlapsComposer ? composerRect.top - wrapRect.top - 10 : wrapRect.height - inset;
+      const top = Math.max(inset, Math.min(wantedTop, bottom - dock.offsetHeight));
+      dock.style.left = left + 'px';
+      dock.style.top = top + 'px';
       // ★ 记住「贴节点」的原位，供其它地方（如展开收起）还原；纯信息，不参与布局。
       dock.dataset.dockWantedTop = String(Math.round(wantedTop));
       dock.dataset.dockWantedLeft = String(Math.round(wantedLeft));
       dock.dataset.dockClamped = (top !== wantedTop || left !== wantedLeft) ? '1' : '';
+      dockPopover?.position();
     }
 
 
@@ -1373,6 +1485,8 @@ return {box:null,refresh(){},dispose(){}};
       positionGridSplitPopover();
       positionGroupToolbar();
       positionDockToNode();
+      syncCanvasAgentContext?.();
+      positionCanvasAgentMarks?.();
       // ★ 预设面板已停用（绑定预设不再渲染节点下方面板，提示词落到底部输入框），
       //   所以这里不再需要 `syncNodePresetPanelPositions()`。
     }
@@ -1385,6 +1499,40 @@ return {box:null,refresh(){},dispose(){}};
     let saveRetryTimer = 0;
     let saveRetryDelay = 5000;
     let savedCanvasSignature = '';
+    let lastLocalSnapshot = null;
+    function cacheProjectSnapshot(payload) {
+      // The server signature omits previewData. Only deduplicate complete local copies
+      // successfully written by this window, and never skip the authoritative offline save.
+      let serialized;
+      if (!isStandaloneFile()) {
+        try {
+          serialized = JSON.stringify(payload);
+          if (lastLocalSnapshot?.serialized === serialized && lastLocalSnapshot.epoch === state.canvasEpoch) {
+            const current = localStorage.getItem('canvasflow-project');
+            const list = localStorage.getItem('canvasflow-projects');
+            const hasCurrent = current && current !== 'null';
+            const hasList = list && list !== 'null';
+            // Another window may have written a newer version. Repair a missing mirror
+            // from its surviving counterpart, never from this idle window's old canvas.
+            if (hasCurrent && hasList) return current === serialized;
+            if (hasList) {
+              const stored = localProjectsStorage.get()?.find(item => item.id === payload.projectId);
+              return Boolean(stored && safeStorage.set(stored));
+            }
+            if (hasCurrent) {
+              const stored = safeStorage.get();
+              return stored?.projectId === payload.projectId && writeLocalProject(stored);
+            }
+          }
+        } catch { return false; }
+      }
+      lastLocalSnapshot = null;
+      if (!writeLocalProject(payload)) return false;
+      if (safeStorage.set(payload, serialized) && serialized) {
+        lastLocalSnapshot = {serialized, epoch:state.canvasEpoch};
+      }
+      return true;
+    }
     function canvasSignature(snapshot) {
       return JSON.stringify({ ...snapshot, shared:Boolean(state.projectShared) }, (key, value) =>
         key === 'previewData' ? undefined : value);
@@ -1514,10 +1662,14 @@ return {box:null,refresh(){},dispose(){}};
       }
     });
 
+    function savedCanvasViewport() {
+      if (state.outpaintEditor) return state.outpaintEditor.view;
+      return {zoom:state.zoom,panX:state.panX,panY:state.panY};
+    }
     function projectSnapshot(graph = graphSnapshot()) {
       return {
         projectId: state.projectId, projectName: state.projectName, description: state.projectDescription || '',
-        nodeCount: graph.nodes.length, zoom: state.zoom, panX: state.panX, panY: state.panY,
+        nodeCount: graph.nodes.length, ...savedCanvasViewport(),
         advancedSettings: state.advancedSettings, generationSettings: state.generationSettings,
         imageGenerationSettings: state.imageGenerationSettings, modelPrompt: state.modelPrompt || '',
         references: state.references || [], jobBindings: state.jobBindings || [], ...graph
@@ -1539,9 +1691,9 @@ return {box:null,refresh(){},dispose(){}};
       if (state.projectIsDraft) state.draftPersistenceRequested = true;
       const user = currentUser();
       const owner = { id: state.projectOwnerId || user.id, name: state.projectOwnerName || user.name, avatar: state.projectOwnerAvatar || user.avatar };
-      const payload = { ...projectSnapshot(graph), ownerId: owner.id, ownerName: owner.name, ownerAvatar: owner.avatar, shared: Boolean(state.projectShared) };
-      const savedLocally = writeLocalProject(payload);
-      if (savedLocally) safeStorage.set(payload);
+      const canvas = projectSnapshot(graph);
+      const payload = { ...canvas, ownerId: owner.id, ownerName: owner.name, ownerAvatar: owner.avatar, shared: Boolean(state.projectShared) };
+      const savedLocally = cacheProjectSnapshot(payload);
       const status = $('#saveStatus');
       if (isStandaloneFile()) {
         if (!savedLocally) {
@@ -1550,6 +1702,11 @@ return {box:null,refresh(){},dispose(){}};
         }
         if (state.projectIsDraft) { state.projectIsDraft=false; state.lastOpenedProjectId=saveProjectId; updateProjectUrl(saveProjectId); }
         if (status) status.textContent='已保存到本机';
+        return true;
+      }
+      const signature = canvasSignature(canvas);
+      if (!state.projectIsDraft && !pendingProjectSnapshots.has(saveProjectId) && !projectSaveQueue.blocked(saveProjectId) && signature === savedCanvasSignature) {
+        if (status) status.textContent = '已自动保存';
         return true;
       }
       if (status&&state.projectId===saveProjectId) status.textContent = '保存中…';
@@ -1561,11 +1718,6 @@ return {box:null,refresh(){},dispose(){}};
       const refsChanged = pendingProjectSnapshots.has(saveProjectId) || refsSig !== state.lastRefsSig;
       // 分镜格子的预览图与节点预览同理：base64 只进本机缓存，服务器只保留 previewAsset 引用。
       const serverPayload = { ...payload, createDraft:Boolean(state.projectIsDraft), revision: state.projectRevision, nodes: graph.nodes.map(({ previewData, ...rest }) => ({ ...rest, cells: Array.isArray(rest.cells) ? rest.cells.map(({ previewData: _cellPreview, ...cellRest }) => cellRest) : undefined })) };
-      const signature = canvasSignature(projectSnapshot(graph));
-      if (!state.projectIsDraft && !pendingProjectSnapshots.has(saveProjectId) && !projectSaveQueue.blocked(saveProjectId) && signature === savedCanvasSignature) {
-        if (status) status.textContent = '已自动保存';
-        return true;
-      }
       const snapshot = {scope:recoveryPrefix(), data:{...serverPayload}};
       delete snapshot.data.revision;
       delete snapshot.data.createDraft;
@@ -1609,9 +1761,9 @@ return {box:null,refresh(){},dispose(){}};
       return await saveProject() !== false;
     });
 
-    function loadProject() {
+    function loadProject(initialViewEpoch = navigationEpoch) {
       const requestedProjectId = new URLSearchParams(location.search).get('project');
-      if (!requestedProjectId) { beginDraftCanvas(); return; }
+      if (!requestedProjectId) { beginDraftCanvas({activate: navigationEpoch === initialViewEpoch}); return; }
       state.projectIsDraft = false;
       // ★★ 带 ?project= 打开时**先关闸门**：项目数据没到位之前，任何自动保存都不许写回。
       //    否则页面会停在 HTML 的默认三节点图上，一保存就把用户项目冲掉。
@@ -1664,13 +1816,13 @@ return {box:null,refresh(){},dispose(){}};
             || JSON.stringify(headers) !== JSON.stringify(workspaceHeader())) return;
         if (result?.error === 'workspace_mismatch') {
           clearCurrentProject();
-          openView('projects');
+          if (navigationEpoch === initialViewEpoch) openView('projects');
           showToast('这个项目属于另一个工作区，请切换到对应工作区打开', 'ⓘ');
           window.CanvasFlowStartup?.ready();
           return;
         }
         if (result?.missing) {
-          activateFallbackProject();
+          activateFallbackProject(navigationEpoch === initialViewEpoch);
           return;
         }
         const project = result?.project;
@@ -1698,6 +1850,7 @@ return {box:null,refresh(){},dispose(){}};
         if (name) name.textContent = state.projectName;
         updateNodeCount(); updateTransform(); resetHistoryBaseline(); syncAdvancedSettings(); syncGenerationControls(); syncInspectorToNode($('.flow-node.selected'));
         savedCanvasSignature = canvasSignature(projectSnapshot());
+        restorePendingCameraMotion();
         resumeJobBindings();
         resumeGenerationJobs();
         window.CanvasFlowStartup?.ready();
@@ -1722,7 +1875,7 @@ return {box:null,refresh(){},dispose(){}};
       syncCanvasEmptyState();
     }
 
-    function beginDraftCanvas() {
+    function beginDraftCanvas({activate = true} = {}) {
       clearCurrentProject();
       state.isRestoring = true;
       state.projectId = `project-${crypto.randomUUID()}`;
@@ -1755,7 +1908,7 @@ return {box:null,refresh(){},dispose(){}};
       updateNodeCount(); updateTransform();
       resetGraphEdges();
       resetHistoryBaseline();
-      openCanvas();
+      if (activate) openCanvas();
     }
     async function newProject(options={}) {
       if (state.projectCreationPending) return;
@@ -1765,10 +1918,13 @@ return {box:null,refresh(){},dispose(){}};
       state.projectCreationPending = true;
       clearTimeout(state.saveTimer);
       try {
+        const signature = typeof projectSnapshot === 'function' && state.projectId && !state.projectLoadPending ? canvasSignature(projectSnapshot()) : null;
         if (state.projectId && !state.projectLoadPending && await saveProject() === false) {
           return showToast('当前项目尚未保存成功，请先重试保存，再新建项目', 'ⓘ');
         }
         if (requestId !== state.projectNavigationRequest || viewEpoch !== navigationEpoch || headers !== JSON.stringify(workspaceHeader())) return;
+        if (signature !== null && signature !== canvasSignature(projectSnapshot())) return showToast('当前画布还有未保存的改动，请保存后再新建', 'ⓘ');
+        if (typeof rememberDraftProjectTab === 'function') rememberDraftProjectTab();
         beginDraftCanvas();
         if(!options.silent)showToast('已打开新画布，添加节点后自动保存为项目', '＋');
         return state.projectId;
@@ -1941,7 +2097,7 @@ return {box:null,refresh(){},dispose(){}};
         renderMiniMap();
         positionMultiAngleEditor();
         positionRelightEditor();
-        if ($('#promptDock')?.classList.contains('audio-composer')) positionDockToNode();
+        positionDockToNode();
       });
       resize.observe(miniMapBoard);
       resize.observe(wrap);
@@ -2010,21 +2166,26 @@ return {box:null,refresh(){},dispose(){}};
       image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m4 17 5-5 4 4 3-3 4 4"/></svg>',
       video: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="12" height="12" rx="2"/><path d="m15 10 6-3v10l-6-3z"/></svg>',
       audio: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>',
+      sourcefile: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>',
       script: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4"/><path d="M9 12h7M9 16h5"/></svg>',
       director: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 21 8v8l-9 5-9-5V8z"/><path d="m3 8 9 5 9-5M12 13v8"/></svg>',
       upload: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
       history: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
     };
     const NODE_PALETTE_ITEMS = [
+      // Both canvas entry points use this list.
       { kind: 'prompt', title: '文本', icon: PALETTE_ICONS.text },
       { kind: 'image', title: '图片', icon: PALETTE_ICONS.image },
       { kind: 'model', title: '视频', icon: PALETTE_ICONS.video },
       { kind: 'audio', title: '音频', icon: PALETTE_ICONS.audio },
+      { kind: 'sourcefile', title: '源文件', icon: PALETTE_ICONS.sourcefile },
       { kind: 'script', title: '脚本', icon: PALETTE_ICONS.script },
       { kind: 'director', title: '导演台', icon: PALETTE_ICONS.director },
+      { kind: 'sequence', title: '序列', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="M4 10h16M9 5 7 10m7-5-2 5m7-5-2 5"/></svg>' },
     ];
     let nodePaletteEl = null;
-    let nodePaletteOrigin = { left: 0, top: 0 };
+    let nodePaletteAnchor = null;
+    const nodePaletteKeys = { t:'prompt', i:'image', v:'model', u:'upload' };
     // 屏幕坐标 → 画布 flow 坐标（stage 的 translate + scale 的逆变换）。
     function canvasPointFromClient(clientX, clientY) {
       const rect = wrap?.getBoundingClientRect();
@@ -2036,66 +2197,98 @@ return {box:null,refresh(){},dispose(){}};
       };
     }
     function onPaletteOutside(event) {
-      if (nodePaletteEl && !nodePaletteEl.contains(event.target)) closeNodePalette();
+      if (!nodePaletteEl?.contains(event.target) && !nodePaletteAnchor?.contains(event.target)) closeNodePalette();
     }
     function onPaletteKey(event) {
-      if (event.key !== 'Escape') return;
+      if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey) return;
+      const buttons = [...nodePaletteEl.querySelectorAll('button')];
+      if (event.key === 'Escape') closeNodePalette(true);
+      else if (event.key === 'Home') buttons[0].focus();
+      else if (event.key === 'End') buttons.at(-1).focus();
+      else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        const index = buttons.indexOf(document.activeElement);
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        const next = index < 0 && step < 0 ? buttons.length - 1 : (index + step + buttons.length) % buttons.length;
+        buttons[next].focus();
+      } else {
+        const kind = nodePaletteKeys[event.key.toLowerCase()];
+        if (!kind || isTyping() || event.repeat) return;
+        buttons.find(button => button.dataset.paletteNode === kind || button.dataset.paletteAction === kind)?.click();
+      }
       event.preventDefault();
-      event.stopPropagation();
-      closeNodePalette();
+      event.stopImmediatePropagation();
     }
-    function closeNodePalette() {
+    function closeNodePalette(restoreFocus = false) {
+      if (!nodePaletteEl) return;
       document.removeEventListener('pointerdown', onPaletteOutside, true);
       document.removeEventListener('keydown', onPaletteKey, true);
-      nodePaletteEl?.remove();
+      window.removeEventListener('resize', positionAnchoredNodePalette);
+      nodePaletteEl.remove();
       nodePaletteEl = null;
+      nodePaletteAnchor?.setAttribute('aria-expanded', 'false');
+      if (restoreFocus) nodePaletteAnchor?.focus({preventScroll:true});
+      nodePaletteAnchor = null;
     }
-    function openNodePalette(clientX, clientY) {
+    function positionAnchoredNodePalette() {
+      const {right, top} = nodePaletteAnchor.getBoundingClientRect();
+      const bottom = Math.max(8, innerHeight - top + 10);
+      nodePaletteEl.style.maxHeight = Math.max(34, innerHeight - bottom - 8) + 'px';
+      nodePaletteEl.style.left = Math.max(8, Math.min(innerWidth - nodePaletteEl.offsetWidth - 8, right - nodePaletteEl.offsetWidth)) + 'px';
+      nodePaletteEl.style.bottom = bottom + 'px';
+    }
+    function openNodePalette(clientX, clientY, {anchor = null, focus = false} = {}) {
       closeNodePalette();
       const el = document.createElement('div');
+      el.id = 'canvasNodePalette';
       el.className = 'ftv-palette';
       el.setAttribute('role', 'menu');
       el.setAttribute('aria-label', '添加节点与资源');
       el.innerHTML = `<div class="ftv-palette__group-title">添加节点</div>
-        <div class="ftv-palette__list">${NODE_PALETTE_ITEMS.map(item => `<button class="ftv-palette__menu-item" type="button" role="menuitem" data-palette-node="${item.kind}"><span class="ftv-palette__menu-item-icon">${item.icon}</span><span class="ftv-palette__menu-item-title">${item.title}</span></button>`).join('')}</div>
+        <div class="ftv-palette__list">${NODE_PALETTE_ITEMS.map(({kind, title, icon}) => paletteItem('node', kind, title, icon)).join('')}</div>
         <div class="ftv-palette__divider"></div>
         <div class="ftv-palette__group-title">添加资源</div>
         <div class="ftv-palette__list">
-          <button class="ftv-palette__menu-item" type="button" role="menuitem" data-palette-action="upload"><span class="ftv-palette__menu-item-icon">${PALETTE_ICONS.upload}</span><span class="ftv-palette__menu-item-title">上传</span></button>
-          <button class="ftv-palette__menu-item" type="button" role="menuitem" data-palette-action="history"><span class="ftv-palette__menu-item-icon">${PALETTE_ICONS.history}</span><span class="ftv-palette__menu-item-title">从生成历史选择</span></button>
+          ${paletteItem('action', 'upload', '上传', PALETTE_ICONS.upload)}
+          ${paletteItem('action', 'history', '从生成历史选择', PALETTE_ICONS.history)}
         </div>`;
       document.body.appendChild(el);
-      // 夹在视口内，避免贴边时被裁掉。
-      const w = el.offsetWidth, h = el.offsetHeight;
-      el.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, clientX))}px`;
-      el.style.top = `${Math.max(8, Math.min(window.innerHeight - h - 8, clientY))}px`;
       nodePaletteEl = el;
-      nodePaletteOrigin = canvasPointFromClient(clientX, clientY);
+      nodePaletteAnchor = anchor;
+      if (anchor) {
+        anchor.setAttribute('aria-expanded', 'true');
+        positionAnchoredNodePalette();
+        window.addEventListener('resize', positionAnchoredNodePalette);
+      } else {
+        el.style.left = Math.max(8, Math.min(innerWidth - el.offsetWidth - 8, clientX)) + 'px';
+        el.style.top = Math.max(8, Math.min(innerHeight - el.offsetHeight - 8, clientY)) + 'px';
+      }
+      const origin = canvasPointFromClient(clientX, clientY);
       el.addEventListener('click', event => {
-        const nodeBtn = event.target.closest('[data-palette-node]');
-        if (nodeBtn) {
-          event.preventDefault();
-          const kind = nodeBtn.dataset.paletteNode;
-          closeNodePalette();
-          return void addNode(kind, { near: nodePaletteOrigin, exact: true });
-        }
-        const actionBtn = event.target.closest('[data-palette-action]');
-        if (!actionBtn) return;
-        event.preventDefault();
-        const action = actionBtn.dataset.paletteAction;
-        const origin = nodePaletteOrigin;
-        closeNodePalette();
-        if (action === 'upload') {
+        const item = event.target.closest('button');
+        if (!item) return;
+        const {paletteNode:kind, paletteAction:action} = item.dataset;
+        closeNodePalette(true);
+        if (!requireCurrentProject()) return;
+        if (kind) {
+          const node = addNode(kind, anchor ? {silent:true} : {near:origin, exact:true});
+          if (node && anchor) canvasAgentFly(node, '已添加「' + nodeLabel(node) + '」');
+        } else if (action === 'upload') {
+          const fileInput = $('#fileInput');
           pendingUploadMode = 'node';
           state.pendingMediaNodeId = null;
-          $('#fileInput')?.click();
-          return;
+          fileInput.accept = 'image/*,video/*,audio/*';
+          fileInput.click();
+        } else if (action === 'history') {
+          void openGenerationHistoryPicker(origin);
         }
-        if (action === 'history') return void openGenerationHistoryPicker(origin);
       });
-      // 延后一拍再挂外部点击监听，否则当前这次 dblclick 会立刻把菜单关掉。
-      setTimeout(() => document.addEventListener('pointerdown', onPaletteOutside, true), 0);
+      document.addEventListener('pointerdown', onPaletteOutside, true);
       document.addEventListener('keydown', onPaletteKey, true);
+      if (focus) el.querySelector('button').focus({preventScroll:true});
+    }
+    function paletteItem(type, value, title, icon) {
+      const key = Object.keys(nodePaletteKeys).find(key => nodePaletteKeys[key] === value);
+      return `<button class="ftv-palette__menu-item" type="button" role="menuitem" data-palette-${type}="${value}"${key ? ' aria-keyshortcuts="' + key.toUpperCase() + '"' : ''}><span class="ftv-palette__menu-item-icon" aria-hidden="true">${icon}</span><span class="ftv-palette__menu-item-title">${title}</span></button>`;
     }
     const mediaReplacementRequests = new WeakMap();
     const replacementLabels = {image:'图片', video:'视频', audio:'音频'};
@@ -2145,7 +2338,9 @@ return {box:null,refresh(){},dispose(){}};
         submittingAudioNodes.has(node) || node.querySelector('.generating') ||
         (state.jobBindings || []).some(binding => binding.outputId === node.dataset.nodeId && !binding.done);
       const original = identity();
-      if (!original || busy()) return;
+      // 视频工具栏在没有成片时也提供「替换素材」，允许从这里首次导入。
+      if (!original && kind !== 'video') return;
+      if (busy()) return showToast('当前节点正在处理任务，请完成后再替换素材', 'ⓘ');
       if (quickActionMenu && quickActionMenu.anchor !== anchor) closeQuickActionMenu();
       const context = generationContext(node);
       const previousJob = node.dataset.generationJobId;
@@ -2214,7 +2409,7 @@ return {box:null,refresh(){},dispose(){}};
           if (kind === 'video' || generated) node.dataset.generated = 'true';
           else delete node.dataset.generated;
           node.dataset.mediaReplaced = 'true';
-          for (const key of ['jobId','generationJobId','appliedGenerationJobId','jobStatus','jobError']) delete node.dataset[key];
+          for (const key of ['jobId','generationJobId','appliedGenerationJobId','jobStatus','jobError','dubbingJobId','dubbingLanguage']) delete node.dataset[key];
           state.jobBindings = (state.jobBindings || []).filter(binding => binding.outputId !== node.dataset.nodeId);
           node.dataset.mediaId = url.startsWith('/media/') ? url.slice('/media/'.length) : '';
           refreshQuickToolbarState();
@@ -2430,33 +2625,26 @@ return {box:null,refresh(){},dispose(){}};
       const prevIsMenu = Boolean(prev?.classList?.contains('script-popover--menu'));
       if (prevIsMenu) prev.remove();
       scriptPopoverBase = prevIsMenu ? (scriptPopoverBase || null) : prev;
-      const models = textModelsCache || [];
       const pop = document.createElement('div');
       pop.className = 'script-popover script-popover--menu';
-      pop.innerHTML = models.length
-        ? models.map(model => `<button type="button" class="script-popover__item${model.id === textModelId() ? ' is-active' : ''}" data-text-model="${escapeHtml(model.id)}">${escapeHtml(model.name)}</button>`).join('')
-        : '<div class="script-popover__hint">没有启用中的文本模型 —— 请到偏好设置 · 供应商设置里配置</div>';
+      function renderModels() {
+        const focusedId = pop.contains(document.activeElement) ? document.activeElement.dataset.textModel : null;
+        const models = textModelsCache || [];
+        pop.innerHTML = models.length
+          ? models.map(model => `<button type="button" class="script-popover__item${model.id === textModelId() ? ' is-active' : ''}" data-text-model="${escapeHtml(model.id)}">${escapeHtml(model.name)}</button>`).join('')
+          : '<div class="script-popover__hint">没有启用中的文本模型 —— 请到偏好设置 · 供应商设置里配置</div>';
+        if (focusedId) pop.querySelector(`[data-text-model="${CSS.escape(focusedId)}"]`)?.focus({preventScroll:true});
+      }
+      renderModels();
       document.body.appendChild(pop);
       // ★ 记录"是谁叫出来的"，供统一的 `toggleScriptPopover()` 做「再点一下收起」判断
       //   （底栏 `#textModelSelectBtn` / 最终提示词面板的 `[data-prompt-model]` 两处共用这份菜单）。
       //   ★ 用 `data-anchor`（与 `openScriptPopover` 同一套标识），不要再各写一套 `data.for`。
       const anchorKey = scriptPopoverAnchorKey(anchor);
       if (anchorKey) pop.dataset.anchor = anchorKey;
-      const rect = anchor.getBoundingClientRect();
-      // ★ 水平方向**对齐锚点左沿**（不是居中）—— 用户实测：「菜单盖住左侧「标准画质」胶囊」。
-      //   居中的话宽菜单会往左探出去盖住旁边的胶囊；左沿对齐不会越界。
-      //   ★ 同时夹在视口内（留 8px 边距），并给自身一个 max-height + 滚动：
-      //     「自身超长被截断」是因为菜单高度超过视口上方的可用空间却没有滚动条。
-      pop.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - (pop.offsetWidth || 220) - 8))}px`;
-      const menuH = pop.offsetHeight || 0;
-      const roomAbove = rect.top - 8;
-      if (menuH > roomAbove) {
-        pop.style.maxHeight = `${Math.max(120, roomAbove - 8)}px`;
-        pop.style.overflowY = 'auto';
-      }
-      // 底栏在屏幕下方，菜单**向上弹**
-      pop.style.top = `${Math.max(8, rect.top - (pop.offsetHeight || menuH) - 8)}px`;
-      pop.querySelectorAll('[data-text-model]').forEach(btn => btn.addEventListener('click', () => {
+      pop.addEventListener('click', event => {
+        const btn = event.target.closest('[data-text-model]');
+        if (!btn) return;
         localStorage.setItem(TEXT_MODEL_KEY, btn.dataset.textModel);
         updateTextModelLabel();
         // ★ 选完模型：只收菜单，**退回父弹窗**（用户还要继续点"立即合成提示词"）
@@ -2464,9 +2652,12 @@ return {box:null,refresh(){},dispose(){}};
         else closeScriptPopover();
         if (typeof onPick === 'function') onPick(btn.textContent.trim());
         showToast(`已切换文本模型：${btn.textContent.trim()}`, '✦');
-      }));
+      });
       scriptPopover = pop;
-      bindPopoverDismiss();
+      attachDockPopover(pop, anchor, closeScriptPopover);
+      if (anchor.closest('#promptDock')) {
+        void loadTextModels().then(() => { if (dockPopover?.panel === pop) renderModels(); });
+      } else bindPopoverDismiss();
     }
     function scriptAssets(node) {
       try {
@@ -2478,11 +2669,23 @@ return {box:null,refresh(){},dispose(){}};
     function scriptShotReady(shot) {
       return Boolean(String(shot?.description || '').trim());
     }
+    function scriptPromptReady(shot, track) {
+      const value = track === 'video' ? shot?.videoPrompt : shot?.prompt;
+      return typeof value === 'string' && Boolean(value.trim());
+    }
+    function scriptPromptsComplete(shot) {
+      return scriptPromptReady(shot, 'image') && scriptPromptReady(shot, 'video');
+    }
+    function invalidateScriptPrompts(shot) {
+      shot.prompt = '';
+      shot.videoPrompt = '';
+      shot.promptStatus = 'idle';
+    }
     function scriptStepState(node) {
       const shots = scriptShots(node);
       const assets = scriptAssets(node);
       const withImage = assets.filter(item => item.imageAsset || item.imageMedia).length;
-      const synthesized = shots.filter(shot => String(shot.prompt || '').trim()).length;
+      const synthesized = shots.filter(scriptPromptsComplete).length;
       const shotsReady = shots.length > 0 && shots.every(scriptShotReady);
       // ★★★ `assets.length === 0` 时 `0 === 0` 恒成立 → 空资产会算成「已完成」！
       //   这是「资产里都没东西却标绿」的真正根因（光拆 ready/passable 不够）——
@@ -2510,13 +2713,40 @@ return {box:null,refresh(){},dispose(){}};
     function renderScriptSteps(node) {
       const host = node?.querySelector('[data-script-steps]');
       if (!host) return;
-      const hasTable = scriptShots(node).length > 0 || scriptAssets(node).length > 0;
+      const shots = scriptShots(node);
+      const hasTable = shots.length > 0 || scriptAssets(node).length > 0;
+      const preview = node.querySelector('.script-shot-preview');
+      if (preview && preview._shots !== node.dataset.shots) {
+        preview._shots = node.dataset.shots;
+        preview.replaceChildren();
+        for (const [index, shot] of shots.slice(0, 3).entries()) {
+          const line = document.createElement('div');
+          const number = document.createElement('small');
+          const description = document.createElement('span');
+          number.textContent = String(index + 1).padStart(2, '0') + ' · ' + (shot.duration || '5s');
+          const text = String(shot.description || '').trim();
+          description.textContent = text.length > 80 ? Array.from(text).slice(0, 80).join('') + '…' : text || '待填写画面描述';
+          line.append(number, description);
+          preview.append(line);
+        }
+        if (shots.length > 3) {
+          const total = document.createElement('small');
+          total.textContent = '共 ' + shots.length + ' 个镜头';
+          preview.append(total);
+        }
+      }
       const hasEdge = (window.CanvasFlowConnections?.getEdges?.() || []).some(edge =>
         edge.target === node.dataset.nodeId || edge.source === node.dataset.nodeId);
       const view = hasTable ? 'table' : hasEdge ? 'pending' : 'starter';
       if (node.dataset.scriptView !== view) {
         node.dataset.scriptView = view;
         if (node.classList.contains('selected')) requestAnimationFrame(syncNodeOverlays);
+      }
+      const open = node.querySelector('[data-media-action="script-open"]');
+      if (open) {
+        const prepareAssets = view === 'pending' && upstreamLinkedRefs(node).some(ref => !ref.text && !ref.audio && !ref.video);
+        open.classList.toggle('is-asset-entry', prepareAssets);
+        open.textContent = prepareAssets ? '准备参考图资产' : '打开脚本节点 →';
       }
       if (!hasTable) return;
       const state = scriptStepState(node);
@@ -2588,6 +2818,7 @@ return {box:null,refresh(){},dispose(){}};
         remember();
         if (action === 'script-characters' && (node.dataset.scriptTheme || '') === previousTheme) {
           node.dataset.scriptTheme = examples.characterPrompt;
+          delete node.dataset.mediaPromptMentions;
         }
         appendScriptInputs(node, inputs);
       } catch (error) {
@@ -2716,6 +2947,7 @@ return {box:null,refresh(){},dispose(){}};
 
 
     let scriptPanelCtx = null;          // { node, stage }
+    const pendingScriptPromptRows = new WeakMap();
     const SCRIPT_STAGE_NEXT = {
       shots: { id: 'assets', label: '→ 下一步：准备资产' },
       assets: { id: 'prompts', label: '→ 下一步：合成提示词' },
@@ -2726,7 +2958,7 @@ return {box:null,refresh(){},dispose(){}};
       prompts: { id: '', label: '一键合成全部提示词', isPrimaryAction: true },
     };
     function scriptPanelEl() { return document.getElementById('scriptPanel'); }
-    function openScriptPanel(node) {
+    function openScriptPanel(node, stage = 'shots') {
       if (!node?.matches?.('.script-node')) return;
       let layer = scriptPanelEl();
       if (!layer) {
@@ -2753,11 +2985,10 @@ return {box:null,refresh(){},dispose(){}};
             <button type="button" class="script-btn is-primary" data-script-next></button>
           </footer>
         </section>`;
-        layer.hidden = true;
         document.body.appendChild(layer);
         bindScriptPanelEvents(layer);
       }
-      scriptPanelCtx = { node, stage: 'shots' };
+      scriptPanelCtx = {node, stage};
       layer.hidden = false;
       renderScriptPanel();
     }
@@ -2782,7 +3013,7 @@ return {box:null,refresh(){},dispose(){}};
       const nameEl = layer.querySelector('[data-script-name]');
       if (nameEl) nameEl.textContent = nodeLabel(node) || '脚本节点';
       const progress = layer.querySelector('[data-script-progress]');
-      if (progress) progress.textContent = `${done}/3 完成后可批量生视频`;
+      if (progress) progress.textContent = `已完成 ${done}/3 步`;
       const stages = layer.querySelector('[data-script-stages]');
       if (stages) {
         stages.innerHTML = SCRIPT_STEPS.map((step, index) => `<button type="button" class="script-stage${scriptPanelCtx.stage === step.id ? ' is-active' : ''}${state[step.id].ready ? ' is-done' : ''}" data-script-stage="${step.id}"><b>${index + 1}</b><span><strong>${step.label}</strong><small>${state[step.id].text}</small></span></button>${index < SCRIPT_STEPS.length - 1 ? '<i class="script-stage-arrow">→</i>' : ''}`).join('');
@@ -2991,7 +3222,7 @@ return {box:null,refresh(){},dispose(){}};
 
       const hasPrompt = Boolean(promptText || String(shot.videoPrompt || '').trim());
       const promptStage = (scriptPanelCtx && scriptPanelCtx.stage === 'prompts' && !hasPrompt) ? ' is-prompt-stage' : '';
-      const promptCell = shot.promptStatus === 'generating'
+      const promptCell = pendingScriptPromptRows.get(scriptPanelCtx?.node)?.has(shot.id)
         ? '<span class="script-prompt-empty">提示词生成中…</span>'
         : `<button type="button" class="script-cell-btn script-cell-btn--prompt${hasPrompt ? '' : ' is-empty'}" data-script-prompt-open="${shot.id}" title="点击打开提示词窗口，可查看内容，或重新让 AI 根据最新分镜信息合成">${escapeHtml(hasPrompt ? '查看提示词' : '待生成提示词')}</button>`;
       return `<tr data-script-row="${shot.id}"${rowTone}>
@@ -3053,9 +3284,8 @@ return {box:null,refresh(){},dispose(){}};
           </section>`;
         }).join('')}
         <div class="script-asset-foot">
-          <span class="script-asset-note">${assets.length
-            ? '资产已就绪，如再次生成将会覆盖之前的角色 / 场景 / 道具等资产'
-            : '还没有资产 —— 点上方「＋ 新增」添加角色、场景或道具'}</span>
+          <span class="script-asset-note">${assets.length ? '已收录 ' + assets.length + ' 项资产' : '连接参考图后，可识别其中的角色、场景和道具。'}</span>
+          <button type="button" class="dock-tool" data-script-recognize-assets>识别参考图资产</button>
         </div>`;
     }
 
@@ -3071,7 +3301,7 @@ return {box:null,refresh(){},dispose(){}};
         body.innerHTML = '<div class="script-empty">暂无镜头 — 请先回到「确认镜头」写好分镜</div>';
         return;
       }
-      const done = shots.filter(shot => String(shot.prompt || '').trim()).length;
+      const done = shots.filter(scriptPromptsComplete).length;
       const assetNames = scriptAssets(node).map(item => item.name).filter(Boolean);
       body.innerHTML = `
         <div class="script-table-wrap is-prompts"><table class="script-table">
@@ -3112,6 +3342,7 @@ return {box:null,refresh(){},dispose(){}};
           if (toggleScriptPopover(rowMenu)) return;
           return openScriptRowMenu(rowMenu, rowMenu.dataset.scriptRowMenu);
         }
+        if (event.target.closest('[data-script-recognize-assets]')) return void scriptRegenerate(scriptPanelCtx?.node, {assetsOnly:true});
         const assetCreate = event.target.closest('[data-script-asset-create]');
         if (assetCreate) return scriptAddAsset(assetCreate.dataset.scriptAssetCreate);
         const assetMenu = event.target.closest('[data-script-asset-menu]');
@@ -3242,10 +3473,12 @@ return {box:null,refresh(){},dispose(){}};
       //   原来不看变化、只要走到这条路径就把 prompt 清空 —— 于是用户**点开浮层又原样保存**
       //   （什么都没改）也会把已经合成好的提示词清掉，`promptStatus` 一起退回 idle。
       //   实测踩到：验证脚本点了一次「保存」按钮，106 字的提示词当场没了。
-      const changed = String(shot[key] || '') !== next;
+      const changed = key === 'duration'
+        ? scriptShotSeconds(shot) !== scriptShotSeconds({duration:next})
+        : String(shot[key] || '') !== next;
       shot[key] = next;
       // ★ 真的改了镜头内容 → 该镜的旧提示词**作废**，否则「合成提示词」那步会拿旧结果糊弄人。
-      if (changed && key !== 'prompt' && String(shot.prompt || '').trim()) { shot.prompt = ''; shot.promptStatus = 'idle'; }
+      if (changed && key !== 'prompt' && key !== 'videoPrompt') invalidateScriptPrompts(shot);
       setScriptShots(node, shots);
       if (rerender) renderScriptPanel();
     }
@@ -4557,7 +4790,7 @@ return {box:null,refresh(){},dispose(){}};
           }).join('\n')
           : '';
         // 真的改了镜头内容 → 该镜旧提示词作废（与 `scriptUpdateShotField` 同一规则）
-        if (before !== after && String(hit.prompt || '').trim()) { hit.prompt = ''; hit.promptStatus = 'idle'; }
+        if (before !== after) invalidateScriptPrompts(hit);
         setScriptShots(node, shots);
         renderScriptPanel();
       };
@@ -4926,7 +5159,7 @@ return {box:null,refresh(){},dispose(){}};
       if (!ready.length) return showToast('至少 1 条镜头要有画面内容', '⚠');
       document.querySelector('.script-synth-layer')?.remove();
       // 默认勾选 = 已就绪 且 尚未合成过 的镜头
-      const picked = new Set(ready.filter(shot => !String(shot.prompt || '').trim()).map(shot => shot.id));
+      const picked = new Set(ready.filter(shot => !scriptPromptsComplete(shot)).map(shot => shot.id));
 
       const layer = document.createElement('div');
       layer.className = 'ftv-prompt-preset__layer script-synth-layer';
@@ -4956,7 +5189,7 @@ return {box:null,refresh(){},dispose(){}};
       const render = () => {
         listEl.innerHTML = shots.map((shot, index) => {
           const isReady = scriptShotReady(shot);
-          const isDone = Boolean(String(shot.prompt || '').trim());
+          const isDone = scriptPromptsComplete(shot);
           const summary = String(shot.description || '').trim().slice(0, 60) || '（未填写画面描述）';
           return `<label class="script-synth__row${isReady ? '' : ' is-disabled'}${isDone ? ' is-done' : ''}" data-synth-row="${escapeHtml(shot.id)}">
               <input type="checkbox" data-synth-check="${escapeHtml(shot.id)}"${picked.has(shot.id) ? ' checked' : ''}${isReady ? '' : ' disabled'} />
@@ -4968,7 +5201,7 @@ return {box:null,refresh(){},dispose(){}};
         const n = picked.size;
         countEl.textContent = `已选 ${n} / ${ready.length} 个镜头`;
         allBtn.textContent = n >= ready.length && ready.length ? '取消全选' : '全选';
-        const hasOverwrite = shots.some(shot => picked.has(shot.id) && String(shot.prompt || '').trim());
+        const hasOverwrite = shots.some(shot => picked.has(shot.id) && (scriptPromptReady(shot, 'image') || scriptPromptReady(shot, 'video')));
         warnEl.hidden = !hasOverwrite;
         layer.querySelector('[data-synth-confirm]').disabled = n === 0;
       };
@@ -5027,6 +5260,10 @@ return {box:null,refresh(){},dispose(){}};
       // 要处理哪几段 + 每段对应哪套模板
       const tracks = field ? [field] : ['prompt', 'videoPrompt'];
       const trackKey = key => (key === 'videoPrompt' ? 'video' : 'image');
+      const target = shots.filter(shot => scriptShotReady(shot) && wanted(shot));
+      if (!target.length) return showToast('至少 1 条镜头要有画面内容', '⚠');
+      const pending = pendingScriptPromptRows.get(node) || new Map();
+      if (target.some(shot => pending.has(shot.id))) return showToast('选中的镜头正在合成提示词', 'ⓘ');
 
 
 
@@ -5055,46 +5292,53 @@ return {box:null,refresh(){},dispose(){}};
 
 
 
-      const target = shots.filter(shot => scriptShotReady(shot) && wanted(shot));
-      if (!target.length) return showToast('至少 1 条镜头要有画面内容', '⚠');
       const fieldLabel = field === 'prompt' ? '分镜提示词' : field === 'videoPrompt' ? '视频运动提示词' : '提示词';
+      const context = generationContext(node);
+      const modelId = textModelId() || undefined;
+      pendingScriptPromptRows.set(node, pending);
+      target.forEach(shot => pending.set(shot.id, context));
+      const refresh = () => {
+        if (scriptPanelCtx?.node === node && scriptPanelCtx.stage !== 'assets') renderScriptPanel();
+      };
+      refresh();
       showToast(`正在合成 ${target.length} 个镜头的${fieldLabel}…`, '✦');
-      let ok = 0, fail = 0;
-      for (const shot of shots) {
-        if (!scriptShotReady(shot) || !wanted(shot)) continue;
-        shot.promptStatus = 'generating';
-        renderScriptPanel();
-        let shotOk = false;
-        for (const key of tracks) {
-          // ★★ 改写指令已搬进「设置 → 提示词编辑」当预设提示词（服务端持有正文），
-          //   这里只把这一镜的字段值传过去，由服务端替换 `【字段】` 占位再送模型。
+      let ok = 0, fail = 0, skipped = 0;
+      try {
+        for (const shot of target) {
           const fields = scriptPromptTemplateFields(node, shot);
-          if (!fields.画面描述) continue;
-          // eslint-disable-next-line no-await-in-loop
-          const result = await api('/api/ai/text-generate', {
-            method: 'POST',
-            body: JSON.stringify({
-              modelId: textModelId() || undefined,
-              presetScene: key === 'videoPrompt' ? 'script_prompt_video' : 'script_prompt_image',
-              presetFields: fields,
-            }),
-          });
-          const text = String(result?.text || '').trim();
-          if (text) {
-            // ★ 模型偶尔仍会自作主张带上小标题（哪怕指令里明确说了不要）——用同一套剥离逻辑兜一下，
-            //   保证存进数据的是干净正文。
+          const originalFields = JSON.stringify(fields);
+          const accepts = (row, key) => row && row.id === shot.id && row[key] === shot[key]
+            && JSON.stringify(scriptPromptTemplateFields(node, row)) === originalFields;
+          for (const key of tracks) {
+            if (!generationContextActive(context)) return;
+            if (!scriptShots(node).some(row => accepts(row, key))) { skipped++; continue; }
+            const result = await api('/api/ai/text-generate', {
+              method: 'POST', headers: context.headers,
+              body: JSON.stringify({modelId, presetScene:key === 'videoPrompt' ? 'script_prompt_video' : 'script_prompt_image', presetFields:fields}),
+            });
+            if (!generationContextActive(context)) return;
+            const latest = scriptShots(node);
+            const row = latest.find(item => item.id === shot.id);
+            if (!accepts(row, key)) { skipped++; continue; }
+            const text = String(result?.text || '').trim();
+            if (!text) { fail++; continue; }
             const parts = scriptSplitPromptText(text);
-            shot[key] = (key === 'prompt' ? (parts.image || text) : (parts.video || text)).trim();
-            shotOk = true;
-          } else { shot[key] = ''; }
+            row[key] = (key === 'prompt' ? (parts.image || text) : (parts.video || text)).trim();
+            row.promptStatus = 'done';
+            setScriptShots(node, latest);
+            ok++;
+          }
+          pending.delete(shot.id);
+          refresh();
         }
-        shot.promptStatus = (String(shot.prompt || '').trim() || String(shot.videoPrompt || '').trim()) ? 'done' : 'failed';
-        if (shotOk) ok += 1; else fail += 1;
+      } finally {
+        for (const shot of target) {
+          if (pending.get(shot.id) === context) pending.delete(shot.id);
+        }
+        refresh();
       }
-      setScriptShots(node, shots);
-      renderScriptPanel();
-      if (fail) showToast(`重算完成（成功 ${ok} / 失败 ${fail}），失败行已重置`, '⚠');
-      else showToast(`已合成 ${ok} 个镜头的${fieldLabel}`, '✓');
+      const detail = [fail && `失败 ${fail} 条`, skipped && `因镜头已修改或删除，跳过 ${skipped} 条`].filter(Boolean).join('，');
+      showToast(`已合成 ${ok} 条提示词${detail ? '，' + detail : ''}`, detail ? '⚠' : '✓');
     }
     /**
      * 把模型输出按 `【分镜提示词】/【视频运动提示词】`（或「分镜提示词：」这类变体）切两段。
@@ -5122,23 +5366,34 @@ return {box:null,refresh(){},dispose(){}};
 
     // Model responses and local edits can arrive in either order. Commit the complete
     // storyboard only if the target project and its editable script are still current.
-    async function scriptRegenerate(node = scriptPanelCtx?.node || $('.flow-node.selected')) {
+    async function scriptRegenerate(node = scriptPanelCtx?.node || $('.flow-node.selected'), {assetsOnly = false} = {}) {
       if (!node?.matches?.('.script-node') || node.getAttribute('aria-busy') === 'true') return false;
       const context = generationContext(node);
-      const revision = () => [node.dataset.shots, node.dataset.scriptAssets, node.dataset.scriptTheme, node.dataset.scriptStyle];
+      const revision = () => [node.dataset.shots, node.dataset.scriptAssets, node.dataset.scriptTheme, node.dataset.scriptStyle, node.dataset.mediaPromptMentions];
       const original = revision();
-      const modelPlan = sourceTextModelPlan(node);
+      const assertScriptUnchanged = () => {
+        if (revision().some((value, i) => value !== original[i])) {
+          throw new Error('生成期间脚本已被编辑，已保留当前内容。可按新内容重新生成。');
+        }
+      };
+      const modelPlan = assetsOnly ? null : sourceTextModelPlan(node);
       if (modelPlan?.error) { showToast(modelPlan.error, '⚠'); return false; }
-      const theme = (node.dataset.scriptTheme || '').trim();
       const story = collectUpstreamInputs(node, { includeDock: false }).prompt;
       const assets = scriptAssets(node);
-      if (scriptShots(node).some(scriptShotReady) && !window.confirm('重新生成会覆盖当前分镜及提示词，是否继续？')) return false;
+      if (!assetsOnly && scriptShots(node).some(scriptShotReady) && !window.confirm('重新生成会覆盖当前分镜及提示词，是否继续？')) return false;
       node.setAttribute('aria-busy', 'true');
       syncScriptSubmit(node);
       try {
         const slots = new Map();
         const referenceImages = await collectImageReferenceImages(node, undefined, slots);
         if (!generationContextActive(context)) return false;
+        assertScriptUnchanged();
+        const draft = node.dataset.scriptTheme || '';
+        const theme = (node.dataset.mediaPromptMentions ? promptWithMediaReferences(node,draft,false,slots) : draft).trim();
+        if (assetsOnly && !referenceImages.length) {
+          showToast('请先连接或引用至少一张参考图', '⚠');
+          return false;
+        }
         if (!theme && !story && !referenceImages.length) {
           showToast('请描述剧情、连接剧本文本或添加参考图', '⚠');
           return false;
@@ -5160,21 +5415,37 @@ return {box:null,refresh(){},dispose(){}};
           story && '上游剧本：\n' + story,
           node.dataset.scriptStyle && '指定风格：' + node.dataset.scriptStyle,
           assets.length && '已有资产：' + JSON.stringify(assets.map(({kind, name, desc}) => ({kind, name, desc}))),
-          referenceImages.length && '请参照所附的 ' + referenceImages.length + ' 张图片生成分镜。',
+          referenceImages.length && '所附参考图共 ' + referenceImages.length + ' 张。',
           ...referenceNames,
         ].filter(Boolean).join('\n\n');
-        const modelId = modelPlan?.model?.id || textModelId();
+        let modelId = modelPlan?.model?.id || textModelId();
+        if (assetsOnly) {
+          const catalog = await api('/api/ai/models', {throwOnError:true});
+          if (!generationContextActive(context)) return false;
+          assertScriptUnchanged();
+          const models = catalog?.models?.i2t || [];
+          modelId = models.find(model => model.id === modelId)?.id || models[0]?.id;
+          if (!modelId) { showToast('请先在供应商设置中启用图片理解模型', '⚠'); return false; }
+        }
         if (modelId === '__none') { showToast('请在模型接入中启用文本模型后重试', '⚠'); return false; }
-        showToast('正在生成分镜脚本…', '✦');
+        showToast(assetsOnly ? '正在识别参考图资产…' : '正在生成分镜脚本…', '✦');
         const result = await api('/api/ai/text-generate', {method: 'POST', throwOnError: true, body: JSON.stringify({
-          purpose: 'script_storyboard', modelId: modelId || undefined, prompt, referenceImages,
+          purpose: assetsOnly ? 'script_asset_recognition' : 'script_storyboard', modelId: modelId || undefined, prompt, referenceImages,
         })});
         if (!generationContextActive(context)) return false;
-        if (revision().some((value, i) => value !== original[i])) {
-          showToast('生成期间脚本已被编辑，已保留当前内容。可按新内容重新生成。', '⚠');
-          return false;
-        }
+        assertScriptUnchanged();
         const data = scriptReadModelResult(result?.text);
+        if (assetsOnly) {
+          if (!Array.isArray(data.assets)) throw new Error('模型没有返回资产列表');
+          if (!data.assets.length) { showToast('参考图中没有可收录的资产', 'ⓘ'); return true; }
+          const merged = scriptMergeGeneratedAssets(assets, data.assets, sources);
+          remember();
+          node.dataset.scriptAssets = JSON.stringify(merged);
+          if (scriptPanelCtx?.node === node) renderScriptPanel();
+          scheduleSave();
+          showToast('已识别 ' + data.assets.length + ' 项参考图资产', '✓');
+          return true;
+        }
         const shots = scriptParseShots(data);
         if (!shots.length) throw new Error('模型未返回完整分镜，请重试');
         const merged = scriptMergeGeneratedAssets(assets, data.assets, sources);
@@ -5253,7 +5524,7 @@ return {box:null,refresh(){},dispose(){}};
       });
     }
 
-    function scriptBatchBlockers(node) {
+    function scriptBatchBlockers(node, track) {
       const shots = scriptShots(node);
       const blockers = [];
 
@@ -5266,11 +5537,9 @@ return {box:null,refresh(){},dispose(){}};
       if (assets.length && withImage !== assets.length) {
         blockers.push('「准备资产」— 为角色 / 场景 / 道具准备形象图');
       }
-      // ③ 合成提示词：**每一镜**的分镜提示词与视频运动提示词都要有
       const ready = shots.filter(shot => scriptShotReady(shot));
-      const composed = ready.filter(shot => String(shot.prompt || '').trim() && String(shot.videoPrompt || '').trim());
-      if (ready.length && composed.length !== ready.length) {
-        blockers.push('「合成提示词」— 每镜生成分镜与视频运动提示词');
+      if (ready.length && !ready.some(shot => scriptPromptReady(shot, track))) {
+        blockers.push(track === 'video' ? '「合成提示词」— 至少一镜有视频运动提示词' : '「合成提示词」— 至少一镜有分镜提示词');
       }
       return blockers;
     }
@@ -5429,7 +5698,7 @@ return {box:null,refresh(){},dispose(){}};
       if (!node?.matches?.('.script-node')) return;
       const isVideo = kind === 'video';
       const track = isVideo ? 'video' : 'image';
-      const blockers = scriptBatchBlockers(node);
+      const blockers = scriptBatchBlockers(node, track);
       if (blockers.length) {
         return showToast(`开始批量生成前，请先完成：${blockers.map(text => text.split('—')[0].trim()).join('')}`, '⚠');
       }
@@ -5438,7 +5707,7 @@ return {box:null,refresh(){},dispose(){}};
         number: index + 1,
         shot,
         text: scriptBatchRowText(shot, track),
-        ready: Boolean(String(isVideo ? shot.videoPrompt : shot.prompt).trim()),
+        ready: scriptShotReady(shot) && scriptPromptReady(shot, track),
         seconds: scriptShotSeconds(shot),
       }));
       const selectable = rows.filter(row => row.ready);
@@ -5699,6 +5968,7 @@ return {box:null,refresh(){},dispose(){}};
           const turnOn = picked.size < selectable.length;
           picked.clear();
           if (turnOn) selectable.forEach(row => picked.add(row.id));
+          renderList();
           return renderFoot();
         }
         const box = event.target.closest('[data-batch-check]');
@@ -5905,6 +6175,7 @@ return {box:null,refresh(){},dispose(){}};
      *   · 发送时两者一起用：预设正文由服务端按 `presetScene` 注入，用户文字照旧传 `prompt`。
      */
     function setDockPresetMode(node) {
+      syncPromptSendState();
       const bar = $('#promptPreset');
       if (!bar) return;
       const info = presetDockChipInfo(node);
@@ -5975,6 +6246,7 @@ return {box:null,refresh(){},dispose(){}};
       const counter = $('#charCount');
       if (counter) counter.textContent = '0 字';
       clearDockPresetMode();
+      syncPromptSendState();
       scheduleSave();
       showToast('已移除预设', '×');
       return true;
@@ -6194,6 +6466,7 @@ return {box:null,refresh(){},dispose(){}};
     }
 
     function syncDockVisibility(node = $('.flow-node.selected')) {
+      if(node?.dataset.node==='director')syncDirectorCanvasComposer(node);
       syncNodeProfileControls(node);
       window.CanvasFlowFilmGuide?.sync();
       inspector.classList.toggle('source-params-only', !!node?.dataset.mediaPromptAbsent && inspector.classList.contains('has-source-profile'));
@@ -6226,7 +6499,7 @@ return {box:null,refresh(){},dispose(){}};
 
       if (isImageNode) syncImageDockLabels();
       if (!isVideoNode) {
-        closeChoiceMenu();
+        if (dockPopover?.node !== node) closeChoiceMenu();
         setDockPanelOpen(false);
       }
       // ★★ r831：模式标签与模式校验都**依赖当前选中的节点**（它连了几张图 / 什么素材），
@@ -6238,6 +6511,9 @@ return {box:null,refresh(){},dispose(){}};
 
     function selectNode(node) {
       if (!node) return;
+      if (agentPromptReveal && agentPromptReveal.node !== node) clearAgentPromptReveal();
+      if (dockPopover && dockPopover.node !== node) closeDockPopover();
+      if(directorComposerNode&&directorComposerNode!==node){const task=directorCanvasJobs.get(directorComposerNode);if(task)task.openAfter=false;}
       if (expandedImageStackNode && expandedImageStackNode !== node) closeImageResultStack();
       if (isDockExpanded() && dockExpandHome.node !== node) setDockExpanded(false);
       if (canvasReferencePicker && canvasReferencePicker.target !== node) closeCanvasReferencePicker();
@@ -6257,10 +6533,20 @@ return {box:null,refresh(){},dispose(){}};
       updateDeleteSelectedBtn();
       $$('.flow-node').forEach(item => item.classList.remove('selected'));
       node.classList.add('selected');
+      canvasSelectionRevision += 1;
       state.activeNodeId = node.dataset.nodeId || null;
+      const nodeAspect=nodeAspectValue(node);
+      if (nodeAspect) {
+        if (node.dataset.node==='image') {
+          const settings=state.imageGenerationSettings;
+          settings.aspect=nodeAspect;
+          settings.resolution=aspectToResolution(nodeAspect,node.dataset.resolution || imageResTier(settings.resolution));
+        } else state.generationSettings.aspectRatio=nodeAspect;
+      }
       window.CanvasFlowConnections?.setSelectedNode?.(state.activeNodeId);
       syncInspectorToNode(node);
       syncDockVisibility(node);
+      if (node.matches('.model-node,.output-node')) syncGenerationControls();
       // 选中节点换了，上游连线带来的自动引用也要跟着换。
       syncLinkedReferences();
       syncNodeOverlays();
@@ -6294,6 +6580,7 @@ return {box:null,refresh(){},dispose(){}};
       releaseGroupSelection();   // 重新框选即退出块组选中态（点块组卡片时随后再置回）
       state.multiSelection = new Set(nodes.map(n => n.dataset.nodeId));
       $$('.flow-node').forEach(n => n.classList.toggle('selected', state.multiSelection.has(n.dataset.nodeId)));
+      canvasSelectionRevision += 1;
       const focus = primary || nodes[0] || null;
       state.activeNodeId = focus ? focus.dataset.nodeId : null;
       if (focus) syncInspectorToNode(focus);
@@ -6313,12 +6600,14 @@ return {box:null,refresh(){},dispose(){}};
       renderGroups();
     }
     function clearNodeSelection() {
+      closeDockPopover();
       closeImageResultStack();
       if (isDockExpanded()) setDockExpanded(false);
       closeCanvasReferencePicker();
       state.multiSelection = new Set();
       releaseGroupSelection();
       $$('.flow-node').forEach(n => n.classList.remove('selected'));
+      canvasSelectionRevision += 1;
       state.activeNodeId = null;
       window.CanvasFlowConnections?.clearSelection?.();
       window.CanvasFlowFilmGuide?.sync();
@@ -6372,6 +6661,7 @@ return {box:null,refresh(){},dispose(){}};
 
     function applyNodeContent(node, options = {}) {
       if (!node) return node;
+      if(node.dataset.node==='director'&&options.directorComposer)node.dataset.directorComposer=JSON.stringify(cleanDirectorComposer(options.directorComposer));
       if (options.filmSource && node.dataset.node === 'prompt') styleFilmSource(node, options.filmSource);
       if (options.styleTone && filmTargetType(node)) node.dataset.styleTone = JSON.stringify(options.styleTone);
       if (options.filmGuideClosed === true) node.dataset.filmGuideClosed = '1';
@@ -6415,13 +6705,13 @@ return {box:null,refresh(){},dispose(){}};
 
     function makeMediaNode(type, options = {}) {
       const defaults = {
-        prompt: { title: '文本节点', copy: '描述镜头、动作、情绪和光线，让 AI 理解你的想法。', dimension: 'PROMPT' },
+        prompt: { title: '文本节点', copy: '', dimension: 'PROMPT' },
         // ★ 规格标签不再写死假值（旧值 '2559 × 1439' 会被用户当成"出图规格"）：
         //   建卡后由 `syncImageDimensionLabels()` 填「目标尺寸」，出图后填「真实像素」。
         image: { title: '图片节点', copy: '上传一张图片作为首帧或风格参考。', dimension: '—' },
         audio: { title: '音频节点', copy: '选择音乐或描述你想要的声音氛围。', dimension: 'AUDIO' },
-        model: { title: '视频节点', copy: '', dimension: '1920 × 1080' },
-        output: { title: '视频节点', copy: '', dimension: '1920 × 1080' },
+        model: { title: '视频节点', copy: '', dimension: 'Auto' },
+        output: { title: '视频节点', copy: '', dimension: 'Auto' },
         sourcefile: { title: '源文件', copy: '', dimension: 'SOURCE' },
         director: { title: '3D导演台', copy: '', dimension: 'DIRECTOR' },
 
@@ -6490,7 +6780,7 @@ return {box:null,refresh(){},dispose(){}};
               <button type="button" data-media-action="script-story"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14"/></svg>剧本生成分镜脚本</button>
               <button type="button" data-media-action="script-characters"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="6" r="3.5"/><path d="M3 17a7 7 0 0 1 14 0"/></svg>角色生成分镜脚本</button>
               <button type="button" data-media-action="script-manual"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="2" width="12" height="16" rx="2"/><path d="M7 7h6M7 10h6M7 13h3"/></svg>自己编写分镜脚本</button>
-            </div><span class="script-generating" role="status">正在生成分镜脚本…</span><div class="script-steps" data-script-steps></div><button class="script-node-open" type="button" data-media-action="script-open">打开脚本节点 →</button>
+            </div><span class="script-generating" role="status">正在生成分镜脚本…</span><div class="script-steps" data-script-steps></div><div class="script-shot-preview"></div><button class="script-node-open" type="button" data-media-action="script-open">打开脚本节点 →</button>
           </div>` + portMarkup;
         renderScriptSteps(node);
       } else {
@@ -6503,51 +6793,105 @@ return {box:null,refresh(){},dispose(){}};
     // ----- 图片编辑器（裁剪 + 画笔标注）与生成历史 -----
     // 编辑结果写回图片节点并上传为新资产版本；历史只存资产 ID（服务器安全、体积小）。
     const IMAGE_EDITOR_COLORS = ['#ffffff', '#111111', '#e05252', '#f5c451'];
-    function pushImageHistory(node, assetId) {
+    function pushImageHistory(node, assetId, draft = null) {
       if (!node || !assetId) return;
-      let list = [];
-      try { list = JSON.parse(node.dataset.imageHistory || '[]'); } catch { list = []; }
+      const list = readImageHistory(node);
       if (list[list.length - 1] === assetId) return;
       list.push(assetId);
-      node.dataset.imageHistory = JSON.stringify(list.slice(-8));
+      const recent = list.slice(-8);
+      node.dataset.imageHistory = JSON.stringify(recent);
+      if (draft || node.dataset.outpaintHistory) {
+        const history = JSON.parse(node.dataset.outpaintHistory || '{}');
+        if (draft) history[assetId]=draft;
+        node.dataset.outpaintHistory=JSON.stringify(Object.fromEntries(recent.filter(id=>Object.hasOwn(history,id)).map(id=>[id,history[id]])));
+      }
     }
     function readImageHistory(node) {
-      try { return JSON.parse(node?.dataset.imageHistory || '[]') || []; } catch { return []; }
+      try {
+        const ids = JSON.parse(node?.dataset.imageHistory || '[]');
+        return Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && id.trim()).slice(-8) : [];
+      } catch { return []; }
     }
     async function openImageHistory(node) {
       if (!node?.matches('.image-node')) return;
+      if (node.dataset.imageSubmitting || node.querySelector('.generating')) return showToast('生成完成后可查看节点历史', '⏱');
       const ids = readImageHistory(node);
       if (!ids.length) return showToast('还没有生成历史：AI 生成图片后会自动记录最近 8 次', '⏱');
+      if (document.querySelector('.image-history-modal')) return;
+      const context = generationContext(node);
+      const opener = document.activeElement;
       const backdrop = document.createElement('div');
       backdrop.className = 'image-editor-backdrop open';
       const box = document.createElement('div');
       box.className = 'image-history-modal';
-      box.innerHTML = `<div class="image-editor-head"><div><span class="eyebrow">GENERATION HISTORY</span><strong>生成历史</strong></div><button class="modal-close" type="button" data-history-close="1">×</button></div><div class="image-history-grid"><div class="editor-loading">正在加载历史画面…</div></div>`;
+      box.setAttribute('role', 'dialog');
+      box.setAttribute('aria-modal', 'true');
+      box.setAttribute('aria-label', '节点历史');
+      box.innerHTML = `<div class="image-editor-head"><strong>节点历史</strong><button class="modal-close" type="button" aria-label="关闭节点历史" data-history-close="1">×</button></div><div class="image-history-grid"><div class="editor-loading">正在加载历史画面…</div></div>`;
       backdrop.appendChild(box);
       document.body.appendChild(backdrop);
-      const close = () => { document.removeEventListener('keydown', onKey, true); backdrop.remove(); };
+      const close = () => {
+        document.removeEventListener('keydown', onKey, true);
+        backdrop.remove();
+        if (opener?.isConnected) opener.focus({preventScroll:true});
+      };
       const onKey = event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); } };
       document.addEventListener('keydown', onKey, true);
       backdrop.addEventListener('pointerdown', event => { if (event.target === backdrop) close(); });
       box.querySelector('[data-history-close]').addEventListener('click', close);
-      $('.image-editor-backdrop')?.remove();
-      document.body.appendChild(backdrop);
+      box.querySelector('[data-history-close]').focus({preventScroll:true});
       const grid = box.querySelector('.image-history-grid');
-      const entries = await Promise.all(ids.map(async (assetId, index) => ({ assetId, index, data: await fetchAssetData(assetId) })));
-      const usable = entries.filter(item => item.data);
-      grid.innerHTML = usable.length
-        ? usable.slice().reverse().map(item => `<button class="image-history-thumb" type="button" data-history-pick="${item.assetId}" title="点击恢复这一版"><img src="${item.data}" alt="历史画面 ${item.index + 1}" /><small>第 ${item.index + 1} 次</small></button>`).join('')
-        : '<div class="editor-loading">历史画面已失效（资产被清理）</div>';
-      grid.addEventListener('click', async event => {
-        const pick = event.target.closest('[data-history-pick]');
-        if (!pick) return;
-        const data = await fetchAssetData(pick.dataset.historyPick);
-        if (!data) return showToast('这一版画面已失效', '×');
-        setMediaNodeImage(node, data, `历史画面 · ${node.dataset.previewName || '图片'}`, pick.dataset.historyPick, '历史恢复');
-        scheduleSave();
-        close();
-        showToast('已恢复到这一版画面', '⏱');
-      });
+      const entries = await Promise.all(ids.map(async (id, index) => {
+        const result = await api('/api/assets/' + encodeURIComponent(id), {headers:context.headers}).catch(() => null);
+        const asset = result?.asset;
+        if (!asset?.data) return null;
+        const url = /^[\w.-]+$/.test(asset.mediaId || '') ? '/media/' + asset.mediaId : '';
+        return {id, index, name:asset.name || '历史画面', url, src:url || asset.data};
+      }));
+      if (!backdrop.isConnected) return;
+      if (!generationContextActive(context)) return close();
+      const usable = entries.filter(Boolean).reverse();
+      if (!usable.length) {
+        grid.firstElementChild.textContent = '暂时无法读取历史画面';
+        return;
+      }
+      const current = usable.find(entry => entry.id === node.dataset.previewAsset)
+        || usable.find(entry => entry.url && entry.url === node.dataset.previewMedia);
+      grid.replaceChildren();
+      for (const entry of usable) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'image-history-thumb';
+        button.title = '点击恢复这一版';
+        const image = new Image();
+        image.src = entry.src;
+        image.alt = '历史画面 ' + (entry.index + 1);
+        const label = document.createElement('small');
+        label.textContent = '第 ' + (entry.index + 1) + ' 条' + (entry === current ? ' · 当前' : '');
+        if (entry === current) button.setAttribute('aria-current', 'true');
+        button.append(image, label);
+        grid.append(button);
+        button.addEventListener('click', () => {
+          if (!generationContextActive(context)) return close();
+          const draft=JSON.parse(node.dataset.outpaintHistory || '{}')[entry.id];
+          if (entry===current && !draft) return close();
+          remember();
+          if (draft) node.dataset.outpaintDraft=JSON.stringify(draft);
+          else delete node.dataset.outpaintDraft;
+          refreshQuickToolbarState();
+          if (entry===current) { scheduleSave(); return close(); }
+          const position = entry.url ? readImageResults(node).findIndex(result => result.url === entry.url) : -1;
+          if (position > 0) selectImageResult(node, position, entry.id);
+          else {
+            if (entry.url) setMediaNodeImageUrl(node, entry.url, entry.name, entry.id, '历史恢复', true);
+            else setMediaNodeImage(node, entry.src, entry.name, entry.id, '历史恢复', true);
+            syncLinkedReferences();
+            scheduleSave();
+          }
+          close();
+          showToast('已恢复到这一版画面', '⏱');
+        });
+      }
     }
 
 
@@ -7152,6 +7496,7 @@ return {box:null,refresh(){},dispose(){}};
       { id: 'video-crop', label: '裁剪画幅' },
       { id: 'video-depth', label: '深度动作捕捉' },
       { id: 'video-shot-breakdown', label: '逐帧拉片' },
+      { id: 'video-dubbing', label: '多语种翻配' },
       { id: 'video-element-edit', label: '元素替换' },
       { id: 'video-to-prompt', label: '提示词反推' },
       { id: 'video-trim', label: '截取' },
@@ -7195,13 +7540,13 @@ return {box:null,refresh(){},dispose(){}};
       }
     }
 
-    function selectImageResult(node, index) {
+    function selectImageResult(node, index, assetId = '') {
       const entries = readImageResults(node);
       const result = entries[index];
       if (!result || index < 1) return;
       [entries[0], entries[index]] = [entries[index], entries[0]];
       node.dataset.imageResults = JSON.stringify(entries);
-      setMediaNodeImageUrl(node, result.url, result.name, '', 'AI生成', true);
+      setMediaNodeImageUrl(node, result.url, result.name, assetId, 'AI生成', true);
       renderImageResultStack(node);
       syncLinkedReferences();
       scheduleSave();
@@ -7237,7 +7582,18 @@ return {box:null,refresh(){},dispose(){}};
       return '';
     }
 
+    function quickToolbarNode() {
+      if (state.multiSelection.size > 1 || state.activeGroupId || canvasReferencePicker
+          || wrap.classList.contains('canvas-agent-marking')) return null;
+      const hovered = canvasAgentHoveredNode;
+      if (hovered && stage.contains(hovered) && !state.drag && !quickActionMenu
+          && !multiAngleSession && !relightSession && quickToolbarGroup(hovered)) return hovered;
+      return singleSelectedNode();
+    }
+
     function syncQuickToolbarLabels(node) {
+      const restore = $('#nodeQuickToolbar')?.querySelector('[data-quick-tool="outpaint-restore"]');
+      if (restore) restore.hidden = !node?.dataset.outpaintDraft;
       const previewBtn = $('#nodeQuickToolbar')?.querySelector('[data-quick-tool="preview"]');
       if (!previewBtn) return;
       const isPanorama = node?.dataset.node === 'image' && node.dataset.imageProjection === 'equirectangular';
@@ -7249,9 +7605,10 @@ return {box:null,refresh(){},dispose(){}};
     }
     // 只刷新禁用态（内容变化后调用），不改显隐与位置。
     function refreshQuickToolbarState() {
+      syncCanvasAgentContext?.();
       const toolbar = $('#nodeQuickToolbar');
       if (!toolbar || toolbar.hidden) return;
-      const node = singleSelectedNode();
+      const node = quickToolbarNode();
       const group = quickToolbarGroup(node);
       if (!group) return;
       syncQuickToolbarLabels(node);
@@ -7265,6 +7622,10 @@ return {box:null,refresh(){},dispose(){}};
       // data-quick-always：与成片无关的设置类工具（裁剪/截取/替换/图层/画幅）始终可点。
       $$('button', toolbar).forEach(button => {
         if (button.hidden) return;
+        if (button.dataset.quickTool==='outpaint-restore') {
+          button.disabled=!!(node.dataset.imageSubmitting || node.dataset.resumingJob);
+          return;
+        }
         if (group === 'text' && button.dataset.quickTool === 'save-prompt-preset') {
           const reason = textPresetSaveReason(node);
           button.disabled = Boolean(reason);
@@ -7318,15 +7679,13 @@ return {box:null,refresh(){},dispose(){}};
 
     function syncScriptFloatBarState(node) {
       const bar = scriptFloatBar();
-      const blockers = scriptBatchBlockers(node);
-      const blocked = blockers.length > 0;
-      const tip = blocked
-        ? ['开始批量生成前，请先完成：', ...blockers.map((text, i) => `${i + 1}. ${text}`)].join('\n')
-        : '';
       bar.querySelectorAll('[data-script-storyboard], [data-script-batch-video]').forEach(btn => {
+        const track = btn.hasAttribute('data-script-batch-video') ? 'video' : 'image';
+        const blockers = scriptBatchBlockers(node, track);
+        const blocked = blockers.length > 0;
         btn.disabled = blocked;
         btn.classList.toggle('is-blocked', blocked);
-        if (tip) btn.dataset.blockTip = tip; else delete btn.dataset.blockTip;
+        if (blocked) btn.dataset.blockTip = blockers.join('\n'); else delete btn.dataset.blockTip;
       });
     }
     function positionScriptFloatBar(node) {
@@ -7366,13 +7725,14 @@ return {box:null,refresh(){},dispose(){}};
         return;
       }
       hideScriptFloatBar();
-      // 多选（框选 / Alt 加选）时单卡工具栏不弹出，避免"多选却挑一张卡出工具栏"。
-      const node = singleSelectedNode();
+      const node = quickToolbarNode();
       const group = node?.offsetParent ? quickToolbarGroup(node) : '';
       // 工具栏一收，挂在它按钮上的下拉（九宫格 / 人像调节）也必须跟着收 —— 否则留下一块没有锚点的浮层。
       if (!group) { toolbar.hidden = true; closeNineGridMenu(); closePortraitTuneMenu(); return; }
 
       $$('button', toolbar).forEach(button => { button.hidden = (button.dataset.quickGroup || 'image') !== group; });
+      toolbar.dataset.nodeId = node.dataset.nodeId;
+      toolbar.classList.toggle('is-hover-preview', node !== selected);
       toolbar.hidden = false;
       syncQuickToolbarLabels(node);
       const left = parseFloat(node.style.left) || 0;
@@ -7384,8 +7744,9 @@ return {box:null,refresh(){},dispose(){}};
       let center = left + width / 2;
       const bounds = $('#canvasWrap').getBoundingClientRect();
       const card = node.getBoundingClientRect();
-      const externalTitle = node.matches('.audio-node') ? node.querySelector('.media-node-head')?.getBoundingClientRect() : null;
-      const contentTop = externalTitle?.top ?? card.top;
+      const titleBounds = node.querySelector('.media-node-head')?.getBoundingClientRect();
+      const externalTitle = titleBounds?.height > 0 && titleBounds.top < card.top;
+      const contentTop = externalTitle ? titleBounds.top : card.top;
       let screenBottom = contentTop - 10;
       if (card.right > bounds.left && card.left < bounds.right && card.bottom > bounds.top && card.top < bounds.bottom) {
         const half = toolbar.offsetWidth / 2;
@@ -7393,12 +7754,18 @@ return {box:null,refresh(){},dispose(){}};
         const safeX = Math.max(bounds.left + half + 4, Math.min(intendedX, bounds.right - half - 4));
         center += (safeX - intendedX) * inverse;
         const minBottom = bounds.top + toolbar.offsetHeight + 4;
-        if (externalTitle && screenBottom < minBottom) {
-          // 标题贴近视口顶边时把工具栏放到卡片侧面，给标题留出重命名的点击区。
+        if (externalTitle && screenBottom < minBottom && node.dataset.node === 'audio') {
+          // 短音轨把工具栏放在侧面，保留播放控件的点击区。
           const right = card.right + 10 + half, leftSide = card.left - 10 - half;
           if (right + half <= bounds.right) center += (right - safeX) * inverse;
           else if (leftSide - half >= bounds.left) center += (leftSide - safeX) * inverse;
           else screenBottom = card.top + toolbar.offsetHeight + 4;
+        } else if (externalTitle && screenBottom < minBottom) {
+          // 顶部空间不足时放在本卡角标下方，让同排节点标题和素材按钮都能点击。
+          // 素材载入后角标才出现，预留顶部 8 加按钮高度 32 个画布单位。
+          const cornerHeight = node.matches('.image-node,.model-node,.output-node') ? 40 * state.zoom : 0;
+          const cornerBottom = card.top + cornerHeight;
+          screenBottom = cornerBottom + toolbar.offsetHeight + 6;
         }
         screenBottom = Math.max(screenBottom, minBottom);
       }
@@ -8094,15 +8461,12 @@ return {box:null,refresh(){},dispose(){}};
 
 
 
-    const RL_C35 = Math.cos(35 * Math.PI / 180), RL_S35 = Math.sin(35 * Math.PI / 180);
-    const RL_HR = Math.SQRT1_2, RL_HI = RL_C35 * RL_HR;   // 水平环半宽 / 高低环水平半径分量
-
-    const RELIGHT_BRIGHTNESS_STOPS = [10, 25, 50, 75, 100];   // 亮度只有 5 档，滑杆滑的是档位索引
-    const RELIGHT_DEFAULT_VALUES = { direction: 'front', brightness: 50, lightColor: '#ffffff', rimLight: false };
+    const RELIGHT_DEFAULT_VALUES = { mainYaw: 0, mainPitch: 0, brightness: 50, lightColor: '#ffffff', rimLight: false,
+      rimColor: '#FFFFFF', rimBrightness: 50, rimYaw: 0, rimPitch: 0 };
     const RELIGHT_PRESETS = [
       { id: '6', name: '过曝胶片', img: '_relight_presets/overexposed-film.webp', prompt: '柯达胶片质感', values: { brightness: 100 } },
-      { id: '2', name: '蓝色逆光', img: '_relight_presets/blue-backlight.webp', values: { direction: 'low-back', lightColor: '#2d34fa' } },
-      { id: '1', name: '伦勃朗光', img: '_relight_presets/rembrandt.webp', values: { direction: 'high-front-left' } },
+      { id: '2', name: '蓝色逆光', img: '_relight_presets/blue-backlight.webp', values: { mainYaw: 180, mainPitch: -35, lightColor: '#2d34fa' } },
+      { id: '1', name: '伦勃朗光', img: '_relight_presets/rembrandt.webp', values: { mainYaw: -45, mainPitch: 35 } },
       { id: '4', name: '赛博朋克', img: '_relight_presets/cyberpunk.webp', prompt: '让画面拥有《银翼杀手2045》同款打光，极简背景', values: {} },
       { id: '3', name: '落日迷幻', img: '_relight_presets/sunset-psychedelic.webp', referenceImage: '_relight_presets/sunset-ref.jpg', values: {} },
       { id: '5', name: '神秘暗调', img: '_relight_presets/mystery-dark.webp', prompt: '百叶窗打光，神秘优雅', values: { brightness: 10 } },
@@ -8152,11 +8516,21 @@ return {box:null,refresh(){},dispose(){}};
     }
 
     const RELIGHT_DIRECTIONS = [
-      { id: 'left', label: '左侧', v: [-1, 0, 0] }, { id: 'top', label: '顶部', v: [0, 1, 0] }, { id: 'right', label: '右侧', v: [1, 0, 0] },
-      { id: 'front', label: '前方', v: [0, 0, 1] }, { id: 'bottom', label: '底部', v: [0, -1, 0] }, { id: 'back', label: '后方', v: [0, 0, -1] },
+      {id:'left', label:'左侧', mainYaw:-90, mainPitch:0}, {id:'top', label:'顶部', mainYaw:0, mainPitch:90},
+      {id:'right', label:'右侧', mainYaw:90, mainPitch:0}, {id:'front', label:'前方', mainYaw:0, mainPitch:0},
+      {id:'bottom', label:'底部', mainYaw:0, mainPitch:-90}, {id:'back', label:'后方', mainYaw:180, mainPitch:0},
     ];
-    const RELIGHT_FRONT = [0, 0, 1];
-
+    // 水平角以正前方为 0°，向画面右侧为正。球面、引导图和提示词使用同一组角度。
+    function relightMainVector({mainYaw, mainPitch}) {
+      return relightVector((90 - mainYaw) * Math.PI / 180, mainPitch * Math.PI / 180);
+    }
+    function relightMainAngles({az, el}) {
+      return {mainYaw: Math.round(relightWrap(Math.PI / 2 - az) * 180 / Math.PI), mainPitch: Math.round(el * 180 / Math.PI)};
+    }
+    function relightIsBackDir({mainYaw, mainPitch}) {
+      return Math.abs(mainYaw) > 90 && Math.abs(mainPitch) < 90;
+    }
+    const RELIGHT_POINTS = RELIGHT_DIRECTIONS.map(relightMainVector);
 
     function relightDirectionName(v) {
       const [x, y, z] = v;
@@ -8171,31 +8545,6 @@ return {box:null,refresh(){},dispose(){}};
       if (h === '左' && !vv && !d) return '左侧';
       if (h === '右' && !vv && !d) return '右侧';
       return vv + h + d;
-    }
-
-    const RELIGHT_DIR_IDS = {
-      front: [0, 0, 1], 'front-right': [RL_HR, 0, RL_HR], right: [1, 0, 0], 'back-right': [RL_HR, 0, -RL_HR],
-      back: [0, 0, -1], 'back-left': [-RL_HR, 0, -RL_HR], left: [-1, 0, 0], 'front-left': [-RL_HR, 0, RL_HR],
-      'high-front': [0, RL_S35, RL_C35], 'high-front-right': [RL_HI, RL_S35, RL_HI], 'high-right': [RL_C35, RL_S35, 0],
-      'high-back-right': [RL_HI, RL_S35, -RL_HI], 'high-back': [0, RL_S35, -RL_C35], 'high-back-left': [-RL_HI, RL_S35, -RL_HI],
-      'high-left': [-RL_C35, RL_S35, 0], 'high-front-left': [-RL_HI, RL_S35, RL_HI],
-      'low-front': [0, -RL_S35, RL_C35], 'low-front-right': [RL_HI, -RL_S35, RL_HI], 'low-right': [RL_C35, -RL_S35, 0],
-      'low-back-right': [RL_HI, -RL_S35, -RL_HI], 'low-back': [0, -RL_S35, -RL_C35], 'low-back-left': [-RL_HI, -RL_S35, -RL_HI],
-      'low-left': [-RL_C35, -RL_S35, 0], 'low-front-left': [-RL_HI, -RL_S35, RL_HI],
-      top: [0, 1, 0], bottom: [0, -1, 0],
-    };
-    const RELIGHT_POINTS = Object.values(RELIGHT_DIR_IDS);
-    function relightDirectionId(vector, rim = false) {
-      let closest = 'front', score = -Infinity;
-      for (const [id, direction] of Object.entries(RELIGHT_DIR_IDS)) {
-        if (rim && direction[2] > .001) continue;
-        const alignment = maDot(vector, direction);
-        if (alignment > score) { closest = id; score = alignment; }
-      }
-      return closest;
-    }
-    function relightIsBackDir(id) {
-      return RELIGHT_DIR_IDS[id][2] < -.001;
     }
 
     const RELIGHT_CAMERA = { perspective: [11 / 6, 8 / 6, 10 / 6], front: [0, 1 / 6, 15 / 6] };
@@ -8462,11 +8811,13 @@ return {box:null,refresh(){},dispose(){}};
         const { project, focal, dist } = scene;
         const main = state.displayMain, rim = state.displayRim;
         const intensity = state.displayBrightness / 100, rimOpacity = state.rimOpacity;
+        const rimIntensity = rimOpacity * state.values.rimBrightness / 100;
+        const rimColor = relightLinearRgb(state.values.rimColor);
         const color = state.displayLinearColor;
         const levels = 16;
         const linePaths = [[], []];
         const illumination = (v, exponent) => Math.max(0, maDot(v, main)) ** exponent * intensity +
-          Math.max(0, maDot(v, rim)) ** exponent * rimOpacity;
+          Math.max(0, maDot(v, rim)) ** exponent * rimIntensity;
         for (const ring of grid) {
           const points = ring.map(project);
           for (let i = 0; i < ring.length; i++) {
@@ -8480,10 +8831,10 @@ return {box:null,refresh(){},dispose(){}};
         drawShell(scene);
         const lamps = [
           { dir: main, spread: 2.5 / 6, size: (.4 / 6) * (1 + .3 * (state.pulse || 0)), intensity, opacity: 1 },
-          { dir: rim, spread: 2 / 6, size: .3 / 6, intensity: rimOpacity, opacity: rimOpacity }
+          { dir: rim, spread: 2 / 6, size: .3 / 6, intensity: rimIntensity, opacity: rimOpacity, tint: rimColor }
         ].filter(lamp => lamp.opacity > .005).sort((a, b) => project(b.dir).d - project(a.dir).d);
         for (const near of [0, 1]) {
-          if (near) drawSubject(project, main, intensity, rim, rimOpacity, color);
+          if (near) drawSubject(project, main, intensity, rim, rimIntensity, color);
           ctx.lineWidth = .75;
           linePaths[near].forEach((path, i) => {
             const light = i / levels;
@@ -8500,12 +8851,63 @@ return {box:null,refresh(){},dispose(){}};
           }
           for (const lamp of lamps) {
             if (Number(project(lamp.dir).d < dist) !== near) continue;
-            drawBeam(scene, lamp.dir, lamp.spread, lamp.intensity, color);
-            drawBulb(scene, lamp.dir, lamp.size, color, lamp.opacity);
+            drawBeam(scene, lamp.dir, lamp.spread, lamp.intensity, lamp.tint || color);
+            drawBulb(scene, lamp.dir, lamp.size, lamp.tint || color, lamp.opacity);
           }
         }
       }
       return { setImage, render };
+    }
+    const RELIGHT_TEMPLATE_DEFAULT = '@打光效果：基于上游参考图重新打光，仅改变光照效果，【打光参数】，保持主体身份、构图、场景内容、材质和整体美术风格一致。';
+    const RELIGHT_PARAMETER_TOKEN = '【打光参数】';
+    function readRelightTemplate(key) {
+      try { return localStorage.getItem(key)?.trim() || RELIGHT_TEMPLATE_DEFAULT; }
+      catch { return RELIGHT_TEMPLATE_DEFAULT; }
+    }
+    // 轮廓光水平角以正后方为 0°，向画面右侧为正，仰角向上为正。
+    function relightRimVector({rimYaw, rimPitch}) {
+      return relightVector((rimYaw - 90) * Math.PI / 180, rimPitch * Math.PI / 180);
+    }
+    function relightRimAngles({az, el}) {
+      return {rimYaw: Math.round(az * 180 / Math.PI + 90), rimPitch: Math.round(el * 180 / Math.PI)};
+    }
+    function relightLightAngle({mainYaw, mainPitch}) {
+      const horizontal = Math.abs(mainPitch) === 90 ? '' : mainYaw === 0 ? '正前方，' : Math.abs(mainYaw) === 180 ? '正后方，' :
+        '从相机方向向画面' + (mainYaw < 0 ? '左' : '右') + '转' + Math.abs(mainYaw) + '°，';
+      return '（' + horizontal + (mainPitch < 0 ? '俯角' : '仰角') + Math.abs(mainPitch) + '°）';
+    }
+    function renderRelightPrompt(session, template) {
+      const values = session.values;
+      const promptText = session.smart ? session.prompt.trim() : '';
+      const refImage = session.smart && session.refImage;
+      const parts = [];
+      if (session.guide) {
+        parts.push('图一是唯一的主体和构图依据，图二仅指示光照方向、明暗分布及边缘光。把图二的光照应用到图一，不复制图二的材质、形状、背景或细节，不拼图');
+      }
+      if (session.sceneActive || session.guide) {
+        const direction = relightMainVector(values);
+        parts.push('主光源位于' + relightDirectionName(direction) + relightLightAngle(values));
+        if (Math.abs(direction[0]) > .05) parts.push(direction[0] < 0 ? '画面左侧受光，阴影向右延伸' : '画面右侧受光，阴影向左延伸');
+        if (values.rimLight) {
+          const {rimYaw, rimPitch, rimBrightness, rimColor} = values;
+          const horizontal = rimYaw ? '从正后方向画面' + (rimYaw < 0 ? '左' : '右') + '偏转' + Math.abs(rimYaw) + '°' : '正后方';
+          const vertical = (rimPitch < 0 ? '向下' : '向上') + Math.abs(rimPitch) + '°';
+          parts.push('开启轮廓光：' + horizontal + '，' + vertical + '，轮廓光亮度' + rimBrightness + '%，轮廓光颜色'
+            + relightColorWord(rimColor) + '（' + rimColor + '），仅在朝向该光源的主体边缘形成窄而柔和的亮边，避免照亮正面');
+        } else if (session.guide) parts.push('不额外添加轮廓光');
+      }
+      if (session.brightnessActive || session.guide) {
+        const b = values.brightness;
+        parts.push('主光亮度' + (b < 34 ? '偏暗' : b > 67 ? '明亮' : '适中') + '（' + b + '%）');
+      }
+      if (session.colorActive || session.guide) parts.push('主光颜色' + relightColorWord(values.lightColor) + '（' + values.lightColor + '）');
+      if (promptText) parts.push('光影氛围：' + promptText);
+      if (refImage) parts.push(session.guide ? '图三仅参考色调与氛围，光照分布以图二为准' : '同时以打光参考图的光影氛围为基准');
+      const parameters = parts.join('，');
+      if (!template.includes(RELIGHT_PARAMETER_TOKEN)) return [template, parameters].filter(Boolean).join('\n');
+      // 先处理空参数，避免预览中出现两个连续的逗号。用户输入的描述不再做模板替换。
+      if (!parameters) return template.replace(/【打光参数】，?/g, '').trim();
+      return template.replaceAll(RELIGHT_PARAMETER_TOKEN, () => parameters);
     }
     var relightSession = null;
     function ensureRelightEditor() {
@@ -8518,8 +8920,25 @@ return {box:null,refresh(){},dispose(){}};
       layer.innerHTML = `
         <header class="relight__header">
           <span>打光效果</span>
+          <button type="button" class="relight__edit-prompt" data-rl-edit-prompt aria-controls="relightPromptEditor" aria-expanded="false">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M14 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-9M17 3a2.8 2.8 0 0 1 4 4L11 17l-5 1 1-5Z"/></svg>提示词编辑
+          </button>
           <button type="button" data-rl-close aria-label="关闭打光效果" title="关闭"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
         </header>
+        <section class="relight__template" id="relightPromptEditor" aria-label="打光提示词编辑" hidden>
+          <div class="relight__template-content">
+            <label for="relightTemplateText">打光提示词</label>
+            <textarea id="relightTemplateText" rows="4" spellcheck="false" aria-describedby="relightTemplateHint"></textarea>
+            <p id="relightTemplateHint">【打光参数】会替换为当前光照设置和智能模式描述。删除标记后，参数会自动加在末尾。</p>
+            <strong>发送预览</strong>
+            <div class="relight__template-preview" data-rl-preview></div>
+          </div>
+          <footer class="relight__footer">
+            <button type="button" data-rl-default>恢复默认</button>
+            <button type="button" data-rl-cancel>取消</button>
+            <button type="button" data-rl-save title="保存到本机当前工作区">保存</button>
+          </footer>
+        </section>
         <div class="relight__body">
           <div class="relight__stage" data-rl-stage>
             <div class="relight__view-tabs" role="tablist" aria-label="预览视角">
@@ -8532,15 +8951,17 @@ return {box:null,refresh(){},dispose(){}};
           </div>
           <div class="relight__controls" data-rl-controls>
             <div class="relight__row relight__row--global">
-              <span class="relight__label">全局</span>
+              <span class="relight__smart"><em>引导图</em>
+                <button type="button" class="relight-switch" data-rl-guide role="switch" aria-checked="false" aria-label="光照引导图" title="在本机估算光照分布，作为第二张参考图发送"><i></i></button>
+              </span>
               <span class="relight__smart"><em>智能模式</em>
                 <button type="button" class="relight-switch" data-rl-smart role="switch" aria-checked="false" aria-label="智能模式"><i></i></button>
               </span>
             </div>
             <div class="relight__row" data-rl-field="brightness">
-              <span class="relight__label">亮度<i class="relight__help" title="5 档可选；最低档可营造暗调氛围，最高档为过曝效果；不设置则不生效">?</i></span>
-              <span class="relight__slider"><input type="range" min="0" max="4" step="1" value="2" data-rl-brightness aria-label="亮度"></span>
-              <span class="relight__value"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><circle cx="12" cy="12" r="4.4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M5 5l1.7 1.7M17.3 17.3 19 19M19 5l-1.7 1.7M6.7 17.3 5 19" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg><input type="number" min="10" max="100" step="1" value="50" data-rl-brightness-num aria-label="亮度数值"><span>%</span></span>
+              <span class="relight__label">亮度<i class="relight__help" title="主光亮度可按 1% 调整">?</i></span>
+              <span class="relight__slider"><input type="range" min="1" max="100" step="1" value="50" data-rl-main-range="brightness" data-rl-brightness aria-label="亮度"></span>
+              <span class="relight__value"><svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true"><circle cx="12" cy="12" r="4.4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M5 5l1.7 1.7M17.3 17.3 19 19M19 5l-1.7 1.7M6.7 17.3 5 19" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg><input type="number" min="1" max="100" step="1" value="50" data-rl-main-num="brightness" data-rl-brightness-num aria-label="亮度数值"><span>%</span></span>
             </div>
             <div class="relight__row" data-rl-field="color">
               <span class="relight__label">颜色<i class="relight__help" title="可用于控制主光源颜色或画面色调；不设置则不生效">?</i></span>
@@ -8555,15 +8976,55 @@ return {box:null,refresh(){},dispose(){}};
                 ${RELIGHT_DIRECTIONS.map(d => `<button type="button" data-rl-dir="${d.id}">${d.label}</button>`).join('')}
               </div>
             </div>
+            <div class="relight__fine-controls" data-rl-main-controls>
+              <div class="relight__row" title="正前方为 0°，向左为负，向右为正，正后方为 ±180°">
+                <span class="relight__label">水平角</span>
+                <span class="relight__slider"><input type="range" min="-180" max="180" step="1" data-rl-main-range="mainYaw" aria-label="主光源水平角"></span>
+                <span class="relight__value"><input type="number" min="-180" max="180" step="1" data-rl-main-num="mainYaw" aria-label="主光源水平角数值"><span>°</span></span>
+              </div>
+              <div class="relight__row" title="水平为 0°，向下为负，向上为正">
+                <span class="relight__label">仰角</span>
+                <span class="relight__slider"><input type="range" min="-90" max="90" step="1" data-rl-main-range="mainPitch" aria-label="主光源仰角"></span>
+                <span class="relight__value"><input type="number" min="-90" max="90" step="1" data-rl-main-num="mainPitch" aria-label="主光源仰角数值"><span>°</span></span>
+              </div>
+            </div>
             <div class="relight__row" data-rl-field="rim">
-              <span class="relight__label">轮廓光<i class="relight__help" title="开启后可增加一个背后光源，支持 9 种背光角度（拖动球面上的淡蓝光点调整）；主光源在后方位时不可用">?</i></span>
+              <span class="relight__label">轮廓光<i class="relight__help" title="拖动背面的光点或调整下方角度。水平角从正后方起算，左负右正，仰角上正下负。主光在后方时不可用">?</i></span>
               <button type="button" class="relight-switch" data-rl-rim role="switch" aria-checked="false" aria-label="轮廓光"><i></i></button>
+              <button type="button" class="relight-color-trigger" data-rl-rim-color aria-haspopup="dialog" aria-label="轮廓光颜色" title="轮廓光颜色" hidden>
+                <i class="relight-color-swatch"></i>
+              </button>
+            </div>
+            <div class="relight__fine-controls" data-rl-rim-controls hidden>
+              <div class="relight__row" title="轮廓光亮度">
+                <span class="relight__label">亮度</span>
+                <span class="relight__slider"><input type="range" min="1" max="100" step="1" data-rl-rim-range="rimBrightness" aria-label="轮廓光亮度"></span>
+                <span class="relight__value"><input type="number" min="1" max="100" step="1" data-rl-rim-num="rimBrightness" aria-label="轮廓光亮度数值"><span>%</span></span>
+              </div>
+              <div class="relight__row" title="正后方为 0°，向左为负，向右为正">
+                <span class="relight__label">水平角</span>
+                <span class="relight__slider"><input type="range" min="-90" max="90" step="1" data-rl-rim-range="rimYaw" aria-label="轮廓光水平角"></span>
+                <span class="relight__value"><input type="number" min="-90" max="90" step="1" data-rl-rim-num="rimYaw" aria-label="轮廓光水平角数值"><span>°</span></span>
+              </div>
+              <div class="relight__row" title="水平为 0°，向下为负，向上为正">
+                <span class="relight__label">仰角</span>
+                <span class="relight__slider"><input type="range" min="-90" max="90" step="1" data-rl-rim-range="rimPitch" aria-label="轮廓光仰角"></span>
+                <span class="relight__value"><input type="number" min="-90" max="90" step="1" data-rl-rim-num="rimPitch" aria-label="轮廓光仰角数值"><span>°</span></span>
+              </div>
             </div>
             <div class="relight-color-pop" data-rl-color-pop hidden>
               <div class="relight-cp-sv" data-rl-cp-sv><i class="relight-cp-dot" data-rl-cp-dot></i></div>
               <input type="range" min="0" max="360" step="1" value="0" class="relight-cp-hue" data-rl-cp-hue aria-label="色相">
               <div class="relight-cp-hex-row"><input data-rl-cp-hex maxlength="7" value="#FFFFFF" aria-label="颜色 hex" spellcheck="false"></div>
             </div>
+          </div>
+          <div class="relight__guide" data-rl-guide-panel hidden>
+            <strong>光照引导图</strong>
+            <div class="relight__guide-image">
+              <canvas data-rl-map aria-label="光照分布预览" hidden></canvas>
+              <span role="status" data-rl-map-state></span>
+            </div>
+            <small>作为图二发送 · 仅参考光照</small>
           </div>
           <div class="relight__smart-panel" data-rl-smart-panel hidden>
             <div class="relight__panel-title">智能模式</div>
@@ -8584,25 +9045,68 @@ return {box:null,refresh(){},dispose(){}};
         </div>
         <footer class="relight__footer">
           <button type="button" class="relight__reset" data-rl-reset><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M3.6 12a8.4 8.4 0 1 0 2.6-6.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M3 4.6V10h5.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span>重置参数</span></button>
-          <label class="relight__model"><span>生图模型</span><select data-rl-model></select></label>
+          <div class="relight__model">
+            <button class="dock-select select-field" type="button" data-rl-model aria-haspopup="listbox" aria-controls="choiceMenu" aria-expanded="false">
+              <span class="model-logo small" aria-hidden="true">✦</span><span data-rl-model-label></span><i class="chevron" aria-hidden="true">⌄</i>
+            </button>
+          </div>
           <button type="button" class="relight__submit" aria-label="生成打光图片" title="生成打光图片" data-rl-apply><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
         </footer>`;
       $('#canvasWrap').appendChild(layer);
       bindRelightEditor(layer);
       return layer;
     }
+    function updateRelightPreview(layer) {
+      const template = layer.querySelector('#relightTemplateText').value.trim();
+      layer.querySelector('[data-rl-preview]').textContent = template
+        ? renderRelightPrompt(relightSession, template) || '调整光照参数后可预览' : '请输入打光提示词';
+      layer.querySelector('[data-rl-save]').disabled = !template;
+    }
+    function toggleRelightTemplate(layer, editing) {
+      const entry = layer.querySelector('[data-rl-edit-prompt]');
+      const editor = layer.querySelector('#relightPromptEditor');
+      const input = editor.querySelector('textarea');
+      editor.hidden = !editing;
+      entry.setAttribute('aria-expanded', String(editing));
+      input.value = editing ? relightSession.template : '';
+      if (editing) {
+        updateRelightPreview(layer);
+        input.focus({preventScroll:true});
+      } else {
+        entry.focus({preventScroll:true});
+      }
+    }
     function bindRelightEditor(layer) {
+      const editor = layer.querySelector('#relightPromptEditor');
+      const input = editor.querySelector('textarea');
+      input.addEventListener('input', () => updateRelightPreview(layer));
+      layer.querySelector('[data-rl-edit-prompt]').addEventListener('click', () => toggleRelightTemplate(layer, editor.hidden));
+      editor.querySelector('[data-rl-cancel]').addEventListener('click', () => toggleRelightTemplate(layer, false));
+      editor.querySelector('[data-rl-default]').addEventListener('click', () => {
+        input.value = RELIGHT_TEMPLATE_DEFAULT;
+        updateRelightPreview(layer);
+      });
+      editor.querySelector('[data-rl-save]').addEventListener('click', () => {
+        const session = relightSession;
+        const template = input.value.trim();
+        if (!session || !template) return;
+        try {
+          if (template === RELIGHT_TEMPLATE_DEFAULT) localStorage.removeItem(session.templateKey);
+          else localStorage.setItem(session.templateKey, template);
+        } catch { return showToast('打光提示词保存失败，请检查本机存储空间', '×'); }
+        session.template = template;
+        toggleRelightTemplate(layer, false);
+        syncRelightEditor();
+      });
       layer.addEventListener('pointerdown', event => event.stopPropagation());
       const modelSelect = layer.querySelector('[data-rl-model]');
-      modelSelect.addEventListener('change', () => {
-        if (!relightSession) return;
-        relightSession.modelId = modelSelect.value;
-        syncRelightEditor();
+      modelSelect.addEventListener('click', () => {
+        if (relightSession) openRegistryChoiceMenu('relightModel', modelSelect);
       });
       // 取色弹层的「点外面关闭」：capture 阶段先于面板的 stopPropagation 处理
       document.addEventListener('pointerdown', event => {
         if (!relightSession?.colorPopOpen) return;
-        if (event.target.closest('[data-rl-color-pop]') || event.target.closest('[data-rl-color-trigger]')) return;
+        if (event.target.closest('[data-rl-color-pop]') || event.target.closest('[data-rl-color-trigger], [data-rl-rim-color]')) return;
         relightToggleColorPop(false);
       }, true);
       layer.addEventListener('click', event => {
@@ -8612,10 +9116,10 @@ return {box:null,refresh(){},dispose(){}};
         if (dirBtn && relightSession) {
           const dir = RELIGHT_DIRECTIONS.find(d => d.id === dirBtn.dataset.rlDir);
           if (dir) {
-            relightSession.values.direction = dir.id;
+            Object.assign(relightSession.values, {mainYaw: dir.mainYaw, mainPitch: dir.mainPitch});
             relightSession.sceneActive = true;
 
-            if (relightIsBackDir(dir.id)) relightSession.values.rimLight = false;
+            if (relightIsBackDir(relightSession.values)) relightSession.values.rimLight = false;
             syncRelightEditor();
           }
           return;
@@ -8624,6 +9128,14 @@ return {box:null,refresh(){},dispose(){}};
         if (event.target.closest('[data-rl-reset]')) { resetRelightEditor(); return; }
         const applyBtn = event.target.closest('[data-rl-apply]');
         if (applyBtn) { if (!applyBtn.disabled) void applyRelight(); return; }
+        if (event.target.closest('[data-rl-guide]') && relightSession) {
+          const session = relightSession;
+          session.guide = !session.guide;
+          if (!session.guide) session.inference?.abort();
+          session.guideError = '';
+          syncRelightEditor();
+          return;
+        }
         const smart = event.target.closest('[data-rl-smart]');
         if (smart && relightSession) {
           relightSession.smart = !relightSession.smart;
@@ -8633,44 +9145,50 @@ return {box:null,refresh(){},dispose(){}};
         }
         const rim = event.target.closest('[data-rl-rim]');
 
-        if (rim && relightSession && !relightIsBackDir(relightSession.values.direction)) {
+        if (rim && relightSession && !relightIsBackDir(relightSession.values)) {
           relightSession.values.rimLight = !relightSession.values.rimLight;
           relightSession.sceneActive = relightSession.sceneActive || relightSession.values.rimLight;
           syncRelightEditor();
         }
         const presetBtn = event.target.closest('[data-rl-preset]');
         if (presetBtn) { relightApplyPreset(presetBtn.dataset.rlPreset); return; }
-        if (event.target.closest('[data-rl-color-trigger]')) { relightToggleColorPop(); return; }
+        const colorButton = event.target.closest('[data-rl-color-trigger], [data-rl-rim-color]');
+        if (colorButton && relightSession) {
+          const key = colorButton.hasAttribute('data-rl-rim-color') ? 'rimColor' : 'lightColor';
+          relightToggleColorPop(!relightSession.colorPopOpen || relightSession.colorKey !== key, key);
+          return;
+        }
         if (event.target.closest('[data-rl-ref-remove]')) { relightSession.refRequest = null; relightSession.refLoading = false; relightSession.refImage = null; syncRelightEditor(); return; }
         if (event.target.closest('[data-rl-ref-add]')) { layer.querySelector('[data-rl-ref-file]')?.click(); return; }
       });
 
-      const brightRange = layer.querySelector('[data-rl-brightness]');
-      brightRange.addEventListener('pointerdown', () => {
-        if (!relightSession) return;
-        relightSession.brightnessActive = true;
-        syncRelightEditor();
+      layer.querySelectorAll('[data-rl-main-range], [data-rl-rim-range]').forEach(range => {
+        const key = range.dataset.rlMainRange || range.dataset.rlRimRange;
+        const number = range.closest('.relight__row').querySelector('input[type=number]');
+        function set(value) {
+          const session = relightSession;
+          if (!session) return;
+          session.values[key] = value;
+          if (key === 'brightness') session.brightnessActive = true;
+          if (key === 'mainYaw' || key === 'mainPitch') {
+            session.sceneActive = true;
+            if (relightIsBackDir(session.values)) session.values.rimLight = false;
+          }
+          syncRelightEditor();
+        }
+        if (key === 'brightness') range.addEventListener('pointerdown', () => set(range.valueAsNumber));
+        range.addEventListener('input', () => set(range.valueAsNumber));
+        number.addEventListener('change', () => {
+          if (!relightSession) return;
+          const value = Number.isFinite(number.valueAsNumber) ? Math.round(number.valueAsNumber) : relightSession.values[key];
+          number.value = Math.min(+range.max, Math.max(+range.min, value));
+          set(number.valueAsNumber);
+        });
+        number.addEventListener('keydown', event => {
+          event.stopPropagation();
+          if (event.key === 'Enter') { event.preventDefault(); number.blur(); }
+        });
       });
-      brightRange.addEventListener('input', () => {
-        if (!relightSession) return;
-        const idx = Math.max(0, Math.min(RELIGHT_BRIGHTNESS_STOPS.length - 1, Number(brightRange.value)));
-        relightSession.values.brightness = RELIGHT_BRIGHTNESS_STOPS[idx];
-        relightSession.brightnessActive = true;
-        syncRelightEditor();
-      });
-      brightRange.addEventListener('pointerup', () => brightRange.blur());
-      // 亮度数字输入（10..100）：提交时吸附到最近档位
-      const brightNum = layer.querySelector('[data-rl-brightness-num]');
-      brightNum.addEventListener('change', () => {
-        if (!relightSession) return;
-        const raw = Math.max(10, Math.min(100, Math.round(Number(brightNum.value) || 50)));
-        let best = RELIGHT_BRIGHTNESS_STOPS[0];
-        for (const stop of RELIGHT_BRIGHTNESS_STOPS) if (Math.abs(stop - raw) < Math.abs(best - raw)) best = stop;
-        relightSession.values.brightness = best;
-        relightSession.brightnessActive = true;
-        syncRelightEditor();
-      });
-      brightNum.addEventListener('keydown', event => event.stopPropagation());
       // 智能面板：提示词 / 打光参考图
       const promptEl = layer.querySelector('[data-rl-prompt]');
       promptEl.addEventListener('input', () => { if (!relightSession) return; relightSession.prompt = promptEl.value; syncRelightEditor(); });
@@ -8728,7 +9246,10 @@ return {box:null,refresh(){},dispose(){}};
         event.stopPropagation();
         event.preventDefault();
         const target = hit.lamp || 'main';
-        const angles = relightAngles(target === 'rim' ? session.displayRim : session.displayMain);
+        const angles = target === 'rim'
+          ? relightAngles(session.displayRim, (session.values.rimYaw - 90) * Math.PI / 180)
+          : relightAngles(session.displayMain, (90 - session.values.mainYaw) * Math.PI / 180);
+        if (target === 'rim' && angles.az > Math.PI / 2) angles.az -= Math.PI * 2;
         session.drag = { pointerId: event.pointerId, target, previous: hit.surface, ...angles };
         if (hit.lamp === 'main') session.pulse = 1;
         orb.setPointerCapture(event.pointerId);
@@ -8743,13 +9264,19 @@ return {box:null,refresh(){},dispose(){}};
         const hit = pick(event, session);
         if (!drag) { hover(session, hit); return; }
         event.stopPropagation();
-        drag.az = relightWrap(drag.az + relightWrap(hit.surface.az - drag.previous.az));
-        if (drag.target === 'rim' && drag.az > 0) drag.az = drag.az <= Math.PI / 2 ? 0 : Math.PI;
+        const nextAz = drag.az + relightWrap(hit.surface.az - drag.previous.az);
+        // 轮廓光只在后半球移动：左端必须保持 -π，不能绕到 +π（水平角 270°）。
+        drag.az = drag.target === 'rim' ? Math.max(-Math.PI, Math.min(0, nextAz)) : relightWrap(nextAz);
         drag.el = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, drag.el + hit.surface.el - drag.previous.el));
         drag.previous = hit.surface;
-        const direction = relightVector(drag.az, drag.el);
-        if (drag.target === 'rim') session.displayRim = direction;
-        else session.displayMain = direction;
+        if (drag.target === 'rim') {
+          session.displayRim = relightVector(drag.az, drag.el);
+          syncLightControls(layer, {...session.values, ...relightRimAngles(drag)});
+        } else {
+          const angles = relightMainAngles(drag);
+          session.displayMain = relightMainVector(angles);
+          syncLightControls(layer, {...session.values, ...angles});
+        }
         requestRelightFrame(session);
       });
       function endDrag(event) {
@@ -8757,10 +9284,10 @@ return {box:null,refresh(){},dispose(){}};
         if (!session?.drag || session.drag.pointerId !== event.pointerId) return;
         const rim = session.drag.target === 'rim';
         if (event.type === 'pointerup') {
-          if (rim) session.rimDir = relightDirectionId(session.displayRim, true);
+          if (rim) Object.assign(session.values, relightRimAngles(session.drag));
           else {
-            session.values.direction = relightDirectionId(session.displayMain);
-            if (relightIsBackDir(session.values.direction)) session.values.rimLight = false;
+            Object.assign(session.values, relightMainAngles(session.drag));
+            if (relightIsBackDir(session.values)) session.values.rimLight = false;
           }
           session.sceneActive = true;
         }
@@ -8788,8 +9315,8 @@ return {box:null,refresh(){},dispose(){}};
         const r = sv.getBoundingClientRect();
         const s = Math.max(0, Math.min(1, (event.clientX - r.left) / r.width));
         const v = 1 - Math.max(0, Math.min(1, (event.clientY - r.top) / r.height));
-        session.values.lightColor = relightHsvToHex(session.cpHue ?? 0, s, v);
-        session.colorActive = true;
+        session.values[session.colorKey] = relightHsvToHex(session.cpHue ?? 0, s, v);
+        if (session.colorKey === 'lightColor') session.colorActive = true;
         syncRelightEditor();
       };
       const svMove = event => { if (relightSession?.svDragging) applySv(event); };
@@ -8807,9 +9334,9 @@ return {box:null,refresh(){},dispose(){}};
         const session = relightSession;
         if (!session) return;
         session.cpHue = Number(event.target.value);
-        const hsv = relightHexToHsv(session.values.lightColor);
-        session.values.lightColor = relightHsvToHex(session.cpHue, hsv.s, hsv.v);
-        session.colorActive = true;
+        const hsv = relightHexToHsv(session.values[session.colorKey]);
+        session.values[session.colorKey] = relightHsvToHex(session.cpHue, hsv.s, hsv.v);
+        if (session.colorKey === 'lightColor') session.colorActive = true;
         syncRelightEditor();
       });
       const hexInput = pop.querySelector('[data-rl-cp-hex]');
@@ -8818,10 +9345,10 @@ return {box:null,refresh(){},dispose(){}};
         if (!session) return;
         const raw = hexInput.value.trim().replace(/^#/, '');
         if (/^[0-9a-fA-F]{6}$/.test(raw)) {
-          session.values.lightColor = '#' + raw.toUpperCase();
-          const hsv = relightHexToHsv(session.values.lightColor);
+          session.values[session.colorKey] = '#' + raw.toUpperCase();
+          const hsv = relightHexToHsv(session.values[session.colorKey]);
           if (hsv.s > 0) session.cpHue = hsv.h;
-          session.colorActive = true;
+          if (session.colorKey === 'lightColor') session.colorActive = true;
         }
         syncRelightEditor();
       };
@@ -8833,7 +9360,7 @@ return {box:null,refresh(){},dispose(){}};
       }
       return pop;
     }
-    function relightToggleColorPop(force) {
+    function relightToggleColorPop(force, key = 'lightColor') {
       const layer = $('#relightEditor');
       const session = relightSession;
       if (!layer || !session) return;
@@ -8843,9 +9370,12 @@ return {box:null,refresh(){},dispose(){}};
       session.colorPopOpen = open;
       pop.hidden = !open;
       if (open) {
-        session.cpHue = relightHexToHsv(session.values.lightColor).h;
-        const trigger = layer.querySelector('[data-rl-color-trigger]');
-        pop.style.top = `${trigger.offsetTop + trigger.offsetHeight + 6}px`;
+        session.colorKey = key;
+        session.cpHue = relightHexToHsv(session.values[session.colorKey]).h;
+        const trigger = layer.querySelector(key === 'rimColor' ? '[data-rl-rim-color]' : '[data-rl-color-trigger]');
+        const below = trigger.offsetTop + trigger.offsetHeight + 6;
+        const top = below + pop.offsetHeight <= trigger.offsetParent.clientHeight ? below : trigger.offsetTop - pop.offsetHeight - 6;
+        pop.style.top = Math.max(0, top) + 'px';
         pop.style.right = '6px';
         pop.style.left = 'auto';
       }
@@ -8857,10 +9387,10 @@ return {box:null,refresh(){},dispose(){}};
       const preset = RELIGHT_PRESETS.find(p => p.id === id);
       if (!session || !preset) return;
       session.values = { ...RELIGHT_DEFAULT_VALUES, ...preset.values };
-      if (relightIsBackDir(session.values.direction)) session.values.rimLight = false;
+      if (relightIsBackDir(session.values)) session.values.rimLight = false;
       session.prompt = preset.prompt || '';
       session.refImage = null;
-      session.sceneActive = !!preset.values.direction;
+      session.sceneActive = preset.values.mainYaw != null || preset.values.mainPitch != null;
       session.brightnessActive = preset.values.brightness !== undefined;
       session.colorActive = preset.values.lightColor !== undefined;
       const request = session.refRequest = Symbol();
@@ -8902,8 +9432,8 @@ return {box:null,refresh(){},dispose(){}};
           const el = advance(from.el, to.el - from.el);
           return relightVector(az, el);
         }
-        if (session.drag?.target !== 'main') session.displayMain = turn(session.displayMain, RELIGHT_DIR_IDS[session.values.direction]);
-        if (session.drag?.target !== 'rim') session.displayRim = turn(session.displayRim, RELIGHT_DIR_IDS[session.rimDir]);
+        if (session.drag?.target !== 'main') session.displayMain = turn(session.displayMain, relightMainVector(session.values));
+        if (session.drag?.target !== 'rim') session.displayRim = turn(session.displayRim, relightRimVector(session.values));
         const camera = RELIGHT_CAMERA[session.viewMode];
         session.cameraPosition = session.cameraPosition.map((v, i) => advance(v, camera[i] - v));
         session.rimOpacity = advance(session.rimOpacity, Number(session.values.rimLight) - session.rimOpacity);
@@ -8912,46 +9442,93 @@ return {box:null,refresh(){},dispose(){}};
         session.displayLinearColor = session.displayLinearColor.map((v, i) => advance(v, rgb[i] - v, .1));
         session.pulse = advance(session.pulse, -session.pulse, .001, 1 - Math.pow(.88, dt * 60));
         session.renderer.render(session);
+        if (session.drag && session.guide && session.surface) syncRelightGuide($('#relightEditor'), session);
         session.lastFrame = moving ? now : null;
         if (moving) requestRelightFrame(session);
       });
     }
     function syncRelightModelPicker(layer, session) {
-      const select = layer.querySelector('[data-rl-model]');
-      const models = state.t2iModels;
-      const refCount = session.smart && session.refImage ? 2 : 1;
-      if (session.modelRegistry !== models || session.modelRefCount !== refCount) {
-        session.modelRegistry = models;
-        session.modelRefCount = refCount;
-        const compatible = (models || []).filter(model => {
-          const limits = model.imageReferences || {};
-          return refCount >= (limits.min ?? 0) && refCount <= (limits.max ?? Infinity);
-        });
-        if (!session.modelId && compatible.length) {
-          session.modelId = (compatible.find(model => model.id === session.node.dataset.modelId)
-            || compatible.find(model => model.id === t2iModelId()) || compatible[0]).id;
-        }
-        const options = compatible.map(model => new Option([model.name || model.model, model.provider].filter(Boolean).join(' · '), model.id));
-        if (!compatible.some(model => model.id === session.modelId)) {
-          const hint = !models?.length ? '暂无可用生图模型' : compatible.length ? '请重新选择生图模型' : '暂无支持 ' + refCount + ' 张参考图的模型';
-          const placeholder = new Option(hint, '');
-          placeholder.disabled = true;
-          options.unshift(placeholder);
-        }
-        select.replaceChildren(...options);
-        select.disabled = compatible.length === 0;
+      const button = layer.querySelector('[data-rl-model]');
+      const models = state.t2iModels || [];
+      if (!session.modelId && models.length) {
+        session.modelId = (models.find(model => model.id === session.node.dataset.modelId)
+          || models.find(model => model.id === t2iModelId()) || models[0]).id;
       }
-      select.value = session.modelId;
-      if (select.selectedIndex < 0) select.value = '';
-      select.title = select.value ? select.selectedOptions[0].textContent
-        : select.disabled ? '请在偏好设置的供应商设置中启用支持 ' + refCount + ' 张参考图的生图模型' : '原模型已停用或不支持当前参考图数量，请重新选择';
-      return !!select.value;
+      const selected = models.find(model => model.id === session.modelId);
+      const name = selected ? selected.name || selected.model : models.length ? '请重新选择生图模型' : '暂无可用生图模型';
+      button.value = selected?.id || '';
+      button.disabled = !models.length || session.submitting;
+      button.querySelector('[data-rl-model-label]').textContent = name;
+      button.setAttribute('aria-label', '生图模型：' + name);
+      button.title = selected ? '生图模型：' + name + '（' + (selected.provider || '未填供应商') + '）'
+        : models.length ? name : '请在偏好设置的供应商设置中启用生图模型';
+      if (button.disabled && dockPopover?.anchor === button) closeChoiceMenu();
+      return !!selected;
+    }
+    async function estimateRelightGuide(session) {
+      const controller = session.inference = new AbortController();
+      try {
+        const surface = await window.CanvasFlowRelightGuide.estimate(session.image, controller.signal);
+        if (!controller.signal.aborted) session.surface = surface;
+      } catch (err) {
+        if (!controller.signal.aborted) session.guideError = '无法生成引导图，请关闭后重试';
+      } finally {
+        session.inference = null;
+        if (session === relightSession) syncRelightEditor();
+      }
+    }
+    function syncRelightGuide(layer, session) {
+      const button = layer.querySelector('[data-rl-guide]');
+      button.classList.toggle('is-on', session.guide);
+      button.setAttribute('aria-checked', String(session.guide));
+      layer.classList.toggle('has-guide', session.guide);
+      layer.querySelector('[data-rl-guide-panel]').hidden = !session.guide;
+      if (!session.guide) return;
+      const canvas = layer.querySelector('[data-rl-map]');
+      const status = layer.querySelector('[data-rl-map-state]');
+      const error = session.imageFailed ? '无法读取原图' : session.guideError;
+      canvas.hidden = !session.surface;
+      status.hidden = !canvas.hidden;
+      if (!session.surface) {
+        status.textContent = error || '正在估算画面深度…';
+        if (session.image && !error && !session.inference) void estimateRelightGuide(session);
+        return;
+      }
+      const {brightness, lightColor, rimLight} = session.values;
+      const main = session.drag?.target === 'main' ? session.displayMain : relightMainVector(session.values);
+      const {rimColor, rimBrightness} = session.values;
+      const rim = session.drag?.target === 'rim' ? session.displayRim : relightRimVector(session.values);
+      const key = [main, brightness, lightColor, rimLight, rim, rimColor, rimBrightness].join(':');
+      if (key === session.guideKey) return;
+      window.CanvasFlowRelightGuide.render(session.surface, canvas, main,
+        relightLinearRgb(lightColor), brightness, rimLight && main[2] >= -1e-8 && {
+          direction: rim, color: relightLinearRgb(rimColor), brightness: rimBrightness,
+        });
+      session.guideKey = key;
+    }
+    function syncLightControls(layer, values) {
+      const {mainYaw, mainPitch} = values;
+      const preset = RELIGHT_DIRECTIONS.find(d => d.mainPitch === mainPitch &&
+        (Math.abs(mainPitch) === 90 || d.mainYaw === mainYaw || (d.mainYaw === 180 && mainYaw === -180)));
+      layer.querySelectorAll('[data-rl-dir]').forEach(btn => {
+        const active = btn.dataset.rlDir === preset?.id;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      });
+      layer.querySelectorAll('[data-rl-main-range], [data-rl-rim-range]').forEach(range => {
+        const key = range.dataset.rlMainRange || range.dataset.rlRimRange;
+        const number = range.closest('.relight__row').querySelector('input[type=number]');
+        range.value = values[key];
+        range.style.setProperty('--rl-fill', (values[key] - range.min) * 100 / (range.max - range.min) + '%');
+        if (document.activeElement !== number) number.value = values[key];
+      });
     }
     function syncRelightEditor() {
       const layer = $('#relightEditor');
       const session = relightSession;
       if (!layer || layer.hidden || !session) return;
       const values = session.values;
+      syncRelightGuide(layer, session);
       // 视图 tabs
       layer.querySelectorAll('[data-rl-view]').forEach(btn => btn.classList.toggle('is-active', btn.dataset.rlView === session.viewMode));
       // 智能模式：开关 + 面板显隐 + 弹层加宽
@@ -8959,34 +9536,29 @@ return {box:null,refresh(){},dispose(){}};
       smartSwitch?.classList.toggle('is-on', session.smart);
       smartSwitch?.setAttribute('aria-checked', String(session.smart));
       layer.classList.toggle('is-smart', session.smart);
+      layer.classList.toggle('has-rim', values.rimLight);
+      const rimColor = layer.querySelector('[data-rl-rim-color]');
+      rimColor.hidden = !values.rimLight;
+      rimColor.querySelector('i').style.background = values.rimColor;
+      layer.querySelector('[data-rl-rim-controls]').hidden = !values.rimLight;
+      syncLightControls(layer, values);
       positionRelightEditor();
       const smartPanel = layer.querySelector('[data-rl-smart-panel]');
       if (smartPanel) smartPanel.hidden = !session.smart;
       // 轮廓光（主光源在后半球时禁用）
       const rimSwitch = layer.querySelector('[data-rl-rim]');
-      const rimLocked = relightIsBackDir(values.direction);
+      const rimLocked = relightIsBackDir(values);
       rimSwitch?.classList.toggle('is-on', values.rimLight);
       rimSwitch?.classList.toggle('is-disabled', rimLocked);
       rimSwitch?.setAttribute('aria-checked', String(values.rimLight));
       rimSwitch?.setAttribute('aria-disabled', String(rimLocked));
-      // 亮度（5 档；激活后轨道用「已修改」配色）
-      const brightRange = layer.querySelector('[data-rl-brightness]');
-      const idx = RELIGHT_BRIGHTNESS_STOPS.indexOf(values.brightness);
-      brightRange.value = String(idx >= 0 ? idx : 2);
-      brightRange.style.setProperty('--rl-fill', `${idx >= 0 ? idx / (RELIGHT_BRIGHTNESS_STOPS.length - 1) * 100 : (values.brightness - 10) / 90 * 100}%`);
-      layer.querySelector('[data-rl-field="brightness"]')?.classList.toggle('is-active', session.brightnessActive);
-      const brightNum = layer.querySelector('[data-rl-brightness-num]');
-      if (document.activeElement !== brightNum) brightNum.value = String(values.brightness);
+      layer.querySelector('[data-rl-field="brightness"]').classList.toggle('is-active', session.brightnessActive);
       // 颜色（未激活 = 色块上显示红斜杠）
       const swatch = layer.querySelector('[data-rl-color-swatch]');
       if (swatch) swatch.style.background = values.lightColor;
       const colorTrigger = layer.querySelector('[data-rl-color-trigger]');
       colorTrigger?.classList.toggle('is-active', session.colorActive);
       layer.querySelector('[data-rl-field="color"]')?.classList.toggle('is-active', session.colorActive);
-      // 方位按钮激活态：与当前方向 id 一致时
-      layer.querySelectorAll('[data-rl-dir]').forEach(btn => {
-        btn.classList.toggle('is-active', btn.dataset.rlDir === values.direction);
-      });
       // 智能面板内容
       const promptEl = layer.querySelector('[data-rl-prompt]');
       if (promptEl && document.activeElement !== promptEl) promptEl.value = session.prompt || '';
@@ -8995,18 +9567,22 @@ return {box:null,refresh(){},dispose(){}};
       layer.querySelector('[data-rl-ref-add]')?.toggleAttribute('hidden', !!session.refImage);
       layer.querySelector('[data-rl-ref-preview]')?.toggleAttribute('hidden', !session.refImage);
 
-      const canApply = session.sceneActive || session.brightnessActive || session.colorActive
+      const canApply = session.guide || (session.template !== RELIGHT_TEMPLATE_DEFAULT && renderRelightPrompt(session, session.template)) || session.sceneActive || session.brightnessActive || session.colorActive
         || values.rimLight || (session.smart && ((session.prompt || '').trim() || !!session.refImage));
       const applyBtn = layer.querySelector('[data-rl-apply]');
       const hasModel = syncRelightModelPicker(layer, session);
-      if (applyBtn) applyBtn.disabled = !hasModel || !canApply || session.submitting || (session.smart && session.refLoading);
+      layer.querySelector('[data-rl-edit-prompt]').disabled = session.submitting;
+      if (applyBtn) applyBtn.disabled = !hasModel || !canApply || (session.guide && !session.surface) || session.submitting || (session.smart && session.refLoading);
+      if (!layer.querySelector('#relightPromptEditor').hidden) updateRelightPreview(layer);
 
       layer.querySelector('[data-rl-stage]')?.classList.toggle('is-inactive', !session.sceneActive);
       // 取色弹层
+      if (!values.rimLight && session.colorKey === 'rimColor') session.colorPopOpen = false;
+      layer.querySelector('[data-rl-color-pop]').hidden = !session.colorPopOpen;
       if (session.colorPopOpen) {
         const pop = layer.querySelector('[data-rl-color-pop]');
         if (pop) {
-          const hsv = relightHexToHsv(values.lightColor);
+          const hsv = relightHexToHsv(values[session.colorKey]);
           const hue = session.cpHue ?? hsv.h;
           const sv = pop.querySelector('[data-rl-cp-sv]');
           sv.style.background = `linear-gradient(to top, #000, rgba(0,0,0,0)), linear-gradient(to right, #fff, hsl(${hue},100%,50%))`;
@@ -9014,7 +9590,7 @@ return {box:null,refresh(){},dispose(){}};
           dot.style.left = `${hsv.s * 100}%`;
           dot.style.top = `${(1 - hsv.v) * 100}%`;
           const hexInput = pop.querySelector('[data-rl-cp-hex]');
-          if (document.activeElement !== hexInput) hexInput.value = values.lightColor;
+          if (document.activeElement !== hexInput) hexInput.value = values[session.colorKey];
           const hueInput = pop.querySelector('[data-rl-cp-hue]');
           if (document.activeElement !== hueInput) hueInput.value = String(hue);
         }
@@ -9024,9 +9600,10 @@ return {box:null,refresh(){},dispose(){}};
     function resetRelightEditor() {
       const session = relightSession;
       if (!session) return;
+      session.guide = false;
+      session.inference?.abort();
       session.viewMode = 'perspective';
       session.values = { ...RELIGHT_DEFAULT_VALUES };
-      session.rimDir = 'back';
       session.sceneActive = false;
       session.brightnessActive = false;
       session.colorActive = false;
@@ -9045,17 +9622,22 @@ return {box:null,refresh(){},dispose(){}};
       positionImageEditor(layer, node);
     }
     function onRelightEditorKey(event) {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || dockPopover?.anchor.matches?.('[data-rl-model]')) return;
       event.preventDefault();
       event.stopPropagation();
       // 取色弹层开着 → 先只关弹层
+      const layer = $('#relightEditor');
+      if (!layer.querySelector('#relightPromptEditor').hidden) return toggleRelightTemplate(layer, false);
       if (relightSession?.colorPopOpen) { relightToggleColorPop(false); return; }
       closeRelightEditor();
     }
     function closeRelightEditor() {
+      if (dockPopover?.anchor.matches?.('[data-rl-model]')) closeChoiceMenu();
       const layer = $('#relightEditor');
       const session = relightSession;
+      session?.inference?.abort();
       if (session?.frame != null) cancelAnimationFrame(session.frame);
+      if (layer && !layer.querySelector('#relightPromptEditor').hidden) toggleRelightTemplate(layer, false);
       relightSession = null;
       const orb = layer?.querySelector('.relight__orb');
       if (session?.drag && orb?.hasPointerCapture(session.drag.pointerId)) orb.releasePointerCapture(session.drag.pointerId);
@@ -9071,16 +9653,20 @@ return {box:null,refresh(){},dispose(){}};
       const renderer = makeRelightOrbRenderer(canvas);
       // 若底栏处于「放大编辑」态（fixed 居中、z-index 901），先还原成贴卡态再让位。
       if (isDockExpanded()) setDockExpanded(false);
+      const templateKey = 'canvasflow-relight-prompt:' + promptLibraryWorkspaceKey();
+      relightSession?.inference?.abort();
       relightSession = {
+        guide: false, guideError: '', surface: null, inference: null,
+        templateKey, template: readRelightTemplate(templateKey),
         node, source, modelId: '', submitting: false, viewMode: 'perspective',
         values: { ...RELIGHT_DEFAULT_VALUES },
-        rimDir: 'back', rimOpacity: 0,
+        rimOpacity: 0,
         sceneActive: false, brightnessActive: false, colorActive: false,
         smart: (() => { try { return localStorage.getItem('light-editor-smart-mode') === '1'; } catch { return false; } })(),
         prompt: '', refImage: null, refLoading: false,
         colorPopOpen: false, cpHue: 0,
         renderer, drag: null, pulse: 0, frame: null, lastFrame: null,
-        cameraPosition: RELIGHT_CAMERA.perspective, displayMain: RELIGHT_FRONT, displayRim: RELIGHT_DIR_IDS.back,
+        cameraPosition: RELIGHT_CAMERA.perspective, displayMain: relightMainVector(RELIGHT_DEFAULT_VALUES), displayRim: relightRimVector(RELIGHT_DEFAULT_VALUES),
         displayBrightness: RELIGHT_DEFAULT_VALUES.brightness, displayLinearColor: [255, 255, 255],
       };
       layer.hidden = false;
@@ -9093,13 +9679,18 @@ return {box:null,refresh(){},dispose(){}};
       const image = new Image();
       image.onload = () => {
         if (relightSession?.renderer === renderer) {
+          relightSession.image = image;
           renderer.setImage(image);
           syncRelightEditor();
         }
       };
+      image.onerror = () => {
+        if (relightSession?.renderer !== renderer) return;
+        relightSession.imageFailed = true;
+        syncRelightEditor();
+      };
       image.src = source;
     }
-
 
     async function applyRelight() {
       const session = relightSession;
@@ -9122,26 +9713,12 @@ return {box:null,refresh(){},dispose(){}};
       const promptText = session.smart ? (session.prompt || '').trim() : '';
       const refImage = session.smart ? session.refImage : null;
 
-      if (!(session.sceneActive || session.brightnessActive || session.colorActive
-        || values.rimLight || promptText || refImage)) return;
-      const parts = ['@打光效果：基于上游参考图重新打光，仅改变光照效果'];
-      if (session.sceneActive) {
-        parts.push(`主光源位于${relightDirectionName(RELIGHT_DIR_IDS[values.direction] || RELIGHT_FRONT)}`);
-        if (values.rimLight) {
-          parts.push(`开启轮廓光：背后光源位于${relightDirectionName(RELIGHT_DIR_IDS[session.rimDir])}，勾勒主体边缘，增强主体与背景分离感`);
-        }
-      }
-      if (session.brightnessActive) {
-        const b = values.brightness;
-        parts.push(`主光亮度${b < 34 ? '偏暗' : b > 67 ? '明亮' : '适中'}（${b}%）`);
-      }
-      if (session.colorActive) parts.push(`主光颜色${relightColorWord(values.lightColor)}（${values.lightColor}）`);
-      if (promptText) parts.push(`光影氛围：${promptText}`);
-      if (refImage) parts.push('同时以打光参考图的光影氛围为基准');
-      parts.push('保持主体身份、构图、场景内容、材质和整体美术风格一致');
-      const prompt = parts.join('，') + '。';
+      const prompt = renderRelightPrompt(session, session.template);
+      if (!prompt) return;
+      if (session.drag) return;
+      const guideImage = session.guide ? layer.querySelector('[data-rl-map]').toDataURL('image/png') : null;
       const smartish = promptText || refImage;
-      const title = smartish ? '打光-智能模式' : session.sceneActive ? `打光-${relightDirectionName(RELIGHT_DIR_IDS[values.direction] || RELIGHT_FRONT)}` : '打光-自定义';
+      const title = smartish ? '打光-智能模式' : session.sceneActive ? `打光-${relightDirectionName(relightMainVector(values))}` : '打光-自定义';
       const newNode = addNode('image', {
         near: { left: (parseFloat(node.style.left) || 0) + (node.offsetWidth || 330) + 46, top: parseFloat(node.style.top) || 0 },
         title,
@@ -9150,42 +9727,39 @@ return {box:null,refresh(){},dispose(){}};
       });
       if (!newNode) return showToast('画布放不下新节点', '×');
       newNode.dataset.modelId = requestedModelId;
-      // 打光参考图 → 独立参考节点（第二上游），带图并连线
-      let refNode = null;
-      if (refImage) {
-        refNode = addNode('image', {
-          near: { left: (parseFloat(node.style.left) || 0) - (node.offsetWidth || 330) + 46, top: (parseFloat(node.style.top) || 0) + 60 },
-          title: '打光参考图',
-          copy: '@打光参考图：为下游节点提供光影氛围参考',
-          silent: true,
+      // 按提示词中的图号连线，保留引导图，以便重开画布后继续编辑和生成。
+      const inputs = [{node, data:session.source}];
+      let nextY = (parseFloat(node.style.top) || 0) + node.offsetHeight + 90;
+      for (const [data, label, copy] of [
+        [guideImage, '光照引导图', '仅参考光照分布，保留原图的主体与材质'],
+        [refImage, '打光参考图', '为下游节点提供光影氛围参考'],
+      ]) {
+        if (!data) continue;
+        const ref = addNode('image', {
+          near: { left: parseFloat(node.style.left) || 0, top: nextY },
+          title: label, copy: '@' + label + '：' + copy, silent: true,
         });
-        if (refNode) {
-          try { setMediaNodeImage(refNode, refImage, '打光参考图', ''); } catch { /* 绘制失败不阻断 */ }
-          void attachMediaToImageNode(refNode, refImage, '打光参考图');
-        }
+        if (!ref) return showToast('画布放不下参考图，请腾出空间后重试', '×');
+        setMediaNodeImage(ref, data, label, '');
+        void attachMediaToImageNode(ref, data, label).then(id => { if (id) scheduleSave(); });
+        inputs.push({node:ref, data});
+        nextY += ref.offsetHeight + 90;
       }
       closeRelightEditor();
       requestAnimationFrame(() => requestAnimationFrame(() => {
         if (!document.contains(newNode)) return;
-        let connected = false;
-        const sourcePort = node.querySelector('.port-right');
-        const targetPort = newNode.querySelector('.port-left');
-        connected = !!(sourcePort && targetPort && window.CanvasFlowConnections?.connect?.(sourcePort, targetPort));
-        let referencesReady = connected;
-        if (refNode && document.contains(refNode)) {
-          const refPort = refNode.querySelector('.port-right');
-          const refTarget = newNode.querySelector('.port-left');
-          referencesReady = !!(refPort && refTarget && window.CanvasFlowConnections?.connect?.(refPort, refTarget)) && connected;
-        }
+        const target = newNode.querySelector('.port-left');
+        const connected = inputs.every(({node:source}) => {
+          const port = source.querySelector('.port-right');
+          return document.contains(source) && port && target && window.CanvasFlowConnections?.connect?.(port, target);
+        });
         scheduleSave();
-        if (!referencesReady || (refImage && !refNode)) return showToast('请连接参考图片后再生成', '☀');
+        if (!connected) return showToast('请连接参考图片后再生成', '☀');
         selectNode(newNode);
-        const localSource = nodeImageHandles(node).previewMedia;
-        const referenceOverride = [localSource?.startsWith('/media/') ? localSource : session.source];
-        if (refImage) {
-          const localRef = nodeImageHandles(refNode).previewMedia;
-          referenceOverride.push(localRef?.startsWith('/media/') ? localRef : refImage);
-        }
+        const referenceOverride = inputs.map(({node:source, data}) => {
+          const local = nodeImageHandles(source).previewMedia;
+          return local?.startsWith('/media/') ? local : data;
+        });
         void generateImage(newNode, { modelId: requestedModelId, useModelDefaults: true, referenceOverride,
           promptOverride: prompt, autoMode: 'image-to-image', single: true });
       }));
@@ -9515,40 +10089,481 @@ return {box:null,refresh(){},dispose(){}};
       if (!node) return;
       openPortraitTuneMenu(node, anchor);
     }
-    // 扩图：在四周加生成边界，提示词交给生图模型补全（无提示词时用环境延续描述）。
-    async function runOutpaintTool(node) {
-      const source = await resolveNodeImageData(node);
-      if (!source) return showToast('先上传或生成图片，再扩图', '⤢');
-      // ★★ 统一入口（2026-09-24 全量审计）：以前这里内联读 `promptInput || node-copy`，
-      //   **既不读上游连线**，又会被「AI生成图片 · …」结果命名污染 —— 实测捕获到的请求体是
-      //   `扩图（outpainting）：AI生成图片 · 根据引用的文本生成图片。…`，
-      //   与 `jobs.jsonl` 里那 4 条 failed 记录逐字一致。现在走 `collectGenerationPrompt()`。
-      const prompt = collectGenerationPrompt(node);
-      const image = new Image();
-      const loaded = new Promise(resolve => { image.onload = resolve; image.onerror = resolve; });
-      image.src = source;
-      await loaded;
-      const w = image.naturalWidth, h = image.naturalHeight;
-      if (!w || !h) return showToast('图片读取失败', '×');
-      const pad = Math.round(Math.min(w, h) * 0.25);
-      const canvas = document.createElement('canvas');
-      canvas.width = w + pad * 2;
-      canvas.height = h + pad * 2;
-      const ctx = canvas.getContext('2d');
-      // 边缘延展：中心图保持，四周用边缘像素拉伸填充，交给生图模型重绘成自然画面。
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(image, pad, pad, w, h);
-      ctx.drawImage(image, 0, 0, w, 8, 0, 0, canvas.width, pad);
-      ctx.drawImage(image, 0, h - 8, w, 8, 0, pad + h, canvas.width, pad);
-      ctx.drawImage(image, 0, 0, 8, h, 0, 0, pad, canvas.height);
-      ctx.drawImage(image, w - 8, 0, 8, h, pad + w, 0, pad, canvas.height);
-      const extended = canvas.toDataURL('image/png');
-      const describe = prompt || '延续画面原有场景与光线，自然扩展四周环境';
-      await generateImage(node, { promptOverride: `扩图（outpainting）：${describe}。保持中心主体不变，把边缘补全为连续自然的画面。`, referenceOverride: extended, badgeOverride: '扩图中', autoMode: 'image-to-image' });
+    // Coordinates are always source pixels. A corner keeps the far corner fixed.
+    function outpaintRatio(value) {
+      const [a,b] = String(value).split(/[:x]/i).map(Number);
+      return a > 0 && b > 0 && Number.isFinite(a/b) ? a/b : 0;
     }
 
+    function outpaintBounds(w, h, pads, ratio = 0) {
+      const {l,r,t,b} = pads;
+      const width = w+l+r, height = h+t+b;
+      const dx = ratio ? Math.max(0, Math.round(height*ratio)-width) : 0;
+      const dy = ratio ? Math.max(0, Math.round(width/ratio)-height) : 0;
+      return {x:l+Math.floor(dx/2), y:t+Math.floor(dy/2), width:width+dx, height:height+dy};
+    }
 
+    function outpaintMargins(w,h,box) {
+      return {l:box.x, r:box.width-box.x-w, t:box.y, b:box.height-box.y-h};
+    }
+
+    function dragOutpaint(w,h,pads,edge,dx,dy,ratio) {
+      const next = {...pads};
+      const x = edge.includes('w') ? 'l' : 'r';
+      const y = edge.includes('n') ? 't' : 'b';
+      if (/[we]/.test(edge)) next[x] = Math.max(0, pads[x]+(x==='l' ? -dx : dx));
+      if (/[ns]/.test(edge)) next[y] = Math.max(0, pads[y]+(y==='t' ? -dy : dy));
+      if (ratio && edge.length===2) {
+        const minW = w + pads[x==='l' ? 'r' : 'l'];
+        const minH = h + pads[y==='t' ? 'b' : 't'];
+        const width = Math.max(minW,minH*ratio,Math.abs(dx)>=Math.abs(dy) ? minW+next[x] : (minH+next[y])*ratio);
+        next[x] = Math.round(width)-minW;
+        next[y] = Math.round(width/ratio)-minH;
+      }
+      return next;
+    }
+
+    function outpaintReference(image, box, masked) {
+      const {naturalWidth:w, naturalHeight:h} = image;
+      // Downsample oversized upload copies only; the original and saved margins stay full resolution.
+      const scale = Math.min(1, 8192/Math.max(box.width,box.height), Math.sqrt(16777216/(box.width*box.height)));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1,Math.round(box.width*scale));
+      canvas.height = Math.max(1,Math.round(box.height*scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('无法创建扩图画布');
+      const rect = [box.x,box.y,w,h].map(n=>Math.round(n*scale));
+      if (!rect[2] || !rect[3]) throw new Error('原图在选框中过小，请调整扩图范围');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(image,...rect);
+      const reference = canvas.toDataURL('image/png');
+      let mask;
+      if (masked) {
+        ctx.clearRect(0,0,canvas.width,canvas.height);
+        ctx.fillRect(...rect);
+        mask = canvas.toDataURL('image/png');
+      }
+      if (reference==='data:,' || mask==='data:,') throw new Error('扩图底图编码失败');
+      return {reference,mask};
+    }
+
+    function outpaintPlan(model, adapter, box, resolution, count) {
+      const aspect = box.width/box.height;
+      const options = adapter.fields.find(f=>f.key==='aspectRatio')?.options.filter(o=>outpaintRatio(o.value)) || [];
+      const nearest = options.reduce((best,o)=>{
+        const distance = Math.abs(Math.log(outpaintRatio(o.value)/aspect));
+        return !best || distance<best.distance ? {value:o.value,distance} : best;
+      },null);
+      const exact = nearest && Math.abs(outpaintRatio(nearest.value)-aspect)*box.height<=1;
+      const settings = {resolution,count,aspectRatio:exact ? nearest.value : box.width+':'+box.height};
+      const custom = adapter.fields.some(f=>f.key==='customSize');
+      const presetOnly = specRowsFor('image',model)?.some(row=>row.key==='aspectRatio' && row.options?.length);
+      if (!exact && custom && !outpaintRatio(resolution)) {
+        const pixels = aspectToResolution(settings.aspectRatio,resolution);
+        const [w,h] = pixels.split('x').map(Number);
+        if (w && h && aspect>=1/3 && aspect<=3) {
+          const factor = Math.min(1,Math.sqrt(8294400/(w*h)));
+          const aligned = v=>Math.max(16,Math.floor(v*factor/16)*16);
+          const width = aligned(w), height = aligned(h);
+          if (width*height>=655360 && Math.max(width,height)<=3*Math.min(width,height)) {
+            settings.sizeMode='custom';
+            settings.customSize=width+'x'+height;
+          }
+        }
+      }
+      if (!exact && !settings.customSize && presetOnly && nearest) settings.aspectRatio=nearest.value;
+      return settings;
+    }
+
+    function readOutpaintDraft(node) {
+      try { return JSON.parse(node.dataset.outpaintDraft || 'null'); } catch { return null; }
+    }
+
+    function restoreOutpaint(result, draft = readOutpaintDraft(result)) {
+      if (!draft || result.dataset.imageSubmitting || result.dataset.resumingJob) return showToast('当前无法重试，请稍后再试','ⓘ');
+      const source = $$('.image-node',stage).find(n=>n.dataset.nodeId===draft.sourceId);
+      if (!source || source===result || !nodeHasUsableImage(source)) return showToast('找不到扩图原图，请恢复原图节点后重试','×');
+      selectNode(source);
+      return runOutpaintTool(source,draft,result);
+    }
+
+    async function runOutpaintTool(node, restore = null, retryNode = null) {
+      state.outpaintEditor?.close();
+      const preview = node?.querySelector('.image-media-preview, .media-preview');
+      if (!preview || !nodeHasUsableImage(node)) return showToast('先上传或生成图片，再扩图', '⤢');
+      const context = generationContext(node);
+      const wrap = $('#canvasWrap');
+      const events = new AbortController();
+      const signal = events.signal;
+      const layer = document.createElement('div');
+      layer.className = 'outpaint-editor';
+      layer.setAttribute('role','group');
+      layer.setAttribute('aria-label','扩图编辑器');
+      layer.innerHTML = [
+        '<div class="outpaint-frame" hidden><output hidden></output></div>',
+        '<div class="outpaint-bar" role="group" aria-label="扩图设置">',
+        '<button type="button" class="outpaint-close" title="取消扩图 (Esc)" aria-label="取消扩图"><svg viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19"/></svg></button>',
+        '<i></i>',
+        ...['模型','比例','分辨率','张数'].map((name,index) =>
+          '<button type="button" class="outpaint-pick" disabled aria-label="扩图' + name + '" aria-haspopup="listbox" aria-expanded="false" aria-controls="outpaintOptions">' +
+          (index === 0 ? '<span class="model-logo small" aria-hidden="true">✦</span>' : '') +
+          (index === 1 ? '<span class="outpaint-ratio-icon" aria-hidden="true"></span>' : '') +
+          '<span class="outpaint-value">' + ['加载中','原图比例','2K','1张'][index] + '</span></button>'),
+        '<button type="button" class="outpaint-apply" title="确认扩图" aria-label="确认扩图" disabled><svg viewBox="0 0 24 24"><path d="M12 21V3M3 12l9-9 9 9"/></svg></button></div>'
+      ].join('');
+      const frame = layer.querySelector('.outpaint-frame');
+      const bar = layer.querySelector('.outpaint-bar');
+      const dimensions = frame.querySelector('output');
+      const [models, aspects, resolutions, counts] = bar.querySelectorAll('.outpaint-pick');
+      const submit = bar.querySelector('.outpaint-apply');
+      const image = new Image();
+      const pads = {l:0,r:0,t:0,b:0};
+      const originalView = savedCanvasViewport();
+      state.outpaintEditor = {view:originalView,close};
+      const sourceHandles = nodeImageHandles(node);
+      function focusFrame() {
+        const rect=preview.getBoundingClientRect(), area=wrap.getBoundingClientRect();
+        const px=Math.min(rect.width/w,rect.height/h);
+        const cx=rect.left-area.left+rect.width/2+px*((box.width-w)/2-box.x);
+        const cy=rect.top-area.top+rect.height/2+px*((box.height-h)/2-box.y);
+        const factor=Math.min(0.64/state.zoom, area.width*0.58/(box.width*px), Math.max(80,area.height-200)*0.6/(box.height*px));
+        animateViewport(state.zoom*factor, area.width/2-(cx-state.panX)*factor,
+          Math.max(60,area.height/2-45)-(cy-state.panY)*factor,{duration:300});
+      }
+      let w, h, box, adapter, drag, scale, busy = false;
+      const choicesByButton = new Map();
+      const menu = document.createElement('div');
+      menu.id = 'outpaintOptions';
+      menu.setAttribute('role','listbox');
+      menu.hidden = true;
+      layer.appendChild(menu);
+      let anchor = null;
+
+      function ratioIcon(value) {
+        if (value === 'original') return '<svg viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path stroke-dasharray="2 2" d="M6 9h12v6H6z"/></svg>';
+        if (value === 'free') return '<svg viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></svg>';
+        return scriptBatchRatioIcon(value);
+      }
+      function hideOptions(refocus = false) {
+        if (!anchor) return;
+        anchor.setAttribute('aria-expanded','false');
+        menu.hidden = true;
+        if (refocus) anchor.focus({preventScroll:true});
+        anchor = null;
+      }
+      function placeOptions() {
+        if (!anchor) return;
+        const rect = anchor.getBoundingClientRect(), area = layer.getBoundingClientRect();
+        const above = rect.top - area.top - 4, below = area.bottom - rect.bottom - 4;
+        const up = above >= Math.min(menu.scrollHeight + 2, anchor===models ? 320 : 198) + 6 || above >= below;
+        menu.style.setProperty('--available', Math.max(0,(up ? above : below) - 6) + 'px');
+        const center = rect.left - area.left + rect.width/2;
+        menu.style.left = clamp(center-menu.offsetWidth/2,6,area.width-menu.offsetWidth-6)+'px';
+        menu.style.top = (up ? above-menu.offsetHeight : area.height-below)+'px';
+      }
+      function focusOption(index) {
+        const item = menu.children[index];
+        if (!item) return;
+        item.focus({preventScroll:true});
+        if (item.offsetTop < menu.scrollTop) menu.scrollTop = item.offsetTop - 4;
+        else if (item.offsetTop + item.offsetHeight > menu.scrollTop + menu.clientHeight)
+          menu.scrollTop = item.offsetTop + item.offsetHeight - menu.clientHeight + 4;
+      }
+      function showOptions(button) {
+        if (anchor === button) return hideOptions(true);
+        hideOptions();
+        if (drag || busy || button.disabled) return;
+        anchor = button;
+        button.setAttribute('aria-expanded','true');
+        menu.className = 'outpaint-options ' + (button === models ? 'choice-menu is-model-menu' : 'outpaint-list');
+        menu.setAttribute('aria-label',button.getAttribute('aria-label'));
+        const options = choicesByButton.get(button);
+        menu.innerHTML = options.map(({value,label,description},index) => {
+          const selected = value === button.value;
+          const attrs = ' role="option" tabindex="-1" data-index="' + index + '" aria-selected="' + selected + '"';
+          if (button === models) return modelMenuOptionHtml(value,label,description,selected,attrs);
+          const icon = button === aspects ? '<span class="outpaint-ratio-icon" aria-hidden="true">' + ratioIcon(value) + '</span>' : '';
+          return '<button type="button"' + attrs + '>' + icon + escapeHtml(label) + '</button>';
+        }).join('');
+        menu.hidden = false;
+        menu.scrollTop = 0;
+        placeOptions();
+        focusOption(Math.max(0, options.findIndex(o => o.value === button.value)));
+      }
+      menu.onclick = event => {
+        const item = event.target.closest('[role=option]');
+        if (!item || !anchor) return;
+        const button = anchor;
+        const option = choicesByButton.get(button)[item.dataset.index];
+        hideOptions(true);
+        if (option && button.value !== option.value) {
+          button.value = option.value;
+          button.dispatchEvent(new Event('change'));
+        }
+      };
+      for (const button of [models,aspects,resolutions,counts]) button.onclick = () => showOptions(button);
+      window.addEventListener('pointerdown', event => {
+        if (anchor && !anchor.contains(event.target) && !menu.contains(event.target)) hideOptions();
+      }, {capture:true,signal});
+
+      function current() {
+        return !signal.aborted && generationContextActive(context) && singleSelectedNode() === node && preview.getClientRects().length > 0;
+      }
+      function close() {
+        if (signal.aborted) return;
+        events.abort();
+        layer.remove();
+        wrap.classList.remove('outpaint-active');
+        if (state.outpaintEditor?.close === close) {
+          delete state.outpaintEditor;
+          if (generationContextActive(context)) animateViewport(originalView.zoom,originalView.panX,originalView.panY,{duration:300});
+          else stopViewportAnimation();
+        }
+      }
+      bar.querySelector('.outpaint-close').onclick = close;
+      window.addEventListener('keydown', event => {
+        if (window.CanvasFlowSettings?.isOpen?.()) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          return anchor ? hideOptions(true) : close();
+        }
+        if (!layer.contains(event.target)) return;
+        event.stopPropagation();
+        if (event.key === 'Tab') return hideOptions(true);
+        if (!['ArrowUp','ArrowDown','Home','End'].includes(event.key)) return;
+        event.preventDefault();
+        if (!anchor) {
+          if (event.target.matches('.outpaint-pick')) showOptions(event.target);
+          return;
+        }
+        const index = Number(event.target.dataset.index), last = menu.childElementCount-1;
+        focusOption(event.key==='Home' ? 0 : event.key==='End' ? last : clamp(index+(event.key==='ArrowUp' ? -1 : 1),0,last));
+      }, {capture:true,signal});
+      for (const name of ['pointerdown','mousedown','click','dblclick','wheel']) {
+        layer.addEventListener(name, event => event.stopPropagation(), {signal});
+      }
+      wrap.appendChild(layer);
+      wrap.classList.add('outpaint-active');
+
+      const directions = {nw:'左上',n:'上',ne:'右上',e:'右',se:'右下',s:'下',sw:'左下',w:'左'};
+      for (const [edge, name] of Object.entries(directions)) {
+        const handle = document.createElement('button');
+        handle.type = 'button';
+        handle.dataset.edge = edge;
+        handle.setAttribute('aria-label','向' + name + '扩图');
+        handle.style.cursor = edge + '-resize';
+        handle.style.left = edge.includes('w') ? '0' : edge.includes('e') ? '100%' : '50%';
+        handle.style.top = edge.includes('n') ? '0' : edge.includes('s') ? '100%' : '50%';
+        frame.appendChild(handle);
+        handle.onpointerdown = event => {
+          if (!scale || busy || drag || event.button !== 0) return;
+          event.preventDefault();
+          handle.setPointerCapture(event.pointerId);
+          drag = {id:event.pointerId, edge, x:event.clientX, y:event.clientY, pads:outpaintMargins(w,h,box), scale,
+            ratio:ratioOf(resolutions.value) || (aspects.value==='original' ? w/h : ratioOf(aspects.value))};
+          refresh();
+        };
+        handle.onpointermove = event => {
+          if (!drag || event.pointerId !== drag.id) return;
+          const dx = Math.round((event.clientX - drag.x) / drag.scale);
+          const dy = Math.round((event.clientY - drag.y) / drag.scale);
+          if (!dx && !dy && !drag.moved) return;
+          drag.moved=true;
+          if (edge.length===1 && !aspects.disabled) aspects.value='free';
+          Object.assign(pads,dragOutpaint(w,h,drag.pads,edge,dx,dy,drag.ratio));
+          refresh();
+        };
+        handle.onlostpointercapture = event => {
+          if (drag?.id !== event.pointerId) return;
+          drag = null;
+          refresh();
+        };
+      }
+
+
+      const clamp = (v, low, high) => Math.max(low, Math.min(v,high));
+      const ratioOf = outpaintRatio;
+      function position() {
+        if (!current()) return close();
+        const rect = preview.getBoundingClientRect(), area = layer.getBoundingClientRect();
+        const cx = rect.left - area.left + rect.width/2, cy = rect.top - area.top + rect.height/2;
+        const width = bar.offsetWidth, height = bar.offsetHeight;
+        let left = cx, bottom = cy + rect.height/2, top = cy - rect.height/2;
+        if (box) {
+          scale = Math.min(rect.width/w, rect.height/h);
+          const x = cx - (w/2 + box.x)*scale;
+          top = cy - (h/2 + box.y)*scale;
+          bottom = top + box.height*scale;
+          left = x + box.width*scale/2;
+          Object.assign(frame.style, {left:x+'px',top:top+'px',width:box.width*scale+'px',height:box.height*scale+'px'});
+          Object.assign(image.style, {left:box.x*scale+'px',top:box.y*scale+'px',width:w*scale+'px',height:h*scale+'px'});
+        }
+        const y = bottom + 12 + height > area.height-8 && top >= height+20 ? top-height-12 : bottom+12;
+        bar.style.left = clamp(left-width/2,8,area.width-width-8)+'px';
+        bar.style.top = clamp(y,8,area.height-height-8)+'px';
+        placeOptions();
+      }
+      function refresh() {
+        for (const [button,options] of choicesByButton) {
+          const option = options.find(o=>o.value === button.value);
+          const label = option?.label || (button === models ? '未配置模型' : '默认');
+          button.querySelector('.outpaint-value').textContent = label;
+          if (button === models) button.title = label;
+          else button.removeAttribute('title');
+          button.setAttribute('aria-label', button.dataset.label + '：' + label);
+        }
+        const fixedPixels = ratioOf(resolutions.value);
+        const fixed = fixedPixels || ratioOf(aspects.value);
+        aspects.disabled = !!fixedPixels;
+        if (fixedPixels) {
+          const [width,height] = resolutions.value.toLowerCase().split('x').map(Number);
+          let a = width, b = height;
+          while (b) [a,b] = [b,a%b];
+          const label = (width/a) + ':' + (height/a);
+          aspects.querySelector('.outpaint-value').textContent = label;
+          aspects.title = '比例由固定分辨率决定';
+          aspects.setAttribute('aria-label','扩图比例：' + label);
+        }
+        aspects.querySelector('.outpaint-ratio-icon').innerHTML = ratioIcon(fixedPixels ? resolutions.value : aspects.value);
+        box = outpaintBounds(w,h,pads,fixed || (aspects.value === 'original' ? w/h : 0));
+        frame.classList.toggle('is-dragging',!!drag);
+        dimensions.hidden = !drag;
+        dimensions.textContent = box.width + ' × ' + box.height;
+        position();
+      }
+
+
+      function choices(button, values, preferred) {
+        choicesByButton.set(button,values);
+        button.dataset.label ||= button.getAttribute('aria-label');
+        const match = values.find(item => item.value.toLowerCase() === preferred.toLowerCase());
+        button.value = (match || values[0])?.value || '';
+        button.disabled = !values.length || (button !== models && values.length < 2);
+      }
+      function configure(initial = null) {
+        const model = state.t2iModels.find(m => m.id === models.value);
+        adapter = model && createStudioImageAdapter(model);
+        const options = key => adapter?.fields.find(f => f.key === key)?.options || [];
+        const simple = values => values.map(value => ({value,label:value}));
+        const sizes = options('resolution');
+        const ratios = options('aspectRatio').filter(o => ratioOf(o.value));
+        const numbers = options('count');
+        choices(resolutions, sizes.length ? sizes : simple(['1K','2K','4K']), initial?.resolution || resolutions.value || '2K');
+        const primary = ['1:1','4:3','3:4','16:9','9:16'];
+        const available = ratios.length ? ratios : simple([...primary,'3:2','2:3','21:9']);
+        const presets = primary.map(value => available.find(o => o.value === value)).filter(Boolean);
+        choices(aspects, [{value:'original',label:'原图比例'}, ...presets,
+          ...available.filter(o => !primary.includes(o.value)), {value:'free',label:'自由比例'}],initial?.aspect || aspects.value || 'original');
+        const declaredCount = (model && specRowsFor('image',model))?.some(row=>row.key==='count' && row.options?.length);
+        const amounts = declaredCount && numbers.length ? numbers : simple(['1','2','3','4']);
+        choices(counts,amounts.map(o=>({value:o.value,label:o.value+'张'})),initial?.count || counts.value || '1');
+        submit.disabled = !model;
+        refresh();
+      }
+
+
+      models.onchange = () => configure();
+      counts.onchange = refresh;
+      resolutions.onchange = () => {
+        if (ratioOf(resolutions.value)) Object.assign(pads,{l:0,r:0,t:0,b:0});
+        refresh();
+      };
+      aspects.onchange = () => {
+        const next = aspects.value==='free' ? outpaintMargins(w,h,box) : {l:0,r:0,t:0,b:0};
+        Object.assign(pads,next);
+        refresh();
+      };
+      submit.onclick = async () => {
+        if (busy || !current() || !box) return;
+        if (box.width === w && box.height === h) return showToast('请先向外拖动边框，或选择新的比例', '⤢');
+        busy = submit.disabled = true;
+        try {
+          const modelId = models.value;
+          const model = state.t2iModels.find(m=>m.id===modelId);
+          if (!model || !adapter) return showToast('请重新选择扩图模型','×');
+          const live = nodeImageHandles(node);
+          if (sourceHandles.previewData ? sourceHandles.previewData!==live.previewData :
+              sourceHandles.previewMedia ? sourceHandles.previewMedia!==live.previewMedia : sourceHandles.previewAsset!==live.previewAsset) {
+            close(); return showToast('原图已改变，请重新打开扩图','ⓘ');
+          }
+          if (retryNode && (!retryNode.isConnected || retryNode.dataset.imageSubmitting || retryNode.dataset.resumingJob)) {
+            return showToast('原结果节点已移除或正在生成','ⓘ');
+          }
+          const settings = outpaintPlan(model,adapter,box,resolutions.value,counts.value);
+          const margins = outpaintMargins(w,h,box);
+          const directions = Object.entries({l:'左',r:'右',t:'上',b:'下'}).filter(([key])=>margins[key])
+            .map(([key,name])=>name+'侧'+margins[key]+'像素').join('、');
+          // 画布只显示范围摘要，模型正文由服务端按已校验的边距和最新预设生成。
+          const prompt = '扩图：' + directions;
+          const {reference,mask} = outpaintReference(image,box,model.outpaintMode==='mask');
+          const issue = adapter.validate(settings,{referenceImages:[{kind:'image',url:reference}]},prompt);
+          if (issue) return showToast(issue,'×');
+          const draft = {sourceId:node.dataset.nodeId,modelId,aspect:aspects.value,resolution:resolutions.value,
+            count:counts.value,width:w,height:h,pads:margins};
+          close();
+          const result = retryNode || addNode('image', {title:'扩图',silent:true,near:{left:node.offsetLeft+node.offsetWidth+60,top:node.offsetTop}});
+          if (!result) return showToast('无法创建扩图节点','×');
+          if (retryNode) { remember(); selectNode(result); }
+          result.dataset.outpaintDraft=JSON.stringify(draft);
+          if (!nodeHasUsableImage(result)) {
+            delete result.dataset.frameAspect;
+            result.dataset.mediaRatio=String(box.height/box.width);
+            applyNodeAspectSizing(result);
+          }
+          const from=node.querySelector('.port-right'), to=result.querySelector('.port-left');
+          const connections=window.CanvasFlowConnections;
+          if (from && to && !connections?.getEdges?.().some(e=>e.source===draft.sourceId && e.target===result.dataset.nodeId)) connections?.connect?.(from,to);
+          syncNodeOverlays();
+          scheduleSave();
+          await generateImage(result,{modelId,autoMode:'image-to-image',badgeOverride:'扩图中',
+            promptOverride:prompt,referenceOverride:reference,outpaintSettings:settings,outpaint:draft,outpaintMask:mask});
+        } catch (error) {
+          showToast(error.message || '扩图失败','×');
+        } finally {
+          if (!signal.aborted) busy = submit.disabled = false;
+        }
+      };
+
+
+      const watch = new ResizeObserver(position);
+      watch.observe(wrap);
+      watch.observe(preview);
+      const changes = new MutationObserver(position);
+      changes.observe(node,{attributes:true,attributeFilter:['class','style']});
+      changes.observe(node.parentElement,{attributes:true,attributeFilter:['style'],childList:true});
+      signal.addEventListener('abort', () => { watch.disconnect(); changes.disconnect(); });
+      position();
+      try {
+        const [src] = await Promise.all([resolveNodeImageData(node), state.t2iModels?.length ? loadModelSpecs() : loadI2tModels()]);
+        if (!current()) return close();
+        if (!src) throw new Error('无法读取扩图原图');
+        image.src = src;
+        image.draggable = false;
+        await image.decode();
+        if (!current()) return close();
+        w = image.naturalWidth; h = image.naturalHeight;
+        frame.prepend(image);
+        choices(models, state.t2iModels.map(m => ({
+          value:m.id, label:m.name || m.model, description:m.provider || '未填供应商'
+        })), restore?.modelId || t2iModelId());
+        if (restore?.pads) {
+          for (const edge of ['l','r','t','b']) pads[edge]=Math.round(restore.pads[edge]*(/[lr]/.test(edge)?w/restore.width:h/restore.height));
+        }
+        configure(restore);
+        if (restore && adapter && (models.value!==restore.modelId || aspects.value!==restore.aspect || resolutions.value!==restore.resolution || counts.value!==restore.count)) {
+          showToast('原扩图模型或规格已不可用，请核对当前设置后再生成','ⓘ');
+        }
+        frame.hidden = false;
+        focusFrame();
+        if (!adapter) {
+          showToast('请先在供应商设置中启用生图模型', 'ⓘ');
+        }
+      } catch (error) {
+        if (!signal.aborted) { close(); showToast(error.message || '扩图原图读取失败','×'); }
+      }
+    }
 
     function runResizeTool(node) {
       if (!nodeHasUsableImage(node)) return showToast('先上传或生成图片，再调整尺寸', '⊞');
@@ -9633,248 +10648,360 @@ return {box:null,refresh(){},dispose(){}};
 
 
 
-    const GRID_SPLIT_PRESETS = [
-      { id: '2x2', label: '4宫格', rows: 2, cols: 2, size: '2×2' },
-      { id: '3x3', label: '9宫格', rows: 3, cols: 3, size: '3×3' },
-      { id: '4x4', label: '16宫格', rows: 4, cols: 4, size: '4×4' },
-      { id: '5x5', label: '25宫格', rows: 5, cols: 5, size: '5×5' },
-    ];
-    const GRID_SPLIT_MAX = 5;
-    let gridSplitSession = null;   // { node, anchor, rows, cols, hover }
+    const GRID_SPLIT_MAX = 8;
+    const gridSplitAnchor = $('#nodeQuickToolbar [data-quick-tool="grid-split"]');
+    const gridSplitJobs = new WeakSet();
+    let gridSplitSession = null;
+    let gridSplitTimer;
 
-    function gridSplitIconSvg(n) {
-      const lines = [];
-      for (let i = 1; i < n; i += 1) {
-        const p = (3.6 + (16.8 * i) / n).toFixed(2);
-        lines.push(`<line x1="${p}" y1="3.6" x2="${p}" y2="20.4"/><line x1="3.6" y1="${p}" x2="20.4" y2="${p}"/>`);
-      }
-      return `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.6" y="3.6" width="16.8" height="16.8" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.5"/><g stroke="currentColor" stroke-width="1.05" stroke-linecap="round">${lines.join('')}</g></svg>`;
-    }
-    const GRID_SPLIT_LABEL_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-    // 画面内的分割预览线：R-1 条横线 + C-1 条竖线，用多层背景渐变画在 .media-preview 之上。
-    function renderGridSplitOverlay(node, rows, cols) {
-      const preview = node?.querySelector('.media-preview');
-      if (!preview || !rows || !cols) return;
-      let overlay = preview.querySelector('.grid-split-overlay');
-      if (!overlay) { overlay = document.createElement('div'); overlay.className = 'grid-split-overlay'; preview.appendChild(overlay); }
-      const layers = [];
-      for (let i = 1; i < cols; i += 1) {
-        const p = (i / cols) * 100;
-        layers.push(`linear-gradient(to right, transparent calc(${p}% - .5px), rgba(255,255,255,.78) calc(${p}% - .5px) calc(${p}% + .5px), transparent calc(${p}% + .5px))`);
-      }
-      for (let i = 1; i < rows; i += 1) {
-        const p = (i / rows) * 100;
-        layers.push(`linear-gradient(to bottom, transparent calc(${p}% - .5px), rgba(255,255,255,.78) calc(${p}% - .5px) calc(${p}% + .5px), transparent calc(${p}% + .5px))`);
-      }
-      overlay.style.backgroundImage = layers.join(',');
-    }
-    function clearGridSplitOverlay(node) {
-      node?.querySelector('.grid-split-overlay')?.remove();
-    }
     function closeGridSplitPopover() {
-      const existing = $('.grid-split-popover');
-      if (gridSplitSession?.node) clearGridSplitOverlay(gridSplitSession.node);
-      gridSplitSession = null;
-      existing?.remove();
-    }
-    // 面板贴在触发按钮上方居中；高度不够时向下展开（与图片设置浮层同一套定位思路）。
-    function positionGridSplitPopover() {
-      const pop = $('.grid-split-popover');
-      if (!pop || !gridSplitSession) return;
-      const anchor = gridSplitSession.anchor;
-      // 节点被删除 / 取消选中 / 触发按钮消失时，面板随之关闭。
-      if (!anchor || !document.contains(anchor) || !document.contains(gridSplitSession.node) || !gridSplitSession.node.classList.contains('selected')) { closeGridSplitPopover(); return; }
-      const rect = anchor.getBoundingClientRect();
-      const width = pop.offsetWidth || 520;
-      const height = pop.offsetHeight || 300;
-      pop.style.left = `${Math.max(10, Math.min(window.innerWidth - width - 10, rect.left + rect.width / 2 - width / 2))}px`;
-      const above = rect.top - height - 12;
-      pop.style.top = `${above >= 10 ? above : Math.min(window.innerHeight - height - 10, rect.bottom + 12)}px`;
-    }
-    // 刷新自定义宫格高亮 / 尺寸标签 / 预设选中态（hover 优先，用于划过预览）。
-    function syncGridSplitPopover(pop) {
-      if (!pop || !gridSplitSession) return;
-      const { rows, cols, hover } = gridSplitSession;
-      const active = hover || { rows, cols };
-      $$('[data-grid-cell]', pop).forEach(cell => {
-        const r = Number(cell.dataset.gridR), c = Number(cell.dataset.gridC);
-        cell.classList.toggle('is-on', r < active.rows && c < active.cols);
-      });
-      const sizeLabel = pop.querySelector('.grid-split-custom__size');
-      if (sizeLabel) sizeLabel.textContent = `${cols} × ${rows}`;
-      $$('[data-grid-preset]', pop).forEach(btn => {
-        const preset = GRID_SPLIT_PRESETS.find(item => item.id === btn.dataset.gridPreset);
-        btn.classList.toggle('is-active', Boolean(preset) && preset.rows === rows && preset.cols === cols);
-      });
-    }
-    function applyGridSplitSelection(pop, rows, cols) {
+      clearTimeout(gridSplitTimer);
       if (!gridSplitSession) return;
-      gridSplitSession.rows = rows;
-      gridSplitSession.cols = cols;
-      gridSplitSession.hover = null;
-      syncGridSplitPopover(pop);
-      renderGridSplitOverlay(gridSplitSession.node, rows, cols);
+      const { pop, node, controller } = gridSplitSession;
+      gridSplitSession = null;
+      controller.abort();
+      node.querySelector('.grid-split-overlay')?.remove();
+      pop.remove();
+      gridSplitAnchor.setAttribute('aria-expanded', 'false');
     }
-    function openGridSplitPopover(node, anchor) {
-      // 同一个节点再点一次 = 关闭（toggle）。
-      if ($('.grid-split-popover') && gridSplitSession?.node === node) { closeGridSplitPopover(); return; }
+    function positionGridSplitPopover() {
+      if (!gridSplitSession) return;
+      const { pop, node } = gridSplitSession;
+      if (!node.isConnected || !gridSplitAnchor.offsetParent || quickToolbarNode() !== node) {
+        closeGridSplitPopover();
+        return;
+      }
+      const rect = gridSplitAnchor.getBoundingClientRect();
+      const toolbar = gridSplitAnchor.closest('#nodeQuickToolbar').getBoundingClientRect();
+      const above = toolbar.top - pop.offsetHeight - 4;
+      pop.style.left = Math.max(8, Math.min(innerWidth - pop.offsetWidth - 8, rect.left + (rect.width - pop.offsetWidth) / 2)) + 'px';
+      pop.style.top = Math.max(8, above >= 8 ? above : Math.min(innerHeight - pop.offsetHeight - 8, toolbar.bottom + 4)) + 'px';
+      pop.style.transformOrigin = above >= 8 ? 'bottom' : 'top';
+    }
+    function previewGridSplit(button) {
+      if (!gridSplitSession) return;
+      const { node, pop } = gridSplitSession;
+      const rows = Number(button?.dataset.rows) || 0;
+      const cols = Number(button?.dataset.cols) || 0;
+      for (const cell of pop.querySelectorAll('[data-grid-cell]')) {
+        cell.classList.toggle('is-on', +cell.dataset.rows <= rows && +cell.dataset.cols <= cols);
+      }
+      pop.querySelector('output').textContent = (rows || 1) + ' × ' + (cols || 1);
+      const preview = node.querySelector('.media-preview');
+      let overlay = preview.querySelector('.grid-split-overlay');
+      if (!rows) { overlay?.remove(); return; }
+      if (!overlay) {
+        overlay = document.createElement('div');
+        overlay.className = 'grid-split-overlay';
+        preview.appendChild(overlay);
+      }
+      overlay.style.backgroundSize = (100 / cols) + '% 100%, 100% ' + (100 / rows) + '%';
+    }
+    function scheduleGridSplitClose(event) {
+      if (event.pointerType === 'touch') return;
+      clearTimeout(gridSplitTimer);
+      gridSplitTimer = setTimeout(closeGridSplitPopover, 200);
+    }
+    gridSplitAnchor?.setAttribute('aria-haspopup', 'dialog');
+    gridSplitAnchor?.addEventListener('pointerenter', event => {
+      if (event.pointerType === 'touch' || event.buttons || gridSplitAnchor.disabled) return;
+      clearTimeout(gridSplitTimer);
+      const node = quickToolbarNode();
+      if (!node || gridSplitSession?.node === node) return;
+      gridSplitTimer = setTimeout(() => {
+        if (node === quickToolbarNode() && gridSplitAnchor.matches(':hover')) runGridSplitTool(node);
+      }, 60);
+    });
+    gridSplitAnchor?.addEventListener('pointerleave', scheduleGridSplitClose);
+
+    function runGridSplitTool(node) {
+      clearTimeout(gridSplitTimer);
+      if (!nodeHasUsableImage(node) || gridSplitJobs.has(node) || gridSplitSession?.node === node) return;
       closeGridSplitPopover();
-      gridSplitSession = { node, anchor, rows: 3, cols: 3, hover: null };
+      closeNineGridMenu();
+      closePortraitTuneMenu();
+      const controller = new AbortController();
       const pop = document.createElement('div');
+      gridSplitSession = { node, pop, controller };
+      gridSplitAnchor.setAttribute('aria-expanded', 'true');
       pop.className = 'grid-split-popover';
       pop.setAttribute('role', 'dialog');
       pop.setAttribute('aria-label', '宫格切分');
-      pop.innerHTML = `<div class="grid-split-popover__body">
-          <div class="grid-split-presets">${GRID_SPLIT_PRESETS.map(preset => `<button type="button" class="grid-split-preset" data-grid-preset="${preset.id}"><span class="grid-split-preset__icon">${gridSplitIconSvg(preset.rows)}</span><span class="grid-split-preset__name">${preset.label}</span><span class="grid-split-preset__size">${preset.size}</span></button>`).join('')}</div>
-          <div class="grid-split-custom">
-            <div class="grid-split-custom__head"><span class="grid-split-custom__title">自定义宫格</span><span class="grid-split-custom__size">3 × 3</span></div>
-            <div class="grid-split-custom__grid">${Array.from({ length: GRID_SPLIT_MAX * GRID_SPLIT_MAX }, (_, index) => `<span class="grid-split-cell" data-grid-cell data-grid-r="${Math.floor(index / GRID_SPLIT_MAX)}" data-grid-c="${index % GRID_SPLIT_MAX}" role="button" tabindex="0"></span>`).join('')}</div>
-          </div>
-        </div>
-        <div class="grid-split-popover__foot">
-          <span class="grid-split-popover__label"><span class="grid-split-popover__label-icon">${GRID_SPLIT_LABEL_ICON}</span>宫格切分</span>
-          <button type="button" class="grid-split-generate">生成节点组</button>
-        </div>`;
+      const option = (rows, cols, preset = false) => {
+        const size = rows + '×' + cols;
+        return `<button type="button" data-rows="${rows}" data-cols="${cols}" aria-label="${size}" ${preset
+          ? 'class="grid-split-preset" data-grid-preset="' + rows + 'x' + cols + '"'
+          : 'class="grid-split-cell" data-grid-cell'}>${preset ? size : ''}</button>`;
+      };
+      pop.innerHTML = `<div class="grid-split-presets">${[2,3,4].map(n => option(n,n,true)).join('')}</div>
+        <div class="grid-split-cells">${Array.from({length:GRID_SPLIT_MAX ** 2}, (_,i) =>
+          option(Math.floor(i / GRID_SPLIT_MAX) + 1, i % GRID_SPLIT_MAX + 1)).join('')}</div>
+        <output aria-live="polite">1 × 1</output>`;
       document.body.appendChild(pop);
-      syncGridSplitPopover(pop);
       positionGridSplitPopover();
-      renderGridSplitOverlay(node, gridSplitSession.rows, gridSplitSession.cols);
+      pop.addEventListener('pointerenter', () => clearTimeout(gridSplitTimer));
+      pop.addEventListener('pointerleave', scheduleGridSplitClose);
+      const preview = event => {
+        const button = event.target.closest('button');
+        if (button) previewGridSplit(button);
+      };
+      pop.addEventListener('pointerover', preview);
+      pop.addEventListener('focusin', preview);
+      pop.querySelector('.grid-split-cells').addEventListener('pointerleave', () => previewGridSplit(null));
       pop.addEventListener('click', event => {
-        const presetBtn = event.target.closest('[data-grid-preset]');
-        if (presetBtn) {
-          const preset = GRID_SPLIT_PRESETS.find(item => item.id === presetBtn.dataset.gridPreset);
-          if (preset) applyGridSplitSelection(pop, preset.rows, preset.cols);
-          return;
-        }
-        const cell = event.target.closest('[data-grid-cell]');
-        if (cell) { applyGridSplitSelection(pop, Number(cell.dataset.gridR) + 1, Number(cell.dataset.gridC) + 1); return; }
-        if (event.target.closest('.grid-split-generate')) {
-          const session = gridSplitSession;
-          if (session) void createGridSplitGroup(session.node, session.rows, session.cols);
-          closeGridSplitPopover();
-        }
+        event.stopPropagation();
+        const button = event.target.closest('button');
+        if (!button) return;
+        closeGridSplitPopover();
+        void createGridSplitGroup(node, +button.dataset.rows, +button.dataset.cols);
       });
-      // 划过自定义宫格时先高亮到该格（预览），移出恢复已选区域。
-      pop.addEventListener('pointerover', event => {
-        const cell = event.target.closest('[data-grid-cell]');
-        if (!cell || !gridSplitSession) return;
-        gridSplitSession.hover = { rows: Number(cell.dataset.gridR) + 1, cols: Number(cell.dataset.gridC) + 1 };
-        syncGridSplitPopover(pop);
-      });
-      pop.addEventListener('pointerleave', () => {
-        if (!gridSplitSession) return;
-        gridSplitSession.hover = null;
-        syncGridSplitPopover(pop);
-      });
-      // 点其它区域关闭（浮层自身与触发按钮除外）。
-      setTimeout(() => {
-        const onDocClick = event2 => {
-          if (!document.contains(pop)) { document.removeEventListener('click', onDocClick); return; }
-          if (gridSplitSession?.anchor?.contains?.(event2.target)) return;
-          if (!event2.target.closest('.grid-split-popover')) { closeGridSplitPopover(); document.removeEventListener('click', onDocClick); }
-        };
-        document.addEventListener('click', onDocClick);
-      }, 0);
+      document.addEventListener('pointerdown', event => {
+        if (!pop.contains(event.target) && !gridSplitAnchor.contains(event.target)) closeGridSplitPopover();
+      }, { capture:true, signal:controller.signal });
+      document.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        event.stopPropagation();
+        closeGridSplitPopover();
+        gridSplitAnchor.focus({preventScroll:true});
+      }, { capture:true, signal:controller.signal });
+      window.addEventListener('resize', positionGridSplitPopover, {signal:controller.signal});
+      if (gridSplitAnchor.matches(':focus-visible')) pop.querySelector('button').focus({preventScroll:true});
     }
-    // 生成节点组：等分切图 → 每块落成一个图片节点 → 自动从原图连线 → 收进一个分组框。
-    async function createGridSplitGroup(node, rows, cols) {
-      const source = await resolveNodeImageData(node);
-      if (!source) return showToast('先上传或生成图片，再宫格切分', '▦');
-      const image = new Image();
-      const loaded = new Promise(resolve => { image.onload = resolve; image.onerror = resolve; });
-      image.src = source;
-      await loaded;
-      const w = image.naturalWidth, h = image.naturalHeight;
-      if (!w || !h) return showToast('图片读取失败', '×');
-      remember();
-      const baseLeft = parseFloat(node.style.left) || 0;
-      const baseTop = parseFloat(node.style.top) || 0;
-      const sourceW = node.offsetWidth || 270;
-      const cellW = Math.floor(w / cols), cellH = Math.floor(h / rows);
-      const children = [];
-      for (let row = 0; row < rows; row += 1) {
-        for (let col = 0; col < cols; col += 1) {
-          // 末列/末行吃下取整余数，避免丢边。
-          const sw = col === cols - 1 ? w - col * cellW : cellW;
-          const sh = row === rows - 1 ? h - row * cellH : cellH;
-          const canvas = document.createElement('canvas');
-          canvas.width = Math.max(1, sw);
-          canvas.height = Math.max(1, sh);
-          canvas.getContext('2d').drawImage(image, col * cellW, row * cellH, sw, sh, 0, 0, sw, sh);
-          const name = `宫格分割 ${row + 1}-${col + 1}`;
-          const cellNode = appendNode('image', { left: baseLeft + sourceW + 130 + col * 300, top: baseTop + row * 340, title: name, copy: ' ' });
-          if (!cellNode) continue;
-          const dimEl = cellNode.querySelector('.media-dimension');
-          if (dimEl) dimEl.textContent = ftvFormatDim(canvas.width, canvas.height);
 
-          cellNode.querySelector('.media-copy')?.remove();
-          const cellData = canvas.toDataURL('image/png');
-          setMediaNodeImage(cellNode, cellData, name, '', '切分');
-          attachMediaToImageNode(cellNode, cellData, name);
-          uploadPreviewAsset(name, cellData).then(assetId => {
-            if (assetId && document.contains(cellNode)) { cellNode.dataset.previewAsset = assetId; scheduleSave(); }
-          });
-          children.push(cellNode);
+    // 用同一组像素边界做裁剪和动画，无法整除的余数均摊到各行列，边缘不丢像素。
+    function planGridSplit(node, image, rows, cols) {
+      const w = image.naturalWidth, h = image.naturalHeight;
+      if (cols > w || rows > h) throw new Error('图片像素不足，请减少行数或列数');
+      const source = { left:node.offsetLeft, top:node.offsetTop, width:node.offsetWidth, height:node.offsetHeight };
+      const gap = 80;
+      const cells = [];
+      // 在画布最低 10% 缩放下仍能放下整个结果组，仅调整卡片显示尺寸。
+      const maxWidth = (wrap.clientWidth * .88 / .1 - gap * (cols-1)) / cols;
+      const maxHeight = (wrap.clientHeight * .72 / .1 - gap * (rows-1)) / rows;
+      const targetWidth = Math.min(source.width, maxWidth, maxHeight * w * rows / (h * cols));
+      let cardW = 0, cardH = 0;
+      for (let row = 0; row < rows; row++) {
+        for (let col = 0; col < cols; col++) {
+          const x = Math.round(col * w / cols), y = Math.round(row * h / rows);
+          const sw = Math.round((col + 1) * w / cols) - x;
+          const sh = Math.round((row + 1) * h / rows) - y;
+          const ratio = sh / sw;
+          // 与 applyNodeAspectSizing 和存档的 nodeScale 取值保持一致。
+          const nodeScale = Math.max(.05, targetWidth / (374 * Math.min(16, Math.max(1, 1 / ratio))));
+          const width = Math.round(374 * nodeScale * Math.min(16, Math.max(1, 1 / ratio)));
+          const height = Math.round(374 * nodeScale * Math.min(16, Math.max(1, ratio)));
+          cardW = Math.max(cardW, width);
+          cardH = Math.max(cardH, height);
+          cells.push({row, col, x, y, sw, sh, nodeScale, width, height, name:`宫格分割 ${row+1}-${col+1}`});
         }
       }
-      if (!children.length) return showToast('宫格切分失败', '×');
-      // 先摆一次，等卡片按图片比例撑开后再按实测尺寸重排成整齐的 R×C 方块。
-      const layout = () => {
-        const cardW = children[0]?.offsetWidth || 270;
-        const cardH = children[0]?.offsetHeight || 300;
-        const gap = 20;
-        const startLeft = baseLeft + sourceW + 110;
-        children.forEach((child, index) => {
-          child.style.left = `${startLeft + (index % cols) * (cardW + gap)}px`;
-          child.style.top = `${baseTop + Math.floor(index / cols) * (cardH + gap)}px`;
-        });
-        renderGroups();
-        window.CanvasFlowConnections?.draw?.();
-      };
-      layout();
-      requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(layout, 60)));
-      // 自动连线 + 建组（等端口布局完成后再做）。
-      requestAnimationFrame(() => requestAnimationFrame(() => {
-        let connected = 0;
-        children.forEach(child => {
-          if (!document.contains(child)) return;
-          const sourcePort = node.querySelector('.port-right');
-          const targetPort = child.querySelector('.port-left');
-          if (sourcePort && targetPort && window.CanvasFlowConnections?.connect?.(sourcePort, targetPort)) connected += 1;
-        });
-        const group = {
-          id: `group-${Date.now().toString(36)}-grid`,
-          name: `宫格分割图（块组）共${children.length}个节点`,
-          color: GROUP_COLORS[(state.groups || []).length % GROUP_COLORS.length],
-          collapsed: false,
-        };
-        children.forEach(child => { child.dataset.groupId = group.id; });
-        state.groups = [...(state.groups || []), group];
-        state.activeGroupId = group.id;   // 新建组即选中，上方浮出块组工具栏
-        renderGroups();
-        // 把整组带进视野，避免点完「生成节点组」看不到结果。
-        const bounds = children.reduce((acc, child) => {
-          const l = parseFloat(child.style.left) || 0, t = parseFloat(child.style.top) || 0;
-          return {
-            left: Math.min(acc.left, l), top: Math.min(acc.top, t),
-            right: Math.max(acc.right, l + (child.offsetWidth || 270)),
-            bottom: Math.max(acc.bottom, t + (child.offsetHeight || 300)),
-          };
-        }, { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity });
-        revealBounds(bounds);
-        window.CanvasFlowConnections?.draw?.();
-        state.nodeCount = $$('.flow-node').length;
-        updateNodeCount();
-        scheduleSave();
-        showToast(`已生成宫格分割节点组（${rows}×${cols}，共 ${children.length} 个节点${connected ? '，已连线' : ''}）`, '▦');
-      }));
+      const area = { left:source.left + source.width + 100, top:source.top,
+        width:cols * (cardW + gap) - gap, height:rows * (cardH + gap) - gap };
+      const boxes = nodeBoxesInFlow([node]);
+      for (const draft of stage.querySelectorAll('.grid-split-drafts')) {
+        boxes.push({left:draft.offsetLeft, top:draft.offsetTop, width:draft.offsetWidth, height:draft.offsetHeight});
+      }
+      for (const box of boxes.sort((a,b) => a.left - b.left)) {
+        if (rectsIntersect(area, box, gap)) area.left = box.left + box.width + gap;
+      }
+      // 原图与结果之间已有节点时，适当缩小显示卡片，让飞出起点也能留在视口内。
+      const available = (wrap.clientWidth * .88 / .1 - (area.left - source.left) - gap * (cols-1)) / cols;
+      if (available >= cardW * .5 && available < cardW && cells.every(cell => cell.nodeScale * available / cardW >= .05)) {
+        const shrink = available / cardW;
+        for (const cell of cells) {
+          cell.nodeScale *= shrink;
+          cell.width = Math.round(cell.width * shrink);
+          cell.height = Math.round(cell.height * shrink);
+        }
+        cardW = Math.ceil(available);
+        cardH = Math.ceil(cardH * shrink);
+        area.width = cols * (cardW + gap) - gap;
+        area.height = rows * (cardH + gap) - gap;
+      }
+      for (const cell of cells) {
+        cell.left = area.left + cell.col * (cardW + gap);
+        cell.top = area.top + cell.row * (cardH + gap);
+      }
+      return {source, area, cells};
     }
-    // 上工具栏「宫格切分」入口：有图才打开切分面板。
-    async function runGridSplitTool(node) {
-      const source = await resolveNodeImageData(node);
-      if (!source) return showToast('先上传或生成图片，再宫格切分', '▦');
-      const anchor = $('#nodeQuickToolbar')?.querySelector('[data-quick-tool="grid-split"]') || node;
-      openGridSplitPopover(node, anchor);
+
+    function frameGridSplit({source, area}) {
+      const width = area.left + area.width - source.left;
+      const height = Math.max(source.height, area.height);
+      const fit = Math.min(wrap.clientWidth * .88 / width, wrap.clientHeight * .72 / height);
+      const zoom = Math.max(.1, Math.min(state.zoom, fit));
+      // 避让其他节点后，原图到结果可能相距很远，优先保证结果组完整可见。
+      const view = width * zoom > wrap.clientWidth * .90 ? area : {left:source.left, top:source.top, width, height};
+      animateViewport(zoom, wrap.clientWidth / 2 - (view.left + view.width / 2) * zoom,
+        wrap.clientHeight * .45 - (view.top + view.height / 2) * zoom, {duration:420});
+    }
+
+    // 草稿和连线使用画布坐标，缩放和平移时一起移动。暂存层不进入历史记录或项目快照。
+    function showGridSplitDrafts({source, area, cells}, image) {
+      const layer = document.createElement('div');
+      layer.className = 'grid-split-drafts';
+      layer.setAttribute('aria-hidden','true');
+      Object.assign(layer.style, {left:area.left+'px', top:area.top+'px', width:area.width+'px', height:area.height+'px'});
+      const links = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      layer.appendChild(links);
+      const sx = source.left + source.width - area.left, sy = source.top + source.height / 2 - area.top;
+      const reduced = prefersReducedMotion();
+      const w = image.naturalWidth, h = image.naturalHeight;
+      const scale = Math.min(source.width/w, source.height/h);
+      const dx = source.left + (source.width - w * scale) / 2;
+      const dy = source.top + (source.height - h * scale) / 2;
+      // 阻尼弹簧：刚度 420，阻尼 38，质量 0.9。采样交给浏览器合成，避免每帧重排 64 张图。
+      const damping = 38 / (2 * .9);
+      const frequency = Math.sqrt(420 / .9 - damping ** 2);
+      const spring = Array.from({length:25}, (_, i) => {
+        const t = i / 60;
+        return i === 24 ? 1 : 1 - Math.exp(-damping*t) * (Math.cos(frequency*t) + damping/frequency * Math.sin(frequency*t));
+      });
+      const flights = [];
+      cells.forEach(({left,top,x,y,sw,sh,width,height,name}, index) => {
+        const tx = left - area.left, ty = top - area.top + height / 2;
+        const bend = Math.max(50, (tx-sx)/2);
+        const link = document.createElementNS(links.namespaceURI, 'path');
+        link.setAttribute('pathLength','1');
+        link.setAttribute('d', `M${sx} ${sy} C${sx+bend} ${sy} ${tx-bend} ${ty} ${tx} ${ty}`);
+        links.appendChild(link);
+        const card = document.createElement('div');
+        card.className = 'grid-split-draft';
+        card.dataset.title = name;
+        Object.assign(card.style, {
+          left:tx+'px', top:(top-area.top)+'px', width:width+'px', height:height+'px',
+          backgroundImage:`url("${image.src}")`,
+          backgroundSize:`${100*w/sw}% ${100*h/sh}%`,
+          backgroundPosition:`${100*x/(w-sw || 1)}% ${100*y/(h-sh || 1)}%`,
+        });
+        layer.appendChild(card);
+        if (reduced) return;
+        const from = `translate(${dx+x*scale-left}px,${dy+y*scale-top}px) scale(${sw*scale/width},${sh*scale/height})`;
+        // 保留等时间间隔，按弹簧的位移插值。
+        const anim = card.animate([{transform:from},{transform:'translate(0px,0px) scale(1,1)'}],
+          {duration:400, delay:index*16, fill:'backwards', easing:'linear(' + spring.join(',') + ')'});
+        flights.push(anim.finished);
+      });
+      stage.appendChild(layer);
+      return {layer, ready:Promise.allSettled(flights)};
+    }
+
+    // 每个并发任务只持有一块画布。切片直接存 PNG，素材和节点共用同一份文件。
+    async function saveGridSplitCells(cells, image, active) {
+      let cursor = 0;
+      async function worker() {
+        const canvas = document.createElement('canvas');
+        while (cursor < cells.length && active()) {
+          const cell = cells[cursor++];
+          const {x,y,sw,sh,name} = cell;
+          canvas.width = sw;
+          canvas.height = sh;
+          canvas.getContext('2d').drawImage(image, x,y,sw,sh, 0,0,sw,sh);
+          if (isStandaloneFile()) {
+            cell.data = canvas.toDataURL('image/png');
+            continue;
+          }
+          const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+          if (!active()) return;
+          if (!blob) throw new Error('切片编码失败');
+          const file = new File([blob], name + '.png', {type:'image/png'});
+          let media;
+          for (let attempt = 0; active(); attempt++) {
+            try {
+              media = await uploadMediaFile(file, {throwOnError:true});
+              break;
+            } catch (error) {
+              if (error.code !== 'uploads_busy' || attempt >= 2) throw error;
+              await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+          }
+          if (!active()) return;
+          if (!media?.mediaId) throw new Error('切片保存失败');
+          cell.media = media;
+          cell.url = media.url || '/media/' + media.mediaId;
+          const probe = new Image();
+          probe.src = cell.url;
+          const [assetId] = await Promise.all([registerImageAsset(name, media), probe.decode()]);
+          cell.assetId = assetId;
+        }
+      }
+      // 本地服务只开放两个 /api/media 并发名额。
+      await Promise.all(Array.from({length:Math.min(2,cells.length)}, worker));
+    }
+
+    function commitGridSplit(node, cells, rows, cols, previousView) {
+      remember({...historySnapshot(), ...previousView});
+      const group = {
+        id:'group-' + Date.now().toString(36) + '-grid',
+        name:`宫格切分 ${rows}×${cols}（${cells.length} 张）`,
+        color:GROUP_COLORS[(state.groups || []).length % GROUP_COLORS.length],
+        collapsed:false,
+      };
+      const edges = window.CanvasFlowConnections.getEdges();
+      for (const {left,top,name,sw,sh,nodeScale,data,media,url,assetId} of cells) {
+        const child = appendNode('image', {left,top,title:name,copy:''});
+        child.dataset.groupId = group.id;
+        child.dataset.nodeScale = String(nodeScale);
+        child.dataset.mediaRatio = String(sh/sw);
+        child.querySelector('.media-copy')?.remove();
+        child.querySelector('.media-dimension').textContent = ftvFormatDim(sw,sh);
+        applyNodeAspectSizing(child);
+        if (media) {
+          child.dataset.mediaId = media.mediaId;
+          setMediaNodeImageUrl(child, url, name, assetId, '切分');
+        } else setMediaNodeImage(child, data, name, '', '切分');
+        edges.push({source:node.dataset.nodeId, target:child.dataset.nodeId});
+      }
+      state.groups = [...(state.groups || []), group];
+      setGraphEdges(edges);
+      setActiveGroup(group.id);
+      state.nodeCount = $$('.flow-node').length;
+      updateNodeCount();
+      scheduleSave();
+    }
+
+    async function createGridSplitGroup(node, rows, cols) {
+      if (gridSplitJobs.has(node) || ![rows,cols].every(n => Number.isInteger(n) && n >= 1 && n <= GRID_SPLIT_MAX)) return;
+      gridSplitJobs.add(node);
+      const context = generationContext(node);
+      const original = nodeImageHandles(node);
+      let drafts, objectUrl, cancelled = false;
+      const active = () => {
+        if (cancelled || !generationContextActive(context)) return false;
+        const current = nodeImageHandles(node);
+        return original.previewData ? original.previewData === current.previewData
+          : original.previewMedia ? original.previewMedia === current.previewMedia
+          : original.previewAsset === current.previewAsset;
+      };
+      try {
+        const image = new Image();
+        if (!original.previewData && original.previewMedia?.startsWith('/media/')) image.src = original.previewMedia;
+        else {
+          const file = dataUrlToFile(await resolveNodeImageData(node), '宫格原图');
+          if (!file) throw new Error('图片读取失败');
+          objectUrl = URL.createObjectURL(file);
+          image.src = objectUrl;
+        }
+        await image.decode();
+        if (!active()) return;
+        const plan = planGridSplit(node, image, rows, cols);
+        const previousView = {zoom:state.zoom, panX:state.panX, panY:state.panY};
+        clearNodeSelection();
+        drafts = showGridSplitDrafts(plan, image);
+        frameGridSplit(plan);
+        await Promise.all([drafts.ready, saveGridSplitCells(plan.cells, image, active)]);
+        if (!active()) return;
+        commitGridSplit(node, plan.cells, rows, cols, previousView);
+        drafts.layer.classList.add('is-landed');
+        if (!prefersReducedMotion()) await new Promise(resolve => setTimeout(resolve, 180));
+      } catch (error) {
+        if (active()) showToast('宫格切分失败：' + error.message, '×');
+      } finally {
+        cancelled = true;
+        drafts?.layer.remove();
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+        gridSplitJobs.delete(node);
+      }
     }
 
 
@@ -10062,13 +11189,12 @@ return {box:null,refresh(){},dispose(){}};
 
 
 
-    const PANORAMA_ASPECT = '21:9';
+    const PANORAMA_ASPECT = '2:1';
     const PANORAMA_TIER = '2K';
     async function runPanoramaTool(node) {
 
       const source = await resolveNodeImageData(node);
       if (!source) return showToast('先上传或生成图片，再生成全景', '◍');
-      const panoramaPreset = slashPresetOf('720_panoramic');
       const panoNode = addNode('image', {
         near: { left: (parseFloat(node.style.left) || 0) + (node.offsetWidth || 330) + 46, top: parseFloat(node.style.top) || 0 },
         title: '720全景图',
@@ -10217,6 +11343,7 @@ return {box:null,refresh(){},dispose(){}};
         case 'crop': return void openImageEditor(node, 'crop');
         case 'resize': return void runResizeTool(node);
         case 'outpaint': return void runOutpaintTool(node);
+        case 'outpaint-restore': return void restoreOutpaint(node);
         case 'annotate': return void openImageEditor(node, 'annotate');
         case 'grid-split': return void runGridSplitTool(node);
         case 'rotate': return void runRotateTool(node);
@@ -10236,6 +11363,7 @@ return {box:null,refresh(){},dispose(){}};
         // 视频节点工具组
         case 'video-crop': return void openVideoCropDialog(node);
         case 'video-shot-breakdown': return openShotBreakdownNode(node);
+        case 'video-dubbing': return openVideoDubbing(node);
         case 'video-element-edit': return openElementReplaceNode(node);
         case 'image-to-prompt': case 'video-depth': case 'video-to-prompt': return openCanvasMediaTool(node, toolId);
         case 'video-trim': return void openVideoTrimDialog(node);
@@ -10260,6 +11388,10 @@ return {box:null,refresh(){},dispose(){}};
     // Resolve specialized generation settings for known video editing routes.
     function elementVideoPlan(model, mode) {
       if (!model || !['replace', 'motion'].includes(mode)) return null;
+      if (model.videoProfile === 'comfyui-video-edit') {
+        if (!model.localEditModes?.includes(mode)) return null;
+        return {local:true, settings:{referenceMode:'mixed2video'}, image:{min:1}, video:{urlOnly:false}};
+      }
       const doc = currentModelContract(model) || {};
       const dedicatedMotion = /^kling-motion-control(?:-v\d+)?$/i.test(model.model);
       const dedicatedReplace = model.model === 'wan2.2-animate-mix';
@@ -10274,7 +11406,8 @@ return {box:null,refresh(){},dispose(){}};
       const slots = adapter.references(settings);
       const video = slots.find(slot => slot.kinds.includes('video'));
       const image = slots.find(slot => slot.kinds.includes('image'));
-      if (!video?.max || !image?.max || slots.some(slot => slot.kinds.includes('audio') && slot.min > 0)) return null;
+      if (!video || !image || (doc.params || []).some(field => field.type === 'upload' && field.required
+          && !field.available_when && ['audio_url','audio','sound_file','audio_file','reference_audio','reference_audios','audio_urls'].includes(field.name))) return null;
       const field = (doc.params || []).find(field => field.type === 'upload' &&
         [...VIDEO_INPUT_SOURCE_KEYS, 'reference_video', 'source_video', 'clips'].includes(field.name));
       // These are the limits of one input clip. Output-duration and combined-duration limits
@@ -10299,6 +11432,7 @@ return {box:null,refresh(){},dispose(){}};
         const plan = elementVideoPlan(model, mode);
         if (!plan) return item;
         const {adapter, settings, video, image} = plan;
+        if (plan.local) return {...item, minImages:1, resolutions:[], durations:[], durationsByResolution:{}, videoUrlOnly:false};
         const fields = adapter.fieldsFor(settings);
         const resolutions = elementFieldValues(fields.find(field => field.key === 'resolution'));
         const durations = elementFieldValues(fields.find(field => field.key === 'duration'));
@@ -10308,7 +11442,7 @@ return {box:null,refresh(){},dispose(){}};
         }));
         return {...item, resolutions, durations, durationsByResolution,
           defaultResolution:settings.resolution || '', defaultDuration:settings.duration || '',
-          maxImages:Math.min(image.max, 30), minImages:Math.max(1, image.min), videoUrlOnly:video.urlOnly,
+          minImages:1, videoUrlOnly:video.urlOnly,
           minVideoSeconds:plan.minVideoSeconds, maxVideoSeconds:plan.maxVideoSeconds};
       });
     }
@@ -10335,8 +11469,9 @@ return {box:null,refresh(){},dispose(){}};
         const model = videoModels.find(entry => entry.id === modelId);
         if (!model) throw Error('所选视频模型已停用，请重新选择。');
         const plan = elementVideoPlan(model, mode);
-        const maxImages = Math.min(plan?.image.max ?? 30, 30);
-        if (referenceImages.length > maxImages) throw Error('所选模型最多支持 ' + maxImages + ' 张参考图。');
+        if (model.videoProfile === 'comfyui-video-edit' && !plan) throw Error('请先配置此模式的 ComfyUI 工作流。');
+        if (plan?.local && (!videoUrl.startsWith('/media/') || referenceImages.some(url => !url.startsWith('/media/'))))
+          throw Error('本机 ComfyUI 需要先将视频和参考图导入画布。');
         if (plan?.video.urlOnly && (inputTrim || videoUrl.startsWith('/media/'))) throw Error('此模型需要可访问的视频直链。请配置视频中转存储，或选择支持本地视频的模型。');
         const clipStart = inputTrim?.start, clipEnd = inputTrim?.end;
         if (inputTrim && (!Number.isFinite(clipStart) || !Number.isFinite(clipEnd) || clipStart < 0 || clipEnd <= clipStart)) throw Error('来源视频的截取范围无效。');
@@ -10354,15 +11489,13 @@ return {box:null,refresh(){},dispose(){}};
           videoUrl = prepared.url;
           if (!generationContextActive(context)) throw Error('来源画布已关闭。');
         }
-        const instruction = mode === 'motion'
-          ? '将@视频1中主体的动作迁移到参考图片中的主体，保持目标主体的外观及动作时序。'
-          : '按描述编辑@视频1，以参考图片中指定的主体或物体替换目标，保持其余场景和镜头运动一致。';
+        const instruction = window.CanvasFlowToolPrompts.get(mode === 'motion' ? 'motion' : 'replace');
         const description = [instruction, String(prompt || '').trim()].filter(Boolean).join('\n');
         const requested = plan ? {...plan.settings} : {modelId, referenceMode:'mixed2video'};
         if (resolution) requested.resolution = String(resolution);
         if (duration) requested.duration = String(duration);
         let payload = {modelId, generationSettings:requested, referenceImages, sourceVideos:[videoUrl]};
-        if (plan) {
+        if (plan && !plan.local) {
           const settings = plan.adapter.normalize(requested);
           if ((resolution && settings.resolution !== String(resolution)) || (duration && settings.duration !== String(duration))) {
             throw Error('所选模型的分辨率或时长已变更，请重新选择生成设置。');
@@ -10460,6 +11593,214 @@ return {box:null,refresh(){},dispose(){}};
       const poster = validElementMediaUrl(candidate, 'image') ? candidate : '';
       return {id:node.dataset.nodeId, name:nodeLabel(node), url, trim, poster};
     }
+    const dubbingWatchers = new Set();
+    const openingDubbing = new WeakSet();
+
+    function markDubbedOutput(output, jobId, code) {
+      output.dataset.dubbingJobId = jobId;
+      output.dataset.dubbingLanguage = code;
+      const label = window.CanvasFlowVideoDubbing.languages.find(language => language.code === code)?.label || code;
+      for (const [selector, text] of [
+        ['.media-badge', '多语种翻配'], ['.model-logo', '译'], ['.model-name strong', '多语种翻配'],
+        ['.model-name span', label + '配音'], ['.node-gen__label', '翻配中'],
+      ]) {
+        const el = output.querySelector(selector);
+        if (el) el.textContent = text;
+      }
+    }
+    function resumeVideoDubbing(context) {
+      for (const jobId of new Set(pendingDubbingOutputs().map(output => output.dataset.dubbingJobId))) {
+        void watchVideoDubbing(context, jobId);
+      }
+    }
+    function pendingDubbingOutputs(jobId) {
+      return $$('.output-node[data-dubbing-job-id]', stage).filter(output =>
+        (!jobId || output.dataset.dubbingJobId === jobId) && output.dataset.mediaReplaced !== 'true'
+        && ['queued','running'].includes(output.dataset.jobStatus));
+    }
+    function dubbingRequest(context, action, data) {
+      return api('/api/ai/video-dubbing' + action, {method:'POST', headers:context.headers,
+        throwOnError:true, body:JSON.stringify({projectId:context.projectId, ...data})});
+    }
+    function dubbingKey(context, jobId) {
+      return JSON.stringify([context.projectId, context.canvasEpoch, context.headers, jobId]);
+    }
+
+    function applyDubbingResult(output, result) {
+      const videoUrl = result?.videoUrl || result?.url;
+      const hasVideo = validElementMediaUrl(videoUrl, 'video');
+      const hasAudio = validElementMediaUrl(result?.audioUrl, 'audio');
+      if (!hasVideo && !hasAudio) return false;
+      if (hasVideo) renderJobProgress(output, {status:'completed', videoUrl});
+      if (!hasAudio) return true;
+
+      const id = output.dataset.nodeId;
+      const title = nodeLabel(output);
+      const options = {
+        title, titleCustom:true, audioName:title, audioUrl:result.audioUrl,
+        left:parseFloat(output.style.left), top:parseFloat(output.style.top),
+      };
+      let audio;
+      if (hasVideo) {
+        options.top += (output.offsetHeight || 240) + 36;
+        audio = appendNode('audio', options);
+        nudgeOffOccupiedSpot(audio);
+        const edges = window.CanvasFlowConnections.getEdges();
+        const siblings = edges.filter(edge => edge.source === id || edge.target === id).map(edge => ({
+          source:edge.source === id ? audio.dataset.nodeId : edge.source,
+          target:edge.target === id ? audio.dataset.nodeId : edge.target,
+        }));
+        setGraphEdges([...edges, ...siblings]);
+      } else {
+        // Keeping the placeholder ID preserves references and user-edited connections.
+        audio = makeNode('audio', {...options, id});
+        output.replaceWith(audio);
+        bindNode(audio);
+        audio.style.zIndex = String(nodeLayerOf(output));
+      }
+      applyAudioTrack(audio, 'dub-' + output.dataset.dubbingJobId + '-' + output.dataset.dubbingLanguage);
+      if (output.dataset.groupId) {
+        audio.dataset.groupId = output.dataset.groupId;
+        renderGroups();
+      }
+      if (!hasVideo && state.multiSelection.has(id)) audio.classList.add('selected');
+      else if (!hasVideo && state.activeNodeId === id) selectNode(audio);
+      state.nodeCount = $$('.flow-node', stage).length;
+      updateNodeCount();
+      syncNodeOverlays();
+      return true;
+    }
+
+    async function watchVideoDubbing(context, jobId, initial) {
+      const key = dubbingKey(context, jobId);
+      if (dubbingWatchers.has(key)) return;
+      dubbingWatchers.add(key);
+      let record = initial, delay = 1500;
+      try {
+        while (generationContextActive(context) && pendingDubbingOutputs(jobId).length) {
+          try {
+            record ??= await dubbingRequest(context, '/status', {jobId});
+            if (!record || record.jobId !== jobId) throw new Error('翻配任务状态暂不可用');
+            delay = 1500;
+          } catch (error) {
+            if ([400,403,404].includes(error.status)) {
+              record = {status:'failed', message:error.message};
+            } else {
+              await new Promise(resolve => setTimeout(resolve, delay));
+              delay = Math.min(delay * 2, 30000);
+              record = null;
+              continue;
+            }
+          }
+          if (!generationContextActive(context)) return;
+          const terminal = ['succeeded','partial','failed'].includes(record.status);
+          let changed = false;
+          for (const output of pendingDubbingOutputs(jobId)) {
+            const language = output.dataset.dubbingLanguage;
+            const result = record.results?.find(item => item.language === language);
+            const error = record.errors?.find(item => item.language === language);
+            if (!applyDubbingResult(output, result)) {
+              if (error || terminal) renderJobProgress(output, {status:'failed', error:error?.message || record.message || '未收到此语言的视频或音轨。'});
+              else if (output.dataset.jobStatus === 'queued') renderJobProgress(output, {status:'running'});
+              else continue;
+            } else if (error?.message) showToast(error.message);
+            changed = true;
+          }
+          if (changed) await saveProject();
+          if (terminal || !pendingDubbingOutputs(jobId).length) return;
+          record = null;
+          await new Promise(resolve => setTimeout(resolve, delay));
+        }
+      } finally {
+        dubbingWatchers.delete(key);
+      }
+    }
+
+    async function openVideoDubbing(node) {
+      const source = shotVideoSource(node);
+      if (!source) return showToast('请先在视频节点中添加可用的视频。');
+      if (openingDubbing.has(node)) return;
+      openingDubbing.add(node);
+      const context = generationContext(node);
+      let capability, unavailableReason;
+      try {
+        capability = await dubbingRequest(context, '/capabilities', {});
+        if (!capability?.available) unavailableReason = capability?.message || '当前环境未连接翻配服务。';
+      } catch (error) {
+        unavailableReason = error.status === 404 ? '当前服务尚未加载翻配功能，请重启开发服务。' : '暂时无法连接翻配服务，请稍后重新打开。';
+      } finally {
+        openingDubbing.delete(node);
+      }
+      if (!generationContextActive(context) || state.activeNodeId !== source.id) return;
+      window.CanvasFlowVideoDubbing.open({source, unavailableReason, languages:capability?.languages,
+        provider:capability?.provider, supportsGlossaries:capability?.supportsGlossaries === true,
+        onConfigure:capability?.available === false ? () => window.CanvasFlowSettings.open('videoDubbing') : undefined,
+        sessionKey:JSON.stringify([currentWorkspaceId(), context.projectId, source.id, source.url]),
+        onGenerate: (languages, glossaries, translationPrompt) => submitVideoDubbing(context, source, languages, glossaries, translationPrompt)});
+    }
+
+    async function submitVideoDubbing(context, source, languages, glossaries, translationPrompt) {
+      const stillCurrent = () => {
+        const current = shotVideoSource(context.node);
+        return generationContextActive(context) && current?.url === source.url
+          && JSON.stringify(current.trim) === JSON.stringify(source.trim);
+      };
+      if (!stillCurrent()) throw new Error('来源视频或截取范围已更改，请重新打开翻配。');
+      const graph = window.CanvasFlowConnections;
+      if (!graph) throw new Error('画布连线尚未就绪，请稍后重试。');
+      const jobId = crypto.randomUUID(), key = dubbingKey(context, jobId);
+      const project = {...context, node:null};
+      const outputs = [];
+      let sent = false, record;
+      dubbingWatchers.add(key);
+      try {
+        remember();
+        let top = context.node.offsetTop;
+        for (const code of languages) {
+          const language = window.CanvasFlowVideoDubbing.languages.find(item => item.code === code);
+          if (!language) throw new Error('所选语言不可用。');
+          const output = appendNode('output', {title:'多语种翻配 · ' + language.label,
+            left:context.node.offsetLeft + context.node.offsetWidth + 80, top});
+          if (!output) throw new Error('无法创建翻配视频节点。');
+          outputs.push(output);
+          output.dataset.titleCustom = '1';
+          markDubbedOutput(output, jobId, code);
+          nudgeOffOccupiedSpot(output);
+          top = output.offsetTop + 2 * (output.offsetHeight + 36);
+          renderJobProgress(output, {status:'queued'});
+        }
+        setGraphEdges([...graph.getEdges(), ...outputs.map(output => ({source:source.id, target:output.dataset.nodeId}))]);
+        state.nodeCount = $$('.flow-node',stage).length;
+        updateNodeCount();
+        if (!await saveProject()) throw new Error('项目尚未保存，请保存后重试翻配。');
+        if (!stillCurrent() || outputs.some(output => !output.isConnected)) throw new Error('画布已更改，请重新打开翻配。');
+        sent = true;
+        record = await dubbingRequest(context, '', {requestId:jobId, sourceId:source.id, videoUrl:source.url, languages,
+          ...(translationPrompt ? {translationPrompt} : {}),
+          ...(glossaries && Object.keys(glossaries).length ? {glossaries} : {}),
+          ...(source.trim ? {trimStart:source.trim.start, trimEnd:source.trim.end} : {})});
+      } catch (error) {
+        // A lost submission response can still represent a paid job. Recover it by ID.
+        if (!sent || (error.status >= 400 && error.status < 500 && error.status !== 408)) {
+          if (generationContextActive(project)) {
+            const ids = new Set(outputs.map(output => output.dataset.nodeId));
+            outputs.forEach(output => output.remove());
+            setGraphEdges(graph.getEdges().filter(edge => !ids.has(edge.source) && !ids.has(edge.target)));
+            state.nodeCount = $$('.flow-node',stage).length;
+            updateNodeCount();
+            scheduleSave();
+          }
+          throw error;
+        }
+      } finally {
+        dubbingWatchers.delete(key);
+      }
+      if (generationContextActive(project)) {
+        showToast(record ? '已提交 ' + languages.length + ' 种语言，翻配结果将显示在画布上。' : '正在核对翻配提交状态。');
+        void watchVideoDubbing(project, jobId, record);
+      }
+    }
+
     function shotSource(node) {
       const edges = window.CanvasFlowConnections?.getEdges() || [];
       for (const edge of edges.slice().reverse()) {
@@ -10567,7 +11908,7 @@ return {box:null,refresh(){},dispose(){}};
         for (const asset of staged) {
           const video = asset.kind === 'video';
           const source = appendNode(video ? 'model' : 'image', {id:asset.nodeId, title:asset.name,
-            left:node.offsetLeft - 440, top:node.offsetTop + created.length * 40});
+            left:node.offsetLeft - 720, top:node.offsetTop + created.length * 40});
           if (!source) throw new Error('无法创建素材节点。');
           created.push(source);
           source.dataset.titleCustom = '1';
@@ -10575,6 +11916,8 @@ return {box:null,refresh(){},dispose(){}};
             source.dataset.jobStatus = 'completed';
             setModelNodeVideo(source, asset.url);
           } else setMediaNodeImageUrl(source, asset.url, asset.name, '', '已上传');
+          // Leave room for the uploaded preview and its title when several inputs share a target.
+          source.style.left = (node.offsetLeft - Math.max(640, source.offsetWidth) - 80) + 'px';
           nudgeOffOccupiedSpot(source);
         }
       } catch (error) {
@@ -10756,7 +12099,9 @@ return {box:null,refresh(){},dispose(){}};
         return api(path, {...options, headers:{'X-Workspace-Id':'', ...context.headers}, throwOnError:true});
       };
       const existing = window.CanvasShotBreakdown.read(node).breakdownRequest;
+      const analysisPrompt = !existing && window.CanvasFlowToolPrompts.override('breakdown');
       const run = existing || {id:crypto.randomUUID(), sourceId:source.id, videoUrl:source.url, modelId, dimensions,
+        ...(analysisPrompt && {analysisPrompt}),
         ...(source.trim ? {trimStart:source.trim.start, trimEnd:source.trim.end} : {})};
       const runId = run.id;
       const identity = {projectId:context.projectId, nodeId:ownerId, requestId:runId};
@@ -10777,6 +12122,7 @@ return {box:null,refresh(){},dispose(){}};
       if (!response || response.status === 'missing') {
         response = await request('/api/ai/shot-breakdown', {method:'POST', signal, body:JSON.stringify({
           ...identity, sourceId:run.sourceId, videoUrl:run.videoUrl, modelId:run.modelId, dimensions:run.dimensions,
+          ...(run.analysisPrompt && {analysisPrompt:run.analysisPrompt}),
           ...(run.trimEnd !== undefined ? {trimStart:run.trimStart, trimEnd:run.trimEnd} : {})
         })});
       }
@@ -11101,6 +12447,7 @@ return {box:null,refresh(){},dispose(){}};
     // 把截取区间真正作用到视频：播放到出点自动跳回入点，并把区间持久化到节点。
     function applyVideoTrim(node, from, to) {
       if (!node || !(to > from)) return;
+      remember();
       node.dataset.trimStart = from.toFixed(2);
       node.dataset.trimEnd = to.toFixed(2);
       const video = nodeVideoElement(node);
@@ -11262,7 +12609,7 @@ return {box:null,refresh(){},dispose(){}};
         <div class="model-pset__group"><div class="model-pset__title">生成数量</div>
           <div class="model-pset__row model-pset__row--3">${countRow}</div></div>`;
       document.body.appendChild(holder);
-      positionImageSettingsPopover(holder, anchor);
+      attachDockPopover(holder, anchor, () => holder.remove(), {gap:10, avoidDock:true});
 
       const commit = () => { syncGenerationControls(); scheduleSave(); };
       const slider = holder.querySelector('.model-pset__slider');
@@ -11289,8 +12636,8 @@ return {box:null,refresh(){},dispose(){}};
         const ratioCard = event.target.closest('[data-vspec-ratio]');
         if (ratioCard) {
           state.generationSettings.aspectRatio = ratioCard.dataset.vspecRatio;
+          setSelectedCardAspect('video', ratioCard.dataset.vspecRatio);
           $$('[data-vspec-ratio]', holder).forEach(el => el.classList.toggle('is-active', el === ratioCard));
-          // Auto（自适应）没有固定像素尺寸 → 只刷卡片布局，不写 media-dimension。
           syncVideoRatioLabels();
           scheduleSave();
           return;
@@ -11322,14 +12669,7 @@ return {box:null,refresh(){},dispose(){}};
       slider?.addEventListener('input', () => setDuration(slider.value));
       numberInput?.addEventListener('change', () => setDuration(numberInput.value));
 
-      const onOutside = event => {
-        if (!document.contains(holder)) { document.removeEventListener('pointerdown', onOutside, true); return; }
-        if (holder.contains(event.target) || anchor?.contains(event.target)) return;
-        holder.remove();
-        document.removeEventListener('pointerdown', onOutside, true);
-      };
       addVideoUpstreamControls(holder,anchor);
-      setTimeout(() => document.addEventListener('pointerdown', onOutside, true), 0);
     }
 
     // ==================== 运镜 / 表情的提示词（服务端持有 · 管理员全局编辑）====================
@@ -11837,6 +13177,55 @@ return {box:null,refresh(){},dispose(){}};
       label.closest('button').title = selected ? `运镜 · ${name}` : '运镜';
     }
 
+    function cameraMotionDraftKey() {
+      return 'camera-motion:' + recoveryPrefix() + state.projectId;
+    }
+
+    function readCameraMotionDraft(key) {
+      try { return JSON.parse(sessionStorage.getItem(key) || 'null'); }
+      catch { return null; }
+    }
+
+    function releaseCameraMotionDraft(key, id) {
+      try {
+        if (readCameraMotionDraft(key)?.id === id) sessionStorage.removeItem(key);
+      } catch { /* Storage may be disabled. */ }
+    }
+
+    function savePendingCameraMotion(key, draft) {
+      clearTimeout(state.saveTimer);
+      void Promise.resolve(saveProject()).then(saved => {
+        if (saved === true) releaseCameraMotionDraft(key, draft.id);
+      });
+    }
+
+    function restorePendingCameraMotion() {
+      const key = cameraMotionDraftKey();
+      const draft = readCameraMotionDraft(key);
+      if (!draft) return;
+      const node = stage.querySelector('[data-node-id="' + CSS.escape(draft.nodeId) + '"]');
+      const currentPrompt = node ? mediaNodePrompt(node) : '';
+      const currentCamera = state.generationSettings.cameraMove;
+      const currentMentions = node?.dataset.mediaPromptMentions;
+      const changedAfterDraft = state.projectRevision !== draft.revision
+        && (currentPrompt !== draft.beforePrompt || currentCamera !== draft.beforeCamera || currentMentions !== draft.beforeMentions);
+      // A newer edit of the same fields wins. At the original revision, the draft may also contain
+      // text typed just before the motion was selected, which has not reached the server yet.
+      if (!node || !['model', 'output'].includes(node.dataset.node) || changedAfterDraft
+          || (currentPrompt === draft.prompt && currentCamera === draft.camera && currentMentions === draft.mentions)) {
+        releaseCameraMotionDraft(key, draft.id);
+        return;
+      }
+      delete node.dataset.mediaPromptAbsent;
+      node.dataset.mediaPrompt = draft.prompt;
+      if (draft.mentions) node.dataset.mediaPromptMentions = draft.mentions;
+      else delete node.dataset.mediaPromptMentions;
+      state.generationSettings.cameraMove = draft.camera;
+      updateCameraMoveLabel(draft.camera);
+      if (node.classList.contains('selected')) syncInspectorToNode(node);
+      savePendingCameraMotion(key, draft);
+    }
+
     function insertCameraMotionToken(name) {
       const input = $('#promptInput');
       if (!input || !name) return;
@@ -11972,10 +13361,28 @@ return {box:null,refresh(){},dispose(){}};
         const card = event.target.closest('.camera-gallery-card');
         if (card) {
           const name = card.dataset.motionName;
+          const node = singleSelectedNode();
+          if (!node || !['model', 'output'].includes(node.dataset.node) || state.projectLoadPending) return;
+          const key = cameraMotionDraftKey();
+          const previous = readCameraMotionDraft(key);
+          const currentPrompt = mediaNodePrompt(node);
+          const currentCamera = state.generationSettings.cameraMove;
+          const currentMentions = node.dataset.mediaPromptMentions;
+          const continuesPrevious = previous?.nodeId === node.dataset.nodeId
+            && previous.prompt === currentPrompt && previous.camera === currentCamera && previous.mentions === currentMentions;
           insertCameraMotionToken(name);
           state.generationSettings.cameraMove = name;
           updateCameraMoveLabel(name);
-          scheduleSave();
+          const draft = {
+            id: crypto.randomUUID(), nodeId: node.dataset.nodeId, camera: name,
+            beforePrompt: continuesPrevious ? previous.beforePrompt : currentPrompt,
+            beforeCamera: continuesPrevious ? previous.beforeCamera : currentCamera,
+            beforeMentions: continuesPrevious ? previous.beforeMentions : currentMentions,
+            revision: continuesPrevious ? previous.revision : state.projectRevision,
+            prompt: mediaNodePrompt(node), mentions: node.dataset.mediaPromptMentions,
+          };
+          try { sessionStorage.setItem(key, JSON.stringify(draft)); } catch { /* The server save still proceeds. */ }
+          savePendingCameraMotion(key, draft);
           layer.remove();
           showToast(`已插入运镜：${name}`, '🎬');
         }
@@ -12033,7 +13440,7 @@ return {box:null,refresh(){},dispose(){}};
           '把这段剧情整理成 4-6 个连续的中文调度分镜手绘版，按时间顺序排成一条连贯的格子长图。',
           '每个分镜标注镜头机位与运动轨迹：用箭头画出摄影机或主体的运动方向，标出起止位置。',
           '保持角色外观、服装、场景与道具在所有格子间严格一致，只变化机位、景别与动作阶段。',
-          '画风为黑白线条草图，线条干净，不加上色与光影渲染，便于后续直接作为分镜参考。',
+          '画风为白底黑线的手绘草图。所有格子、说明栏和留白均铺不透明白色纸底，文字和箭头用清晰的深色线条；不渲染色彩和光影。',
         ].join('\n') },
       { scene: 'storyboard_canvas_skill', title: '故事板', desc: '生成完整剧情片段',
         group: 'storyboard', icon: 'slashStoryboard', dot: true,
@@ -12081,7 +13488,7 @@ return {box:null,refresh(){},dispose(){}};
         prompt: [
           '基于当前画面推演 3 秒后的状态，严格遵循物理规律与动作惯性。',
           '保持主体外观、材质、服装、场景与光线方向完全不变，只让动作、姿态与位置向前推进。',
-          '正在发生的运动要继续完成（落下、扬起、倾倒、扩散等），并给出符合物理的中间态。',
+          '优先把用户指定的后续动作变成一眼可见的变化，例如主体位置、姿势或车灯状态变化。未指定动作时，依据画面里的动作线索延续正在发生的运动，静止物体保留原位。',
           '不要改变构图与机位，输出与当前画面同视角的同规格图像。',
         ].join('\n') },
       { scene: 'frame_prediction_minus_5s', title: '画面推演 - 5秒前', desc: '还原画面前置状态',
@@ -12093,7 +13500,7 @@ return {box:null,refresh(){},dispose(){}};
         prompt: [
           '基于当前画面反推 5 秒前的状态，严格遵循物理规律与动作因果。',
           '保持主体外观、材质、服装、场景与光线方向完全不变，只把动作回退到它的起因阶段。',
-          '当前画面里的结果（飞溅、扬起、倒伏、位移等）应当尚未发生，或正好处于起因的起点。',
+          '按用户指定或参考图可见的动作，将主体回退到可见的起始位置或姿势。例如飞溅回到尚未溅起，位移回到尚未到达。保留与动作无关的静止物体。',
           '不要改变构图与机位，输出与当前画面同视角的同规格图像。',
         ].join('\n') },
       { scene: 'portrait_texture_adjustment', title: '人像质感调节', desc: '降低 AI 感，优化人物质感与光影',
@@ -12124,14 +13531,14 @@ return {box:null,refresh(){},dispose(){}};
       { scene: '720_panoramic', title: '720全景', desc: '生成全景场景图',
         group: 'space', icon: 'panoramic720', dot: false,
         inputRequirement: null, showIn: ['editor_slash', 'editor_preset'],
-        match: { provider: 'nebula', model: 'nebula-ultra', quality: '4K', ratio: '21:9' },
+        match: { provider: 'nebula', model: 'nebula-ultra', quality: '4K', ratio: '2:1' },
         supportModels: ['lib-image-2', 'nebula-2-flash'],
         placeholder: '点击生成，直接将场景图像转为720全景图；支持文生/参考图生成。',
-        // ★ 这三段与工具栏「全景图」按钮链路（720_panoramic，服务端按 presetScene 注入正文）保持一致 —— 同一个能力，别写成两套文案。
+        // 全景预设和全景工具共用服务端正文。
         prompt: [
-          '基于上游参考图创建 720° 全景图，保持主体、材质、光线和场景风格一致。',
-          '画面需要可无缝环绕拼接，左右边缘自然衔接，避免明显断层、畸变和重复主体。',
-          '输出为超宽全景构图，保留环境细节和空间纵深。',
+          '生成一张可贴到球面上的等距柱状全景图。参考图确定场景、主体、材质和光线，向四周补全同一空间。',
+          '左边缘与右边缘是同一条经线，建筑轮廓、线条、材质和亮度在接缝处无缝衔接。上、下边缘对应球面两极。',
+          '输出单幅严格 2:1 全景，无边框、文字或拼格，避免在环绕时重复出现同一主体。',
         ].join('\n') },
       { scene: 'multi_camera_grid_9', title: '多机位九宫格', desc: '生成多视角机位图',
         group: 'space', icon: 'grid9', dot: false,
@@ -12141,9 +13548,9 @@ return {box:null,refresh(){},dispose(){}};
         placeholder: '点击生成，直接基于当前图生成约9个不同的角度、景别视角；支持模型图像分辨率。',
         prompt: [
           '基于当前图像，输出一张 3×3 九宫格的多机位视图，九格为同一主体与场景的九个不同视角。',
-          '九个视角要真正拉开区别：环绕主体的不同方位（正/侧/背/斜）、不同机位高度（平/俯/仰）与不同景别（远/全/中/近）。',
+          '从左到右、从上到下依次为正面全景、左前斜视、右前斜视、左侧、右侧、背面、低机位、高机位俯视、近景。每格是同一时刻的新机位，方位或机位高度有明确区别。',
           '保持主体外观、服装、材质、场景与光照条件在九格间严格一致——只有观察角度在变。',
-          '每格构图完整、主体清晰，避免出现半张脸或主体被裁切。',
+          '九格都必须出现同一个可辨认的主要人物或物体。远景也要把主体放在可辨认的位置，近景保留主体的识别特征。保持 3 行 3 列等大，不生成空格、纯环境或重复视角。',
         ].join('\n') },
       { scene: 'character_face_turnaround_3view', title: '角色脸部三视图', desc: '基于一张参考图生成脸部细节三视图',
         group: 'design', icon: 'charFace3view', dot: false,
@@ -12182,7 +13589,7 @@ return {box:null,refresh(){},dispose(){}};
           '三视图必须严格保持角色一致：身高体型、发型发色、五官、服装结构与材质、配饰位置全部吻合。',
           '另附一张正面脸部特写，交代五官细节与神态。',
           '人物为自然站姿、双臂自然下垂，不做夸张动作，方便测量比例。',
-          '背景纯白，无投影、无道具，只保留角色本体。',
+          '整张图从边缘到四幅视图之间均为均匀纯白底（#FFFFFF）。参考图的背景、环境光、地面和道具不带入设定稿；没有投影、色块或渐变。',
         ].join('\n') },
       { scene: 'scene_setting_sheet', title: '场景设定图', desc: '角色主视觉与设定拆解',  // ← 上游文案 bug，原样保留
         group: 'design', icon: 'layers', dot: false,
@@ -12206,10 +13613,10 @@ return {box:null,refresh(){},dispose(){}};
         prompt: [
           '基于当前图像生成一张完整的产品设定图，用于后续所有镜头的产品一致性基准。',
           '版面包含：产品主视觉图，以及多个角度的整体视图（正面/侧面/背面/俯视）。',
-          '补上关键细节特写：材质肌理、表面工艺、logo 与丝印、接口与结构接缝、包装形态。',
+          '补上关键细节特写：材质肌理、表面工艺、接口和结构接缝。只保留参考产品上能确认的标识、文字或包装，不添加新品牌和型号。',
           '交代材质与工艺信息：金属/塑料/玻璃/织物等材质属性，以及表面处理（磨砂、镜面、拉丝）。',
-          '产品外观、配色与比例在所有视图与特写中必须完全一致。',
-          '采用干净的影棚布光与中性背景，凸显产品的形体、质感与高级感。',
+          '产品外观、配色与比例在所有视图与特写中必须完全一致。参考图没有给定实测尺寸时，不填写具体测量数值，只保留相对比例。',
+          '默认使用均匀的纯白背景（#FFFFFF），沿画布四边和视图之间均保持白色，不继承参考图的场景或环境光。使用干净的影棚布光凸显产品形体；用户明确另选背景时按其要求。',
         ].join('\n') },
     ];
     // 4 组：左列 2 组（分镜叙事 / 质感调节）、右列 2 组（空间与机位 / 设定图）。
@@ -12493,18 +13900,7 @@ return {box:null,refresh(){},dispose(){}};
       //   曾经有一条"内嵌进节点面板"的分支，随那个面板一起**已删除** ——
       //   见 `renderNodePresetPanel` 的注释（面板与底部输入框功能 100% 重复）。
       document.body.appendChild(menu);
-      const rect = anchor?.getBoundingClientRect?.() || { left: window.innerWidth / 2, right: window.innerWidth / 2, top: window.innerHeight, bottom: window.innerHeight, width: 0 };
-      const width = menu.offsetWidth;
-      const height = menu.offsetHeight;
-      menu.style.left = `${Math.round(Math.max(10, Math.min(window.innerWidth - width - 10, rect.left + rect.width / 2 - width / 2)))}px`;
-      const above = rect.top - height - 10;
-      menu.style.top = `${Math.round(above < 10 ? Math.min(window.innerHeight - height - 10, rect.bottom + 10) : above)}px`;
-      const onDocClick = event => {
-        if (event.target.closest('#imageToolboxMenu, #dockToolboxBtn')) return;
-        closeImageToolbox();
-        document.removeEventListener('click', onDocClick, true);
-      };
-      setTimeout(() => document.addEventListener('click', onDocClick, true), 0);
+      attachDockPopover(menu, anchor, closeImageToolbox, {centered:true, gap:10});
     }
 
 
@@ -12654,15 +14050,12 @@ return {box:null,refresh(){},dispose(){}};
       return list;
     }
     function syncVideoRatioLabels() {
-      const ratio = state.generationSettings.aspectRatio || '16:9';
-      // ★ r845：`adaptive`（Auto / 自适应）没有固定像素尺寸 —— 卡片上只写 `Auto`，
-      //   `media-dimension` 保持原值不动（`VIDEO_RATIO_DIMENSIONS` 里查不到就跳过）。
-      const ratioText = videoSpecRatioLabel(ratio);
       $$('.flow-node.model-node, .flow-node.output-node').forEach(node => {
+        const ratio=nodeAspectValue(node);
         const label = node.querySelector('.model-settings span');
-        if (label) label.textContent = ratioText;
+        if (label) label.textContent = videoSpecRatioLabel(ratio);
         const dims = node.querySelector('.media-dimension');
-        if (dims && VIDEO_RATIO_DIMENSIONS[ratio]) dims.textContent = VIDEO_RATIO_DIMENSIONS[ratio];
+        if (dims && !Number(node.dataset.mediaRatio)) dims.textContent=VIDEO_RATIO_DIMENSIONS[ratio] || 'Auto';
       });
       syncNodeAspectSizing();
       // 合并按钮的文案由 syncGenerationControls 统一负责（比例 · 分辨率 · 时长）。
@@ -12674,6 +14067,7 @@ return {box:null,refresh(){},dispose(){}};
       const current = state.generationSettings.aspectRatio || '16:9';
       const next = VIDEO_RATIOS[(VIDEO_RATIOS.indexOf(current) + 1 + VIDEO_RATIOS.length) % VIDEO_RATIOS.length];
       state.generationSettings.aspectRatio = next;
+      setSelectedCardAspect('video',next,node);
       syncVideoRatioLabels();
       scheduleSave();
       showToast(`画框比例已切换为 ${next}`, '▭');
@@ -12749,6 +14143,7 @@ return {box:null,refresh(){},dispose(){}};
       copy.classList.toggle('inline-editable', hasText);
       if (hasText) copy.title = '双击直接编辑';
       else copy.removeAttribute('title');
+      if (node.isConnected && !state.isRestoring) syncPromptSendState();
     }
     function textNodeFileName(node) {
       const raw = (nodeLabelEl(node)?.textContent || '').trim() || 'text';
@@ -14539,7 +15934,7 @@ return {box:null,refresh(){},dispose(){}};
           <div class="model-pset__row">${IMAGE_COUNTS.map(value => `<div class="model-pset__btn${value === count ? ' is-active' : ''}" data-image-count="${value}" role="button" tabindex="0">${value}张</div>`).join('')}</div></div>`;
       document.body.appendChild(holder);
       addImageUpstreamControls(holder,anchor);
-      positionImageSettingsPopover(holder, anchor);
+      attachDockPopover(holder, anchor, () => holder.remove(), {gap:10});
       holder.addEventListener('click', event => {
         const qualityBtn = event.target.closest('[data-image-quality]');
         if (qualityBtn) {
@@ -14564,6 +15959,7 @@ return {box:null,refresh(){},dispose(){}};
         const aspectCard = event.target.closest('[data-aspect]');
         if (aspectCard) {
           state.imageGenerationSettings.aspect = aspectCard.dataset.aspect;
+          setSelectedCardAspect('image', aspectCard.dataset.aspect);
           // ★★★ 比例一改，分辨率必须跟着重算 —— 出图只发 resolution，不重算就会出现
           //   「选了 16:9、实际发 1024x1024」拿到正方形图（2026-09-24 用户报的坑）。
           state.imageGenerationSettings.resolution = aspectToResolution(
@@ -14585,52 +15981,102 @@ return {box:null,refresh(){},dispose(){}};
           scheduleSave();
         }
       });
-      // 点击其他区域关闭；弹层已被 toggle 移除时监听器自我清理。
-      setTimeout(() => {
-        const onDocClick = event2 => {
-          if (!document.contains(holder)) { document.removeEventListener('click', onDocClick); return; }
-          if (!event2.target.closest('.image-settings-popover') && !event2.target.closest('#imageAspectSelectBtn')) {
-            holder.remove();
-            document.removeEventListener('click', onDocClick);
-          }
-        };
-        document.addEventListener('click', onDocClick);
-      }, 0);
     }
-    // ★★★ 浮层定位统一入口：先试「贴锚点上方」，放不下再试「贴锚点下方」，
-    //   两边都放不下就夹到视口内（宁可压住锚点，也不能整块跑到屏幕外）。
-    //   ★ 踩过的坑：底栏 `#promptDock` 按「节点底边 + 14」定位、**没有夹取**，
-    //     选中靠下的节点时底栏自身就会溢出视口底部；锚点在 y=1034 时，
-    //     旧逻辑算出的 `above = rect.top - h - 10 = 766` 会让浮层一起被裁掉（实测溢出 125px）。
     function clampPanelTop(top, height) {
-      const maxTop = Math.max(10, window.innerHeight - height - 10);
-      return Math.max(10, Math.min(maxTop, top));
+      return Math.max(10, Math.min(window.innerHeight - height - 10, top));
     }
-    function placeFloatingPanel(holder, anchor, fallbackWidth, fallbackHeight) {
-      const rect = anchor.getBoundingClientRect();
-      const width = holder.offsetWidth || fallbackWidth;
-      const height = holder.offsetHeight || fallbackHeight;
-      holder.style.left = `${Math.max(10, Math.min(window.innerWidth - width - 10, rect.left))}px`;
-      const above = rect.top - height - 10;
-      const below = rect.bottom + 10;
-      let top;
-      if (above >= 10) top = above;
-      else if (below + height <= window.innerHeight - 10) top = below;
-      else top = above;
-      holder.style.top = `${clampPanelTop(top, height)}px`;
+
+    function closeDockPopover() {
+      if (!dockPopover) return;
+      const {panel, anchor, close, events, frame} = dockPopover;
+      dockPopover = null;
+      events.abort();
+      cancelAnimationFrame(frame);
+      anchor.setAttribute('aria-expanded', 'false');
+      panel.style.removeProperty('max-height');
+      if (panel.isConnected && !panel.hidden) close();
     }
-    // 弹层贴在摘要按钮上方：左右不越界，高度不够时向下展开。
-    function positionImageSettingsPopover(holder, anchor) {
-      placeFloatingPanel(holder, anchor, 480, 540);
-    }
-    // 兼容旧调用点（保留函数体形式，避免遗漏引用）。
-    function positionImageSettingsPopoverLegacy(holder, anchor) {
-      const rect = anchor.getBoundingClientRect();
-      const width = holder.offsetWidth || 480;
-      const height = holder.offsetHeight || 540;
-      holder.style.left = `${Math.max(10, Math.min(window.innerWidth - width - 10, rect.left))}px`;
-      const above = rect.top - height - 10;
-      holder.style.top = `${above >= 10 ? above : Math.min(window.innerHeight - height - 10, rect.bottom + 10)}px`;
+
+    // Dock controls are outside the scaled canvas. Follow their screen coordinates,
+    // including intermediate animation frames, only while a menu is open.
+    function attachDockPopover(panel, anchor, close, {preferBelow = false, centered = false, gap = 8, avoidDock = false} = {}) {
+      const dock = anchor.closest?.('#promptDock, #relightEditor');
+      const session = {panel, anchor, close, node: singleSelectedNode(), frame: 0, events: new AbortController()};
+      let lastGeometry = '';
+      function position() {
+        const rect = anchor.getBoundingClientRect();
+        if (dock && (!panel.isConnected || panel.hidden || !rect.width || !rect.height ||
+            !session.node?.classList.contains('selected') || dock.hidden || (dock.id === 'promptDock' && !dock.classList.contains('is-open')))) {
+          closeDockPopover();
+          return;
+        }
+        const dockRect = avoidDock ? dock?.getBoundingClientRect() : null;
+        const topEdge = dockRect && dockRect.top - gap - 10 >= 160 ? Math.min(rect.top, dockRect.top) : rect.top;
+        const geometry = [rect.left, rect.top, rect.width, rect.height, topEdge, panel.offsetWidth, panel.offsetHeight,
+          panel.scrollHeight, innerWidth, innerHeight].join(',');
+        if (geometry !== lastGeometry) {
+          lastGeometry = geometry;
+          // Measure with the component's own CSS height limit before fitting to the available side.
+          panel.style.removeProperty('max-height');
+          const height = panel.offsetHeight;
+          const above = topEdge - gap - 10, below = innerHeight - rect.bottom - gap - 10;
+          const openBelow = preferBelow ? (below >= height || (above < height && below > above))
+            : (above < height && (below >= height || below > above));
+          const room = Math.max(1, Math.floor(openBelow ? below : above));
+          if (anchor instanceof Element && height > room) panel.style.maxHeight = room + 'px';
+          const width = panel.offsetWidth;
+          const left = centered ? rect.left + (rect.width - width) / 2 : rect.left;
+          panel.style.left = Math.max(10, Math.min(innerWidth - width - 10, left)) + 'px';
+          panel.style.top = clampPanelTop(openBelow ? rect.bottom + gap : topEdge - panel.offsetHeight - gap, panel.offsetHeight) + 'px';
+        }
+      }
+      function follow() {
+        position();
+        if (dockPopover === session) session.frame = requestAnimationFrame(follow);
+      }
+      if (dock) {
+        closeDockPopover();
+        session.position = position;
+        dockPopover = session;
+        anchor.setAttribute('aria-expanded', 'true');
+        const capture = {capture: true, signal: session.events.signal};
+        let press = null;
+        document.addEventListener('pointerdown', event => { press = {x:event.clientX, y:event.clientY}; }, capture);
+        document.addEventListener('click', event => {
+          if (!panel.isConnected || panel.hidden) { closeDockPopover(); return; }
+          if (panel.contains(event.target)) return;
+          if (anchor.contains(event.target) && anchor.matches('button')) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          } else if (event.detail && press && Math.hypot(event.clientX - press.x, event.clientY - press.y) >= 3) {
+            return; // Releasing a node drag or canvas pan is not an outside click.
+          }
+          closeDockPopover();
+        }, capture);
+        document.addEventListener('keydown', event => {
+          if (event.isComposing) return;
+          if (panel.matches('[role="listbox"]') && (panel.contains(event.target) || anchor.contains(event.target)) &&
+              ['ArrowDown','ArrowUp','Home','End'].includes(event.key)) {
+            const options = Array.from(panel.querySelectorAll('button[role="option"]:enabled'));
+            if (!options.length) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            const i = options.indexOf(document.activeElement);
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 :
+              i < 0 ? Math.max(0, options.findIndex(item => item.getAttribute('aria-selected') === 'true')) :
+              (i + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
+            options[next].focus();
+            return;
+          }
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          closeDockPopover();
+          anchor.focus({preventScroll:true});
+        }, capture);
+      }
+      if (dock) follow();
+      else position();
     }
     // 图片节点的规格标签（卡片右上角那个「2559 × 1439」）：
     //   · 还没出图 → 显示**当前设置的目标尺寸**（跟着比例/清晰度走）；
@@ -14645,12 +16091,11 @@ return {box:null,refresh(){},dispose(){}};
     // 历史数据里图片节点存过这个硬编码占位值，它**不是任何真实尺寸**，一律当"未知"处理。
     const LEGACY_IMAGE_DIMENSION_PLACEHOLDER = '2559 × 1439';
     function syncImageDimensionLabels() {
-      const target = imageTargetDimensionLabel(state.imageGenerationSettings);
       $$('.flow-node.image-node').forEach(node => {
         const dimEl = node.querySelector('.media-dimension');
         if (!dimEl) return;
         const legacy = dimEl.textContent.trim() === LEGACY_IMAGE_DIMENSION_PLACEHOLDER;
-        if (!nodeHasUsableImage(node)) { dimEl.textContent = target; return; }
+        if (!nodeHasUsableImage(node)) { dimEl.textContent = imageTargetDimensionLabel({...state.imageGenerationSettings,aspect:nodeAspectValue(node)}); return; }
         // 有图但拿不到可加载的图源（只剩 previewAsset 那种）→ 保留已存的真实尺寸；
         // 若存的是历史占位假值，就写成「—」（未知），别继续骗人。
         const handles = nodeImageHandles(node);
@@ -14680,7 +16125,7 @@ return {box:null,refresh(){},dispose(){}};
         // 节点级覆盖优先（如「720全景图」节点自带 21:9 / 2K），否则跟随画布全局图片设置。
         const selected = $('.flow-node.selected');
         const nodeOverride = selected?.dataset.node === 'image' ? selected : null;
-        const aspect = nodeOverride?.dataset.aspectRatio || settings.aspect || '16:9';
+        const aspect = nodeOverride?.dataset.frameAspect || nodeOverride?.dataset.aspectRatio || settings.aspect || '1:1';
         const tier = nodeOverride?.dataset.resolution || imageResTier(settings.resolution);
 
 
@@ -14742,6 +16187,7 @@ return {box:null,refresh(){},dispose(){}};
     const RETIRED_NODE_TYPES = new Set(['charview', 'animation', 'storyboard', 'markdown', 'panorama']);
 
     function makeNode(type, options = {}) {
+      if (type === 'sequence') return sequenceNodes.create(options);
       if (type === 'element-replace') return makeElementReplaceNode(options);
       if (type === 'shot-breakdown') return window.CanvasShotBreakdown.create(shotBreakdownHost(), options);
       if (['prompt', 'image', 'audio', 'model', 'output', 'sourcefile', 'director', 'script'].includes(type)) return makeMediaNode(type, options);
@@ -15146,6 +16592,20 @@ return {box:null,refresh(){},dispose(){}};
         preview.removeAttribute('role');
         preview.removeAttribute('tabindex');
         preview.title = '';
+        if (!preview.querySelector('.image-history-trigger')) {
+          const history = document.createElement('button');
+          history.type = 'button';
+          history.className = 'image-history-trigger';
+          history.title = '节点历史';
+          history.setAttribute('aria-label', '节点历史');
+          history.setAttribute('aria-haspopup', 'dialog');
+          history.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6m3-3v5l3 2"/></svg>';
+          history.addEventListener('click', event => {
+            event.stopPropagation();
+            void openImageHistory(node);
+          });
+          preview.append(history);
+        }
       }
       if (preview.querySelector('.media-replace-trigger')) return;
       const replace = document.createElement('button');
@@ -15576,37 +17036,35 @@ return {box:null,refresh(){},dispose(){}};
 
     function nodeAspectValue(node) {
       const type = node?.dataset?.node;
-      if (type === 'image') return node.dataset.aspectRatio || state.imageGenerationSettings?.aspect || '16:9';
-      if (type === 'model' || type === 'output') return state.generationSettings?.aspectRatio || '16:9';
+      if (type === 'image') return node.dataset.frameAspect || node.dataset.aspectRatio || '1:1';
+      if (type === 'model' || type === 'output') return node.dataset.frameAspect || 'adaptive';
       return '';
     }
-    // 卡片尺寸：有实际媒体内容时按「媒体真实长宽比」自适应（不留大边），
-    // 没有内容时才跟随画布设置的比例。
-    function applyNodeAspectSizing(node) {
-      const mediaRatio = Number(node?.dataset?.mediaRatio) || 0;   // 媒体 高/宽
-      let ratio = mediaRatio > 0 ? 1 / mediaRatio : 0;
-      if (!ratio) {
-        const aspect = nodeAspectValue(node);
-        if (!aspect) return;
-        ratio = aspectRatioValue(aspect) || 16 / 9;
-      }
-      // dataset.nodeScale：节点级整体缩放（角色参考卡片用，默认 374 基准偏大）。
-      const scale = Number(node?.dataset?.nodeScale) || 1;
-      node.style.setProperty('--cf-node-w', String(Math.max(1, ratio) * scale));
-      node.style.setProperty('--cf-node-h', String(Math.max(1, 1 / ratio) * scale));
-      fillMediaPreview(node);
+    const cardAspectTimers = new WeakMap();
+    function setSelectedCardAspect(kind, value, node=singleSelectedNode()) {
+      if (!node?.matches(kind==='image'?'.image-node':'.model-node,.output-node')) return;
+      node.dataset.frameAspect=value;
+      node.classList.add('resizing-aspect');
+      applyNodeAspectSizing(node);
+      clearTimeout(cardAspectTimers.get(node));
+      cardAspectTimers.set(node, setTimeout(() => {
+        node.classList.remove('resizing-aspect');
+        cardAspectTimers.delete(node);
+      }, 350));
     }
-    // 预览区填满卡片剩余高度：默认 150–320 的夹取会在竖构图卡片上留出大片空白。
-    function fillMediaPreview(node) {
-      if (!node?.dataset?.mediaRatio) return;
-      const preview = node.querySelector('.media-preview');
-      if (!preview) return;
-      const chrome = (node.querySelector('.media-node-head')?.offsetHeight || 0)
-        + (node.querySelector('.media-copy')?.offsetHeight || 0)
-        + (node.querySelector('.media-model-meta')?.offsetHeight || 0)
-        + (node.querySelector('.node-foot')?.offsetHeight || 0) + 20;
-      preview.style.height = `${Math.round(Math.max(120, node.offsetHeight - chrome))}px`;
-      preview.style.backgroundSize = 'contain';
+
+    function applyNodeAspectSizing(node) {
+      const aspect=nodeAspectValue(node);
+      if (!aspect) return;
+      const mediaRatio=Number(node.dataset.mediaRatio);
+      const chosen=node.dataset.frameAspect && aspectRatioValue(aspect);
+      const native=!chosen && mediaRatio>0;
+      const ratio=chosen || (native?1/mediaRatio:aspectRatioValue(aspect)) || 1;
+      // Earlier manually scaled and arranged cards used a 374-unit short side.
+      const shortSide=Number(node.dataset.nodeScale)>0 ? 374*Number(node.dataset.nodeScale) : 350;
+      const limit=native?16:3;
+      node.style.setProperty('--cf-card-width',Math.round(shortSide*Math.min(limit,Math.max(1,ratio)))+'px');
+      node.style.setProperty('--cf-card-height',Math.round(shortSide*Math.min(limit,Math.max(1,1/ratio)))+'px');
     }
     function syncNodeAspectSizing() {
       $$('.flow-node.image-node, .flow-node.model-node, .flow-node.output-node').forEach(applyNodeAspectSizing);
@@ -15662,9 +17120,10 @@ return {box:null,refresh(){},dispose(){}};
         const inlineText = event.target.closest('.inline-editable');
         // 右键落在可编辑文本上：交给 contextmenu 那条路（它自己会选中 + 弹菜单），这里不起拖拽。
         if (inlineText && event.button !== 0) return;
-        // [data-media-action] 的非按钮交互区（源文件登记区、参考图移除等）也必须豁免：
-    // 否则节点拖拽启动 pointer capture，click 会被重定向到卡片本身，交互区永远收不到点击。
-    if (event.target.closest('button, .port, .editing, textarea, input, select, [contenteditable="plaintext-only"], [contenteditable="true"], [data-media-action]')) return;
+        // [data-media-action] 的交互区通常要保留原生点击行为。源文件登记区是一个例外
+        // 它需要同时支持单击选文件和按住移动拖动节点，因此像可编辑文本一样延迟捕获指针。
+        const sourcefileDrop = event.target.closest('.sourcefile-drop[data-media-action="sourcefile-pick"]');
+        if (event.target.closest('button, .port, .editing, textarea, input, select, [contenteditable="plaintext-only"], [contenteditable="true"], [data-media-action]') && !sourcefileDrop) return;
         // 可编辑文本上的 pointerdown **不** stopPropagation：保持原来的冒泡路径
         // （外层还有靠它关菜单 / 收浮层的 document 级监听）。
         if (!inlineText) event.stopPropagation();
@@ -15683,9 +17142,9 @@ return {box:null,refresh(){},dispose(){}};
         // movement below, otherwise plain clicks pollute history and wipe the redo entry.
         state.drag = { type: 'node', node, startX: event.clientX, startY: event.clientY, left: parseFloat(node.style.left) || 0, top: parseFloat(node.style.top) || 0, moved: false, group,
           // ★ 可编辑文本上按下 → 延迟捕获（见上）；其它位置与以前完全一致，按下即捕获。
-          deferCapture: inlineText ? event.pointerId : null, finish: finishNodeDrag };
+          deferCapture: (inlineText || sourcefileDrop) ? event.pointerId : null, finish: finishNodeDrag };
         // 合成事件/无效 pointerId 下捕获会抛错，失败只影响拖出卡片的跟手性。
-        if (!inlineText) { try { node.setPointerCapture?.(event.pointerId); } catch { /* ignore */ } }
+        if (!inlineText && !sourcefileDrop) { try { node.setPointerCapture?.(event.pointerId); } catch { /* ignore */ } }
       });
       node.addEventListener('pointermove', event => {
         if (!state.drag || state.drag.node !== node) return;
@@ -15710,11 +17169,36 @@ return {box:null,refresh(){},dispose(){}};
         state.drag.pointerX = event.clientX;
         state.drag.pointerY = event.clientY;
         applyNodeDragPosition(state.drag);
+        if (!state.drag.group) sequenceNodes.pointTo(node, event.clientX, event.clientY);
         startAutoPan();
       });
       // ★ 用**函数声明**（会提升）：pointerdown 里要把收尾函数挂到 `state.drag.finish` 上，
       //   供下面那条 document 级兜底使用 —— 那一刻还没执行到本行，只有函数声明能被引用。
-      function finishNodeDrag() { stopAutoPan(); if (state.drag?.node === node) { state.drag = null; window.CanvasFlowSettings?.clearGuides?.(); scheduleSave(); syncNodeOverlays(); } }
+      function finishNodeDrag(event) {
+        stopAutoPan();
+        const drag = state.drag;
+        if (drag?.node !== node) return;
+        state.drag = null;
+        const target = drag.moved && !drag.group && event?.type === 'pointerup' && event.button === 0
+          ? sequenceNodes.pointTo(node, event.clientX, event.clientY, false) : null;
+        sequenceNodes.resetDrag();
+        if (target) {
+          linkingSequenceDrop = true;
+          let linked;
+          try { linked = window.CanvasFlowConnections.connect(node.querySelector('.port-right'), target.querySelector('.port-left')); }
+          finally { linkingSequenceDrop = false; }
+          if (linked) {
+            node.style.left = drag.left + 'px';
+            node.style.top = drag.top + 'px';
+            if (node.dataset.groupId) renderGroups();
+            selectNode(target);
+            window.CanvasFlowConnections.draw();
+          }
+        }
+        window.CanvasFlowSettings?.clearGuides?.();
+        scheduleSave();
+        syncNodeOverlays();
+      }
       node.addEventListener('pointerup', finishNodeDrag); node.addEventListener('pointercancel', finishNodeDrag);
     }
 
@@ -15815,6 +17299,7 @@ return {box:null,refresh(){},dispose(){}};
     function appendNode(type, options = {}) {
       const node = makeNode(type, options);
       if (!node) return null;
+      if (filmTargetType(node) && options.filmGuideClosed !== false) node.dataset.filmGuideClosed = '1';
       stage.appendChild(node); bindNode(node);
       // 新卡片默认落在最上层，否则一旦有节点被手动置顶过，新加的卡片就会凭空被压住。
       // 载入项目时 applyGraph 会在末尾按保存的 layer 再覆盖一次。
@@ -15890,9 +17375,10 @@ return {box:null,refresh(){},dispose(){}};
       else delete node.dataset.mediaPrompt;
       if (item.mediaPrompt === null) node.dataset.mediaPromptAbsent = '1';
       else delete node.dataset.mediaPromptAbsent;
-      const mentions = typeof item.mediaPrompt === 'string' && Array.isArray(item.mediaPromptMentions)
+      const mentionDraft = node.dataset.node === 'script' ? item.scriptTheme : item.mediaPrompt;
+      const mentions = typeof mentionDraft === 'string' && Array.isArray(item.mediaPromptMentions)
         ? item.mediaPromptMentions.filter(ref => typeof ref?.nodeId === 'string' && Number.isInteger(ref.start)
-          && Number.isInteger(ref.end) && ref.start >= 0 && ref.start < ref.end && ref.end <= item.mediaPrompt.length)
+          && Number.isInteger(ref.end) && ref.start >= 0 && ref.start < ref.end && ref.end <= mentionDraft.length)
         : [];
       if (mentions.length) node.dataset.mediaPromptMentions = JSON.stringify(mentions);
       else delete node.dataset.mediaPromptMentions;
@@ -15907,6 +17393,9 @@ return {box:null,refresh(){},dispose(){}};
       else delete node.dataset.nodeScale;
       if (item.mediaRatio) node.dataset.mediaRatio = String(item.mediaRatio);
       else delete node.dataset.mediaRatio;
+      if (item.frameAspect==='adaptive'||aspectRatioValue(item.frameAspect)) node.dataset.frameAspect=item.frameAspect;
+      else delete node.dataset.frameAspect;
+      applyNodeAspectSizing(node);
       // 资产评级（1–5 星，0 = 未评级）：资产管理面板按此筛选，随项目持久化。
       const rating = Math.min(5, Math.max(0, Number(item.rating) || 0));
       if (rating > 0) node.dataset.rating = String(rating);
@@ -15915,6 +17404,7 @@ return {box:null,refresh(){},dispose(){}};
       if (item.presetScene) node.dataset.presetScene = item.presetScene;
       else delete node.dataset.presetScene;
       if (item.presetEntry) node.dataset.presetEntry = item.presetEntry;
+      else delete node.dataset.presetEntry;
       // 预设指定的标题（预设胶囊的标题来源，见 `presetDockChipInfo`）。
       if (item.presetTitle) node.dataset.presetTitle = item.presetTitle;
       else delete node.dataset.presetTitle;
@@ -15929,8 +17419,16 @@ return {box:null,refresh(){},dispose(){}};
       else delete node.dataset.scriptStyle;
       if (item.autoLink) node.dataset.autoLink = item.autoLink;
       else delete node.dataset.autoLink;
+      for (const key of ['outpaintDraft','outpaintHistory']) {
+        if (item[key] && node.dataset.node==='image') node.dataset[key]=JSON.stringify(item[key]);
+        else delete node.dataset[key];
+      }
+      delete node.dataset.imageHistory;
       if (item.imageHistory) {
-        try { node.dataset.imageHistory = JSON.stringify(Array.isArray(item.imageHistory) ? item.imageHistory : JSON.parse(item.imageHistory)); } catch { /* 忽略坏数据 */ }
+        try {
+          const ids = Array.isArray(item.imageHistory) ? item.imageHistory : JSON.parse(item.imageHistory);
+          if (Array.isArray(ids) && ids.length) node.dataset.imageHistory = JSON.stringify(ids.slice(-8));
+        } catch { /* Ignore malformed history from older projects. */ }
       }
       if (node.dataset.node === 'image') {
 
@@ -15947,15 +17445,23 @@ return {box:null,refresh(){},dispose(){}};
         applyNodeAspectSizing(node);
       }
       if (item.sourceDirectorId) node.dataset.sourceDirectorId = item.sourceDirectorId;
+      if (item.directorContinueFromNodeKey) node.dataset.directorContinueFromNodeKey=item.directorContinueFromNodeKey;
       if (item.previewMedia && node.dataset.node === 'output') node.dataset.previewMedia = item.previewMedia;
       if (node.dataset.node === 'director') {
+        if(item.directorComposer)node.dataset.directorComposer=JSON.stringify(cleanDirectorComposer(item.directorComposer));
+        else delete node.dataset.directorComposer;
         if (item.directorProject) {
           try {
             const proj = typeof item.directorProject === 'string' ? JSON.parse(item.directorProject) : item.directorProject;
             if (proj && typeof proj === 'object') node.dataset.directorProject = JSON.stringify(proj);
           } catch { /* 忽略坏数据 */ }
-        }
+        }else delete node.dataset.directorProject;
         if (item.previewMedia) setDirectorNodePreview(node, item.previewMedia);
+        else{
+          node.querySelector('.director-node-preview')?.remove();
+          node.querySelector('.director-node-stage')?.classList.remove('has-preview');
+          delete node.dataset.previewMedia;
+        }
         return;
       }
       if (node.dataset.node === 'sourcefile') {
@@ -16009,16 +17515,25 @@ return {box:null,refresh(){},dispose(){}};
       if (Number.isFinite(item.trimStart) && Number.isFinite(item.trimEnd) && item.trimEnd > item.trimStart && item.trimStart >= 0) {
         node.dataset.trimStart = String(item.trimStart);
         node.dataset.trimEnd = String(item.trimEnd);
+      } else {
+        delete node.dataset.trimStart;
+        delete node.dataset.trimEnd;
       }
       if (item.videoTool === 'depth') markDepthOutput(node, item.depthProviderName);
       if (node.dataset.node === 'output') {
+        if (item.dubbingJobId && item.dubbingLanguage) {
+          markDubbedOutput(node, item.dubbingJobId, item.dubbingLanguage);
+        } else {
+          delete node.dataset.dubbingJobId;
+          delete node.dataset.dubbingLanguage;
+        }
         const status = item.jobStatus || ((item.generated || item.videoUrl) ? 'completed' : '');
         if (item.jobId) node.dataset.jobId = item.jobId;
         if (status) node.dataset.jobStatus = status;
         if (item.jobError) node.dataset.jobError = item.jobError;
         if (status === 'completed') {
           node.dataset.generated = 'true';
-          if (item.videoUrl) setOutputVideoPreview(node, item.videoUrl, item.previewMedia || '');
+          if (item.videoUrl) setOutputVideoPreview(node, item.videoUrl, item.previewMedia || '', true);
           preview?.classList.add('generated');
           const stateText = node.querySelector('.output-state');
           if (stateText) stateText.textContent = item.videoUrl ? '生成完成 · 右键菜单可放大播放' : '成片尚未取回 · 打开预览可重试';
@@ -16034,14 +17549,16 @@ return {box:null,refresh(){},dispose(){}};
           const pill = node.querySelector('.status-pill');
           if (pill) { pill.textContent = '生成失败'; pill.className = 'status-pill error'; }
           const time = node.querySelector('.node-time');
-          if (time) time.textContent = '可右键重试';
+          if (time) time.textContent = item.dubbingJobId ? '可从来源视频重新翻配' : '可右键重试';
+        } else if (item.dubbingJobId && ['queued', 'running'].includes(status)) {
+          renderJobProgress(node, {status});
         }
       }
       // 模型卡即生成卡：刷新后把成片/失败状态还原到模型卡的预览区。
       if (node.dataset.node === 'model' && (item.videoUrl || ['failed', 'completed'].includes(item.jobStatus))) {
         if (item.jobId) node.dataset.jobId = item.jobId;
         node.dataset.jobStatus = item.jobStatus || 'completed';
-        if (item.videoUrl) setModelNodeVideo(node, item.videoUrl);
+        if (item.videoUrl) setModelNodeVideo(node, item.videoUrl, true);
         else if (item.jobStatus === 'completed') {
           node.dataset.generated = 'true';
           node.querySelector('.media-preview')?.classList.add('generated');
@@ -16087,8 +17604,10 @@ return {box:null,refresh(){},dispose(){}};
       state.roleSnapshots = new Map();
       restoreRoleSnapshots(project.roleSnapshots);
       for (const item of project.nodes || []) restoreRoleSnapshots(item?.roleSnapshots);
-      if (!Array.isArray(project.nodes) || !project.nodes.length) return;
+      if (!Array.isArray(project.nodes)) return;
+      // An empty snapshot is valid: undoing the very first node must clear the canvas too.
       state.isRestoring = true;
+      if (!project.nodes.length) clearNodeSelection();
       // Reuse the element that already represents this node id. Rebuilding every node from its type
       // preset would throw away the hand-authored markup of the starter canvas and any edited text.
       const existing = new Map($$('.flow-node').map(node => [node.dataset.nodeId, node]));
@@ -16103,7 +17622,7 @@ return {box:null,refresh(){},dispose(){}};
         // 旧样式输出卡（无模型信息行）升级为模型卡样式，保持项目里所有视频生成卡统一。
         const needsOutputRestyle = current && item.type === 'output' && !current.querySelector('.media-model-meta');
         if (needsOutputRestyle) {
-          const rebuilt = appendNode('output', { id: current.dataset.nodeId, left: Number(item.left) || parseFloat(current.style.left) || 0, top: Number(item.top) || parseFloat(current.style.top) || 0, title: item.title });
+          const rebuilt = appendNode('output', { id: current.dataset.nodeId, left: Number(item.left) || parseFloat(current.style.left) || 0, top: Number(item.top) || parseFloat(current.style.top) || 0, title: item.title, filmGuideClosed:item.filmGuideClosed === true });
           if (rebuilt) {
             bindNode(rebuilt);
             applyNodeContent(rebuilt, item);
@@ -16134,7 +17653,8 @@ return {box:null,refresh(){},dispose(){}};
           keep.add(item.id);
           return;
         }
-        const created = appendNode(item.type, item);
+        // Existing snapshots omit filmGuideClosed when the row was expanded.
+        const created = appendNode(item.type, {...item, filmGuideClosed:item.filmGuideClosed === true});
         if (created) {
           if (item.trackId) applyAudioTrack(created, item.trackId);
           applyNodeVisualState(created, item);
@@ -16159,6 +17679,9 @@ return {box:null,refresh(){},dispose(){}};
       state.isRestoring = false;
       // 节点 DOM 这时已经是最终集合（被丢弃的旧类型节点已 remove），可以按保存的 layer 还原层级了。
       applySavedNodeLayers(project.nodes);
+      if (!isStandaloneFile() && !state.projectLoadPending && project.nodes.some(item => item.dubbingJobId)) {
+        resumeVideoDubbing(generationContext(null));
+      }
       window.CanvasFlowFilmGuide?.sync();
       // 把历史遗留的「源节点 · 类型」拼接标题还原成该类型的固定名称。
       if (normalizeLegacyNodeTitles()) scheduleSave();
@@ -16331,6 +17854,63 @@ return {box:null,refresh(){},dispose(){}};
         node.classList.add('node-landed');
         setTimeout(() => node.classList.remove('node-landed'), 760);
       });
+    }
+
+    function clearAgentTextReveal(target) {
+      const reveal = target?.__canvasAgentTextReveal;
+      if (!reveal) return;
+      clearTimeout(reveal.timer);
+      target.removeEventListener('pointerdown', reveal.finish);
+      target.removeEventListener('keydown', reveal.finish);
+      // 展示阶段会把纯文本临时拆成逐字 span；结束或被用户打断时还原成普通文本。
+      if (target.querySelector('.agent-text-glyph')) target.textContent = target.textContent;
+      target.classList.remove('canvas-agent-text-reveal');
+      delete target.dataset.agentGlyphCount;
+      if (!reveal.node.__canvasAgentPromptReveal && !reveal.node.querySelector('.canvas-agent-text-reveal')) {
+        reveal.node.classList.remove('canvas-agent-writing');
+      }
+      delete target.__canvasAgentTextReveal;
+    }
+
+    // Keep the prompt selectable while each grapheme pops into place in sequence.
+    function agentRevealNodeText(node, text, target = node?.querySelector('.node-copy'), delay = 0) {
+      if (!target) return;
+      clearAgentTextReveal(target);
+      const value = typeof text === 'string' ? text : '';
+      if (!value || target.textContent !== value || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+      const Segmenter = window.Intl?.Segmenter;
+      const graphemes = Segmenter
+        ? Array.from(new Segmenter(undefined, {granularity:'grapheme'}).segment(value), item => item.segment)
+        : Array.from(value);
+      // 短提示词也要看得出逐字弹出；长文本则把总展开时间控制在约 4.8 秒。
+      const staggerMs = Math.min(52, Math.max(18, 4800 / Math.max(1, graphemes.length - 1)));
+      const fragment = document.createDocumentFragment();
+      graphemes.forEach((grapheme, index) => {
+        if (/^\s+$/u.test(grapheme)) {
+          fragment.append(document.createTextNode(grapheme));
+          return;
+        }
+        const glyph = document.createElement('span');
+        glyph.className = 'agent-text-glyph';
+        glyph.style.setProperty('--agent-text-delay', `${delay + Math.round(index * staggerMs)}ms`);
+        glyph.textContent = grapheme;
+        fragment.append(glyph);
+      });
+      target.replaceChildren(fragment);
+      target.dataset.agentGlyphCount = String(graphemes.length);
+      const reveal = {
+        node,
+        finish: () => clearAgentTextReveal(target),
+        timer: 0,
+      };
+      target.__canvasAgentTextReveal = reveal;
+      target.classList.remove('canvas-agent-text-reveal');
+      void target.offsetWidth;
+      target.classList.add('canvas-agent-text-reveal');
+      node.classList.add('canvas-agent-writing');
+      target.addEventListener('pointerdown', reveal.finish, { once: true });
+      target.addEventListener('keydown', reveal.finish, { once: true });
+      reveal.timer = setTimeout(reveal.finish, delay + 540 + Math.round(Math.max(0, graphemes.length - 1) * staggerMs));
     }
 
     // 一组卡片（角色库 4 张参考图 / 宫格切分…）整体装进视口时的「舒适占比」。
@@ -16553,7 +18133,7 @@ return {box:null,refresh(){},dispose(){}};
     }
 
 
-const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '音频节点', model: '视频节点', output: '视频节点', sourcefile: '源文件', director: '3D导演台', script: '脚本节点', 'element-replace':'元素替换' };
+const nodeTypeNames = { sequence: '序列', prompt: '文本节点', image: '图片节点', audio: '音频节点', model: '视频节点', output: '视频节点', sourcefile: '源文件', director: '3D导演台', script: '脚本节点', 'element-replace':'元素替换' };
 
     function nodeLabelEl(node) {
       return node.querySelector('.node-title') || node.querySelector('.model-name strong') || node.querySelector('.output-meta span');
@@ -16579,30 +18159,40 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
     function groupMembers(groupId) {
       return $$('.flow-node', stage).filter(node => node.dataset.groupId === groupId);
     }
+    function groupMemberBounds(members) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const node of members) {
+        const left = parseFloat(node.style.left) || 0;
+        const top = parseFloat(node.style.top) || 0;
+        const titleOffset = node.querySelector(':scope > .media-node-head')?.offsetTop || 0;
+        minX = Math.min(minX, left);
+        minY = Math.min(minY, top + Math.min(0, titleOffset));
+        maxX = Math.max(maxX, left + (node.offsetWidth || 300));
+        maxY = Math.max(maxY, top + (node.offsetHeight || 160));
+      }
+      return {minX, minY, maxX, maxY};
+    }
+    function positionGroupFrame(frame, {minX, minY, maxX, maxY}) {
+      const pad = 14;
+      const header = frame.matches('.is-generator:not(.collapsed)') ? 0 : 30;
+      frame.style.left = `${minX - pad}px`;
+      frame.style.top = `${minY - pad - header}px`;
+      frame.style.width = `${maxX - minX + pad * 2}px`;
+      frame.style.height = `${maxY - minY + pad * 2 + header}px`;
+    }
     function renderGroups() {
       // 移除全部旧框后按分组重建；框永远垫在节点下方。
       $$('.group-frame', stage).forEach(frame => frame.remove());
       for (const group of state.groups || []) {
         const members = groupMembers(group.id);
         if (!members.length) continue;
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        if (group.collapsed && Number.isFinite(group.x)) {
-          minX = group.x; minY = group.y; maxX = group.x + (group.w || 220); maxY = group.y + (group.h || 46);
-        } else {
-          for (const node of members) {
-            const left = parseFloat(node.style.left) || 0;
-            const top = parseFloat(node.style.top) || 0;
-            minX = Math.min(minX, left); minY = Math.min(minY, top);
-            maxX = Math.max(maxX, left + (node.offsetWidth || 300));
-            maxY = Math.max(maxY, top + (node.offsetHeight || 160));
-          }
-        }
-        const pad = 14;
+        const bounds = group.collapsed && Number.isFinite(group.x)
+          ? {minX:group.x, minY:group.y, maxX:group.x + (group.w || 220), maxY:group.y + (group.h || 46)}
+          : groupMemberBounds(members);
         const color = group.color || GROUP_COLORS[0];
 
 
 
-        const isGenerator = group.kind === 'generator' && !group.collapsed;
         const frame = document.createElement('div');
         frame.className = `group-frame${group.collapsed ? ' collapsed' : ''}${color === '#262626' ? ' is-neutral' : ''}${state.activeGroupId === group.id ? ' is-selected' : ''}${group.kind === 'generator' ? ' is-generator' : ''}`;
         frame.dataset.groupId = group.id;
@@ -16612,10 +18202,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         frame.dataset.nodeId = group.id;
 
         frame.style.setProperty('--group-tint', color);
-        frame.style.left = `${minX - pad}px`;
-        frame.style.top = `${minY - pad - (isGenerator ? 0 : 30)}px`;
-        frame.style.width = `${maxX - minX + pad * 2}px`;
-        frame.style.height = `${maxY - minY + pad * 2 + (isGenerator ? 0 : 30)}px`;
+        positionGroupFrame(frame, bounds);
         const countLabel = group.showNodeCount === false ? '' : `<span class="group-frame-count">${members.length} 节点</span>`;
         frame.innerHTML = `<span class="port port-left group-frame-port" data-port="in" title="输入端"></span><span class="port port-right group-frame-port" data-port="out" title="输出端"></span><div class="group-frame-head"><span class="group-frame-name">${escapeHtml(group.name || '分组')}</span>${countLabel}<span class="group-frame-actions"><button type="button" data-group-action="${group.collapsed ? 'expand' : 'collapse'}" title="${group.collapsed ? '展开' : '折叠'}">${group.collapsed ? '▸' : '▾'}</button><button type="button" data-group-action="ungroup" title="解组">✕</button></span></div>`;
         stage.insertBefore(frame, stage.firstChild);
@@ -16664,14 +18251,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       const members = groupMembers(groupId);
       if (!group.collapsed) {
         // 折叠前把当前包围盒记下来，展开还原位置。
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        for (const node of members) {
-          const left = parseFloat(node.style.left) || 0;
-          const top = parseFloat(node.style.top) || 0;
-          minX = Math.min(minX, left); minY = Math.min(minY, top);
-          maxX = Math.max(maxX, left + (node.offsetWidth || 300));
-          maxY = Math.max(maxY, top + (node.offsetHeight || 160));
-        }
+        const {minX, minY, maxX, maxY} = groupMemberBounds(members);
         group.x = minX - 14; group.y = minY - 44;
         group.w = maxX - minX + 28; group.h = maxY - minY + 58;
       }
@@ -16756,12 +18336,6 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         document.addEventListener('pointerup', onUp);
       });
       stage.addEventListener('dblclick', event => {
-        const directorNode = event.target.closest('.director-node');
-        if (directorNode) {
-          event.preventDefault();
-          event.stopPropagation();
-          return window.CanvasFlowDirector?.open?.(directorNode);
-        }
         const nameEl = event.target.closest('.group-frame-name');
         if (nameEl) {
           const frame = nameEl.closest('.group-frame');
@@ -16778,13 +18352,13 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         event.preventDefault();
         event.stopPropagation();
         selectNode(card);
-        zoomToNode(card);
+        if (card.dataset.node !== 'director') zoomToNode(card);
       });
 
 
 
       wrap.addEventListener('dblclick', event => {
-        if (event.target.closest('.flow-node, .canvas-toolbar, .mini-map, .canvas-legend, .asset-panel, .library-panel, #promptDock, #nodeQuickToolbar, #ftvTransformToolbar, #multiAngleEditor, #relightEditor, .group-frame, .ftv-palette, .marquee-box, .connection-layer')) return;
+        if (event.target.closest('.flow-node, .canvas-toolbar, .canvas-agent-dock, .canvas-agent-home, .canvas-crew-seat, .canvas-agent-mark-note, .agent-tour, .mini-map, .canvas-legend, .asset-panel, .library-panel, #promptDock, #nodeQuickToolbar, #ftvTransformToolbar, #multiAngleEditor, #relightEditor, .group-frame, .ftv-palette, .marquee-box, .connection-layer')) return;
         event.preventDefault();
         openNodePalette(event.clientX, event.clientY);
       });
@@ -16987,6 +18561,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
             continue;
           }
           if (shot && type === 'output') {
+            if (!scriptPromptReady(shot, 'video')) { skipped += 1; continue; }
             if (!await prepareGenerationSubmission({ ...context, node })) break;
             const settings = state.generationSettings || defaultGenerationSettings();
             const result = await api('/api/generate', {
@@ -17418,10 +18993,11 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       const copyLabel = nodeLabelEl(copy);
       if (sourceLabel && copyLabel) copyLabel.textContent = `${sourceLabel.textContent.trim()} 副本`;
       if (node.dataset.generationProfile) copy.dataset.generationProfile = node.dataset.generationProfile;
-      for (const field of ['expandedGeneratorWidth', 'expandedGeneratorHeight']) {
+      for (const field of ['expandedGeneratorWidth','expandedGeneratorHeight','frameAspect','mediaRatio','nodeScale','aspectRatio','resolution']) {
         if (node.dataset[field]) copy.dataset[field] = node.dataset[field];
       }
-      if (node.dataset.filmGuideClosed) copy.dataset.filmGuideClosed = '1';
+      applyNodeAspectSizing(copy);
+      if (!node.dataset.filmGuideClosed) delete copy.dataset.filmGuideClosed;
       if (node.dataset.filmCamera) copy.dataset.filmCamera = node.dataset.filmCamera;
       if (node.dataset.filmSource) {
         const source = JSON.parse(node.dataset.filmSource);
@@ -17492,6 +19068,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         renderImageResultStack(copy);
       }
       if (node.dataset.imageHistory) copy.dataset.imageHistory = node.dataset.imageHistory;
+      for (const key of ['outpaintDraft','outpaintHistory']) if (node.dataset[key]) copy.dataset[key]=node.dataset[key];
       if (node.dataset.node === 'sourcefile') {
         ['fileName', 'fileKind', 'fileSize', 'fileAsset'].forEach(key => { if (node.dataset[key]) copy.dataset[key] = node.dataset[key]; });
         applySourceFileInfo(copy);
@@ -17598,8 +19175,11 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       submenu.hidden = !open;
     }
     let navigationEpoch = 0;
+    let resetCanvasAgentComposer;
+    let showCanvasAgentEntryReflection;
     let unmountGenerationStudio;
     function setActiveNav(viewName) {
+      cancelMarquee();
       document.body.classList.toggle('agent-hub-active', viewName === 'agent-hub');
       document.body.classList.toggle('box3d-active', viewName === 'box3d');
       window.CanvasFlowBox3D?.unmount?.();
@@ -17608,6 +19188,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       unmountGenerationStudio?.();
       unmountGenerationStudio = undefined;
       navigationEpoch += 1;
+      resetCanvasAgentComposer?.();
       const inCommunity = communitySubViews.has(viewName);
       $$('.nav-item').forEach(item => item.classList.toggle('active', item.dataset.view === viewName && !inCommunity));
       // 子项同时带 data-view="community"，只按 view 匹配会把 8 个子项全部点亮，
@@ -17634,6 +19215,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       inspector.classList.remove('view-hidden');
       setHeaderContext(true);
       setActiveNav('canvas');
+      showCanvasAgentEntryReflection?.();
       loadI2tModels();
       // Returning while the stage was display:none leaves port rects at 0 until layout runs,
       // so redraw once the canvas is actually laid out to heal collapsed curves.
@@ -18085,9 +19667,10 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
 
 
 
+    let closeActivePanoramaPreview;
     function openPanoramaPreview(node, source) {
       if (!source) return showToast('先上传或生成图片，再全景预览', '◍');
-      $('.panorama-preview-backdrop')?.remove();
+      closeActivePanoramaPreview?.();
       const title = node.querySelector('.node-title')?.textContent?.trim() || '720全景图';
       const backdrop = document.createElement('div');
       backdrop.className = 'panorama-preview-backdrop';
@@ -18102,37 +19685,98 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       document.body.appendChild(backdrop);
       const stage = backdrop.querySelector('.panorama-preview-stage');
       const strip = backdrop.querySelector('.panorama-preview-strip');
-      let yaw = 0, pitch = 0, zoom = 1, bgW = 0;
-      const img = new Image();
-      const set = (selector, value) => { const el = backdrop.querySelector(selector); if (el) el.textContent = value; };
+      const hint = backdrop.querySelector('.panorama-preview-hint');
+      const reset = backdrop.querySelector('[data-pp-reset]');
+      let yaw = 0, pitch = 0, zoom = 1;
+      let renderer, texture, camera, scene, direction;
+      let viewWidth = 0, viewHeight = 0;
+      let drag = null;
+
+      const set = (selector, value) => { backdrop.querySelector(selector).textContent = value; };
       const render = () => {
-        const viewW = stage.clientWidth || window.innerWidth;
-        const viewH = stage.clientHeight || window.innerHeight;
-        const bgH = viewH * zoom;
-        bgW = img.naturalHeight ? img.naturalWidth * bgH / img.naturalHeight : viewW;
-        const maxPitch = Math.max(0, (bgH - viewH) / 2);
-        pitch = Math.max(-maxPitch, Math.min(maxPitch, pitch));
-        strip.style.backgroundSize = `${Math.round(bgW)}px ${Math.round(bgH)}px`;
-        strip.style.backgroundPosition = `${Math.round(yaw)}px ${Math.round((viewH - bgH) / 2 + pitch)}px`;
-        set('[data-pp-yaw]', `${bgW ? Math.round((((yaw % bgW) + bgW) % bgW) / bgW * 360) : 0}°`);
-        set('[data-pp-pitch]', `${maxPitch ? Math.round(pitch / maxPitch * 45) : 0}°`);
+        if (!renderer || !camera) return;
+        const width = stage.clientWidth, height = stage.clientHeight;
+        if (!width || !height) return;
+        if (width !== viewWidth || height !== viewHeight) {
+          renderer.setSize(width, height, false);
+          viewWidth = width;
+          viewHeight = height;
+        }
+        camera.aspect = width / height;
+        camera.zoom = zoom;
+        camera.updateProjectionMatrix();
+        const longitude = yaw * Math.PI / 180;
+        const latitude = pitch * Math.PI / 180;
+        const c = Math.cos(latitude);
+        direction.set(c * Math.cos(longitude), Math.sin(latitude), c * Math.sin(longitude));
+        camera.lookAt(direction);
+        renderer.render(scene, camera);
+        set('[data-pp-yaw]', `${Math.round(((yaw % 360) + 360) % 360) % 360}°`);
+        set('[data-pp-pitch]', `${Math.round(pitch)}°`);
         set('[data-pp-zoom]', `×${zoom.toFixed(2)}`);
       };
-      img.onload = () => { strip.style.backgroundImage = `url("${source}")`; render(); };
-      img.src = source;
-      let dragging = false, sx = 0, sy = 0, syaw = 0, spitch = 0;
+      const showImage = () => {
+        renderer?.dispose();
+        renderer = null;
+        texture?.dispose();
+        texture = null;
+        const image = new Image();
+        image.alt = title;
+        image.src = source;
+        strip.replaceChildren(image);
+        reset.disabled = true;
+        hint.textContent = '当前环境无法渲染球面，可查看原图或下载';
+      };
+      void import('./vendor/three/three.module.js').then(async THREE => {
+        const loaded = await new THREE.TextureLoader().loadAsync(source);
+        if (!backdrop.isConnected) { loaded.dispose(); return; }
+        texture = loaded;
+        texture.mapping = THREE.EquirectangularReflectionMapping;
+        texture.colorSpace = THREE.SRGBColorSpace;
+        renderer = new THREE.WebGLRenderer({antialias:true});
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.domElement.addEventListener('webglcontextlost', showImage, {once:true});
+        strip.replaceChildren(renderer.domElement);
+        camera = new THREE.PerspectiveCamera(75, 1, 0.1, 10);
+        scene = new THREE.Scene();
+        scene.background = texture;
+        direction = new THREE.Vector3();
+        render();
+      }).catch(() => { if (backdrop.isConnected) showImage(); });
       stage.addEventListener('pointerdown', event => {
-        dragging = true; sx = event.clientX; sy = event.clientY; syaw = yaw; spitch = pitch;
-        try { stage.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
+        if (!renderer) return;
+        drag = {pointerId:event.pointerId, x:event.clientX, y:event.clientY, yaw, pitch};
+        stage.setPointerCapture(event.pointerId);
       });
-      stage.addEventListener('pointermove', event => { if (!dragging) return; yaw = syaw + (event.clientX - sx); pitch = spitch - (event.clientY - sy); render(); });
-      const end = () => { dragging = false; };
+      stage.addEventListener('pointermove', event => {
+        if (drag?.pointerId !== event.pointerId) return;
+        const degreesPerPixel = 75 / (Math.max(1, stage.clientHeight) * zoom);
+        yaw = drag.yaw + (event.clientX - drag.x) * degreesPerPixel;
+        pitch = Math.max(-89, Math.min(89, drag.pitch + (event.clientY - drag.y) * degreesPerPixel));
+        render();
+      });
+      const end = event => { if (drag?.pointerId === event.pointerId) drag = null; };
       stage.addEventListener('pointerup', end);
       stage.addEventListener('pointercancel', end);
-      stage.addEventListener('wheel', event => { event.preventDefault(); zoom = Math.max(1, Math.min(3, zoom * (event.deltaY < 0 ? 1.12 : 0.9))); render(); }, { passive: false });
-      const onResize = () => render();
-      window.addEventListener('resize', onResize);
-      const close = () => { window.removeEventListener('resize', onResize); backdrop.remove(); };
+      stage.addEventListener('lostpointercapture', end);
+      stage.addEventListener('wheel', event => {
+        if (!renderer) return;
+        event.preventDefault();
+        zoom = Math.max(1, Math.min(3, zoom * (event.deltaY < 0 ? 1.12 : 0.9)));
+        render();
+      }, {passive:false});
+      window.addEventListener('resize', render);
+      const escape = event => { if (event.key === 'Escape') close(); };
+      const close = () => {
+        window.removeEventListener('resize', render);
+        document.removeEventListener('keydown', escape);
+        renderer?.dispose();
+        texture?.dispose();
+        backdrop.remove();
+        closeActivePanoramaPreview = null;
+      };
+      closeActivePanoramaPreview = close;
+      document.addEventListener('keydown', escape);
       backdrop.addEventListener('click', event => {
         if (event.target === backdrop || event.target.closest('.panorama-preview-close')) return close();
         if (event.target.closest('[data-pp-reset]')) { yaw = 0; pitch = 0; zoom = 1; render(); return; }
@@ -18168,6 +19812,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       backdrop.className = 'image-lightbox-backdrop';
       const dialog = document.createElement('div');
       dialog.className = 'image-lightbox';
+      dialog.classList.toggle('image-lightbox-paper', node?.dataset.presetScene === 'storyboard_canvas_skill_new');
       dialog.setAttribute('role', 'dialog');
       dialog.setAttribute('aria-modal', 'true');
       dialog.setAttribute('aria-label', previewTitle);
@@ -18492,7 +20137,6 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
     function createStudioVideoAdapter(model, {editWithImages = false} = {}) {
       const doc = currentModelContract(model) || {};
       const provider = doc.providerContract || model.providerContract || {};
-      const hasProvider = Object.keys(provider).length > 0;
       const video = model.params?.video || model.modelParams?.video || {};
       const rows = specRowsFor('video', model) || [];
       const definitions = doc.params || [];
@@ -18505,8 +20149,8 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       const docByName = new Map(definitions.map(field => [field.name, field]));
       const rowName = row => row.field || row.key;
       function inputKind(name) {
-        if (['audio_url', 'audio', 'sound_file', 'audio_file', 'reference_audio'].includes(name)) return 'audio';
-        if ([...VIDEO_INPUT_SOURCE_KEYS, 'reference_video', 'source_video', 'clips'].includes(name)) return 'video';
+        if (['audio_url', 'audio', 'sound_file', 'audio_file', 'reference_audio', 'reference_audios', 'audio_urls'].includes(name)) return 'audio';
+        if ([...VIDEO_INPUT_SOURCE_KEYS, 'reference_video', 'source_video', 'clips', 'reference_videos'].includes(name)) return 'video';
         if (['images', 'image', 'image_url', 'image_urls', 'reference_images', 'reference_urls', 'input_image', 'lip_ref_url'].includes(name)) return 'image';
         return '';
       }
@@ -18517,24 +20161,29 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       const frameField = imageFields.find(field => /首尾帧/.test(field.upload_role || field.label));
       const firstOnly = imageFields.length === 1 && /首帧/.test(imageFields[0].label) && !frameField;
       const sourceVideoRow = rows.some(row => VIDEO_INPUT_SOURCE_KEYS.includes(rowName(row)) && !docByName.has(rowName(row)));
-      const caps = {};
+      // Only actual media fields describe the available inputs. An empty contract or
+      // resolution/duration controls alone say nothing about reference support.
+      const hasMediaFields = uploads.some(field => inputKind(field.name));
+      const available = {};
       const needed = {};
-      for (const [kind, limit] of Object.entries({ image: 2, video: 1, audio: 1 })) {
+      const seedance = ['ark','seedance'].includes(model.videoReferenceFormat);
+      for (const kind of ['image','video','audio']) {
         const declared = uploads.filter(field => inputKind(field.name) === kind);
-        const legacy = kind === 'image' || (kind === 'video' && sourceVideoRow);
-        caps[kind] = hasProvider ? Number(provider['max_' + kind] || 0)
-          : definitions.length ? (declared.length ? (doc.referenceLimits?.[kind] ?? limit) : 0) : (legacy ? limit : 0);
+        const hint = provider['max_' + kind] ?? model.videoReferenceLimits?.[kind] ?? doc.referenceLimits?.[kind];
+        available[kind] = hint == null || hint === ''
+          ? !hasMediaFields || declared.length > 0 || (kind === 'video' && sourceVideoRow)
+          : Number(hint) > 0;
         needed[kind] = declared.some(field => field.required && !field.available_when)
           || (kind === 'video' && sourceVideoRow);
       }
-      const hasImage = caps.image > 0, hasVideo = caps.video > 0, hasAudio = caps.audio > 0;
+      const {image:hasImage, video:hasVideo, audio:hasAudio} = available;
       // Vidu Q4 marks both image fields optional because they are mutually exclusive
       // by mode. Its first-frame and reference-generation contracts each require an image.
       if (model.model === 'viduq4-preview' && imageFields.length) needed.image = true;
-      const hasFirstFrame = !definitions.length || generationTypes.includes('FIRST&LAST')
+      const hasFirstFrame = !hasMediaFields || generationTypes.includes('FIRST&LAST')
         || imageFields.some(field => /首帧|首尾帧/.test(field.upload_role || field.label));
       const hasReferenceImages = hasImage && !firstOnly && (!frameField || imageFields.length > 1);
-      const hasFrames = caps.image >= 2 && (frameField || zhongheng || generationTypes.includes('FIRST&LAST')
+      const hasFrames = hasImage && (frameField || zhongheng || seedance || model.videoReferenceFormat === 'urls' || generationTypes.includes('FIRST&LAST')
         || provider.apiReferenceModes?.includes('frames2video')
         || (!media && (protocol === 'kling' || (protocol === 'dashscope' && /kf2v/i.test(model.model)))));
       const canMix = [hasImage, hasVideo, hasAudio].filter(Boolean).length > 1 || provider.apiReferenceModes?.includes('mixed2video');
@@ -18544,7 +20193,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         mixed2video: ['image','video','audio'], videoExtend2video: ['video'], longVideo2video: ['image','video','audio'],
       };
       const listed = {
-        text2video: true, singleImage2video: hasImage && hasFirstFrame, frames2video: hasFrames, image2video: hasReferenceImages && (media || hasProvider),
+        text2video: true, singleImage2video: hasImage && hasFirstFrame, frames2video: hasFrames, image2video: hasReferenceImages,
         video2video: hasVideo, videoEdit2video: hasVideo, audio2video: hasAudio, mixed2video: canMix, videoExtend2video: hasVideo && !needed.video,
         longVideo2video: video.longVideo === true || (video.modes || video.modeTypes || []).includes('longVideo2video'),
       };
@@ -18553,7 +20202,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         && (!generationTypes.length || generationTypes.includes(generationType(key)))
         && (!referenceTypes || key !== 'videoEdit2video' || referenceTypes.includes('edit'))
         && (!referenceTypes || key !== 'videoExtend2video' || referenceTypes.includes('extend'))
-        && (!provider.apiReferenceModes || provider.apiReferenceModes.includes(key))
+        && (!provider.apiReferenceModes?.length || provider.apiReferenceModes.includes(key))
         && Object.keys(needed).every(kind => !needed[kind] || modeKinds[key].includes(kind)))
         .map(({key, label}) => ({value:key, label}));
       const modeField = {key:'referenceMode', label:'生成方式', options:modes, default:modes[0]?.value || ''};
@@ -18568,20 +20217,21 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       }
       function references(settings) {
         const mode = settings.referenceMode || modeField.default;
-        const slot = (key, label, kind, min, max) => ({key, label, kinds:[kind], min, max,
-          urlOnly:kind === 'video' && !localVideo, allowLink:kind === 'video',
-          ...(kind === 'video' && zhongheng ? {maxBytes:25 * 1024 * 1024} : {})});
-        const first = slot('firstFrame', '首帧', 'image', 1, 1);
-        if (mode === 'singleImage2video') return [first];
-        if (mode === 'frames2video') return [first, slot('lastFrame', '尾帧', 'image', 1, 1)];
-        const kinds = modeKinds[mode] || [];
+        const slot = (key, label, kind, max = Infinity) => ({key, label, kinds:[kind], min:0, max,
+          urlOnly:kind === 'video' && !localVideo, allowLink:kind === 'video'});
         const labels = {image:'参考图片', video:'参考视频', audio:'参考音频'};
-        return kinds.filter(kind => caps[kind]).map(kind => {
-          const multiImage = hasProvider || imageFields.some(field => field.name.endsWith('s')
-            || (field.name === 'image_url' && field.available_when?.mode?.includes('cankaosheng')));
-          const max = kind === 'image' && (firstOnly || !multiImage) ? 1 : caps[kind];
-          return slot(kind + 'Refs', labels[kind], kind, kinds.length === 1 || needed[kind] ? 1 : 0, max);
-        });
+        const kinds = mode === 'mixed2video' ? ['image','video','audio'] : modeKinds[mode] || [];
+        const slots = [];
+        if (mode === 'singleImage2video' || mode === 'frames2video') {
+          // Each named frame is a position. Other images have a separate, unbounded list.
+          slots.push(slot('firstFrame', '首帧', 'image', 1));
+          if (mode === 'frames2video') slots.push(slot('lastFrame', '尾帧', 'image', 1));
+        }
+        for (const kind of kinds) {
+          const key = kind === 'image' && slots.some(item => item.key === 'firstFrame') ? 'extraImages' : kind + 'Refs';
+          slots.push(slot(key, labels[kind], kind));
+        }
+        return slots;
       }
 
       const core = new Set(['aspectRatio','resolution','duration','count','generateAudio']);
@@ -18600,22 +20250,8 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         if (fallback) descriptors.push({key, label:{duration:'时长', resolution:'清晰度', aspectRatio:'画面比例'}[key], options:[], default:defaults[key]});
       }
       const camera = {key:'cameraMove',label:'运镜',default:'无运镜',options:asOptions(cameraNames),advanced:true};
-      // Some routes disallow two frames entirely; their resolutions must not expand this mode's menu.
-      function channelsForMode(mode) {
-        const imageCount = {text2video:0, singleImage2video:1, frames2video:2}[mode];
-        const inputForm = {text2video:'wensheng', singleImage2video:'shouzhen', frames2video:'shouweizhen'}[mode];
-        return (doc.channel_constraints || []).filter(channel => !(channel.capability_rules || []).some(rule =>
-          rule.effect === 'reject' && rule.when?.every(condition => {
-            if (condition.source === 'derived' && condition.param === 'input_form' && inputForm) {
-              if (condition.op === 'in') return condition.values?.includes(inputForm);
-              if (condition.op === 'not_in') return !condition.values?.includes(inputForm);
-            }
-            if (condition.param === 'images' && imageCount != null) {
-              if (condition.op === 'count_gt') return imageCount > Number(condition.value);
-              if (condition.op === 'count_lt') return imageCount < Number(condition.value);
-            }
-            return false;
-          })));
+      function channelsForMode() {
+        return doc.channel_constraints || [];
       }
       function fieldsFor(settings = {}) {
         const mode = settings.referenceMode || modeField.default;
@@ -18705,8 +20341,6 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         if (!doc.promptOptional && !String(prompt || '').trim()) return '请输入视频提示词。';
         for (const slot of references(settings)) {
           const items = refs[slot.key] || [];
-          if (items.length < slot.min) return '请添加' + slot.label + '。';
-          if (items.length > slot.max) return slot.label + '最多可添加 ' + slot.max + ' 个。';
           for (const item of items) {
             if (!slot.kinds.includes(item.kind)) return '请重新选择' + slot.label + '。';
             if (item.kind === 'video' && !(localVideo && localMedia(item.url))
@@ -18777,8 +20411,10 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         for (const slot of references(normalized)) {
           const kind = slot.kinds[0], values = urls[kind];
           if (!Array.isArray(values)) continue;
-          const start = slot.key === 'lastFrame' ? 1 : 0;
-          refs[slot.key] = values.slice(start,start + slot.max).filter(url =>
+          const frame = slot.key === 'firstFrame' || slot.key === 'lastFrame';
+          const start = slot.key === 'lastFrame' ? 1 : slot.key === 'extraImages'
+            ? ({singleImage2video:1, frames2video:2}[normalized.referenceMode] || 0) : 0;
+          refs[slot.key] = values.slice(start,frame ? start + 1 : undefined).filter(url =>
             typeof url === 'string' && url.length <= 4000 && (/^https?:\/\//i.test(url) || (!slot.urlOnly && localMedia(url))))
             .map(url => ({kind,url,name:slot.label}));
         }
@@ -18789,7 +20425,6 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
 
     function agentCollapseForViewChange() {
       if (agentState.open) agentToggle(false);
-      agentSettingsClose();
     }
 
     function mountGenerationStudio(host, kind) {
@@ -18891,9 +20526,8 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         }
       }
       const valueOf = (settings, key) => settings[key] ?? fields.find(f => f.key === key)?.default;
-      const limits = model.imageReferences || {};
-      const references = () => limits.max === 0 ? [] : [{
-        key: 'referenceImages', label: '参考图片', kinds: ['image'], min: limits.min || 0, max: limits.max ?? Infinity
+      const references = () => [{
+        key:'referenceImages', label:'参考图片', kinds:['image'], min:0, max:Infinity
       }];
       function selectedParams(settings) {
         const selected = {};
@@ -18926,7 +20560,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         return !(group.capability_rules || []).some(rule => rule.effect === 'reject' && rule.when?.every(condition => {
           if (condition.source === 'internal') return false;
           const value = params[condition.param];
-          if (condition.op === 'count_gt') return Array.isArray(value) && value.length > Number(condition.value);
+          if (condition.param === 'images' || condition.op?.startsWith('count_')) return false;
           return condition.op === 'in' && value != null && includes(condition.values || [], value);
         }));
       }
@@ -18983,9 +20617,6 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
           return count ? Number(count.options.find(o => o.value === String(settings.count))?.value ?? count.default) : 1;
         },
         validate(settings, refs, prompt = '') {
-          const count = (refs.referenceImages || []).length;
-          if (count < (limits.min || 0)) return '请添加参考图片。';
-          if (limits.max != null && count > limits.max) return '此模型最多支持 ' + limits.max + ' 张参考图片。';
           if (promptField?.required && !prompt.trim()) return '此模型需要提示词，请描述想要生成或修改的内容。';
           if (maxPrompt && Array.from([prompt, cameraText(settings)].filter(Boolean).join('\n')).length > maxPrompt) {
             return '此模型的提示词最多支持 ' + maxPrompt + ' 字符（含摄像机参数）。';
@@ -19003,7 +20634,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
             if (value && !contractControlOptions(model, name, [value], params).length) return (row.label || name) + '与当前选项不兼容，请调整后再生成。';
           }
           if (doc?.channel_constraints?.length && !doc.channel_constraints.some(g => channelAccepts(g, params))) {
-            return '此模型没有支持这组参数和参考图片的线路，请调整参数或减少参考图片。';
+            return '此模型没有支持这组参数的线路，请调整参数。';
           }
           return '';
         },
@@ -19194,7 +20825,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         const models = await roleImageModels(workspaceHeader());
         const selected = models.find(model => model.id === t2iModelId()) || models[0];
         return models.map(model => ({id:model.id, name:model.name || model.model || model.id,
-          isDefault:model === selected, minReferences:model.imageReferences?.min || 0, maxReferences:model.imageReferences?.max ?? null}));
+          isDefault:model === selected, minReferences:0, maxReferences:null}));
       },
       generate: generateRoleImage,
     };
@@ -19521,6 +21152,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       projectSaveQueue.discard(projectId);
       removeLocalProject(projectId);
       if (state.projectId === projectId) clearCurrentProject();
+      if (typeof forgetProjectTab === 'function') forgetProjectTab(projectId);
       const refreshed = await api('/api/projects');
       const remaining = refreshed?.projects || readLocalProjects();
       if (!remaining.length && (!state.projectId || state.projectId === projectId)) clearCurrentProject();
@@ -19529,15 +21161,20 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       showToast(remaining.length ? `已删除「${label}」` : '已删除最后一个项目，请先新建项目，再进入创作画布', '⌫');
     }
 
-    function applyLoadedProject(project) {
+    function applyLoadedProject(project, {draft = false} = {}) {
+      closeGridSplitPopover();
+      stage.querySelectorAll('.grid-split-drafts').forEach(layer => layer.remove());
+      const switching = state.projectId !== project.id;
       state.canvasEpoch = (state.canvasEpoch || 0) + 1;
+      state.outpaintEditor?.close();
       state.activeAgentRun?.abort();
       state.activeVideoSubmission?.release();
-      state.projectIsDraft = false;
+      state.projectIsDraft = draft;
+      state.draftPersistenceRequested = false;
       state.projectLoadPending=false;
       stopJobPolling();
-      state.projectId = project.id; state.lastOpenedProjectId = project.id; state.projectName = project.projectName || '未命名创作项目';
-      updateProjectUrl(state.projectId);
+      state.projectId = project.id; state.lastOpenedProjectId = draft ? '' : project.id; state.projectName = project.projectName || '未命名创作项目';
+      updateProjectUrl(draft ? '' : state.projectId);
       // ★★ 乐观锁的版本号必须跟着项目一起搬，否则下一个项目会带着**上一个项目的 revision** 去保存。
       //   漏了这一行的后果（实测复现过）：
       //     打开 A（revision 1）→ 编辑几次推到 3 → 从项目列表切到 B（B 自己还是 1）
@@ -19551,7 +21188,7 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       state.zoom = Number(project.zoom) || 1; state.panX = Number(project.panX) || 0; state.panY = Number(project.panY) || 0;
       state.advancedSettings = project.advancedSettings ? { ...defaultAdvancedSettings(), ...project.advancedSettings } : defaultAdvancedSettings();
       state.generationSettings = project.generationSettings ? { ...defaultGenerationSettings(), ...project.generationSettings } : defaultGenerationSettings();
-        if (project.imageGenerationSettings) state.imageGenerationSettings = normalizeImageGenerationSettings(project.imageGenerationSettings);
+        state.imageGenerationSettings = normalizeImageGenerationSettings(project.imageGenerationSettings || {});
        state.projectShared = Boolean(project.shared); state.projectDescription = project.description || '';
        state.modelPrompt = typeof project.modelPrompt === 'string' ? project.modelPrompt : '';
        state.projectOwnerId = project.ownerId || ''; state.projectOwnerName = project.ownerName || ''; state.projectOwnerAvatar = project.ownerAvatar || '';
@@ -19561,9 +21198,19 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       applyJobBindings(project.jobBindings);
       state.lastRefsSig = null;
       // The canvas must be visible before the graph is applied, otherwise ports measure 0x0 and edges land at the origin.
+      clearNodeSelection();
+      if (switching) {
+        state.groups = [];
+        state.activeGroupId = null;
+        resetCanvasNodes();
+        renderGroups();
+      }
+      setGraphEdges([]);
       openCanvas(); updateTransform();
       if (Array.isArray(project.nodes) && project.nodes.length) applyGraph(project); else resetCanvasNodes(project.roleSnapshots);
       if (Array.isArray(project.edges)) setGraphEdges(project.edges);
+      const status = $('#saveStatus');
+      if (status) status.textContent = draft ? '添加节点后自动保存' : '已自动保存';
       $('#projectName').textContent = state.projectName; updateNodeCount(); resetHistoryBaseline();
       window.CanvasFlowConnections?.draw?.();
       // 载入项目后不预选节点：刷新 / 首次进入都保持「无选中」状态，避免凭空高亮第一张卡片
@@ -19571,13 +21218,17 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       clearNodeSelection();
       syncInspectorToNode(null);
       savedCanvasSignature = canvasSignature(projectSnapshot());
+      restorePendingCameraMotion();
       resumeJobBindings();
       void resumeGenerationJobs();
     }
 
     function clearCurrentProject() {
+      closeGridSplitPopover();
+      stage.querySelectorAll('.grid-split-drafts').forEach(layer => layer.remove());
       state.projectNavigationRequest = (state.projectNavigationRequest || 0) + 1;
       state.canvasEpoch = (state.canvasEpoch || 0) + 1;
+      state.outpaintEditor?.close();
       state.activeAgentRun?.abort();
       state.activeVideoSubmission?.release();
       const previousId = state.projectId;
@@ -19595,7 +21246,19 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       const name = $('#projectName'); if (name) name.textContent = '';
     }
 
-    async function openCanvasFilm() {
+    async function openSequenceEditor(node, readClips) {
+      const scope = generationContext(node);
+      if (!await saveBeforeOpeningProject() || !generationContextActive(scope)) return;
+      const clips = readClips();
+      if (!clips.length) return showToast('请先为序列添加片段', 'ⓘ');
+      const signature = JSON.stringify(clips);
+      return openCanvasFilm({
+        id:node.dataset.nodeId, title:nodeLabel(node), clips,
+        isCurrent:() => generationContextActive(scope) && JSON.stringify(readClips()) === signature,
+      });
+    }
+
+    async function openCanvasFilm(sequence) {
       if (!state.projectId || state.projectLoadPending) return showToast('请等待画布载入后打开成片工作台', 'ⓘ');
       const projectId = state.projectId;
       const workspace = currentWorkspaceId();
@@ -19607,36 +21270,64 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       }
       if (state.projectId !== projectId || currentWorkspaceId() !== workspace || view !== navigationEpoch || workspaceNavigationPending) return;
       return window.CanvasFlowFilm?.open({ api, toast:showToast, onOpen:agentEnterFilm, onClose:agentLeaveFilm,
-        getCanvas:graphSnapshot, onEffects:agentApplyEffects, onReference:agentReferenceFilm,
+        getCanvas:graphSnapshot, onEffects:agentApplyEffects, onReference:agentReferenceFilm, sequence,
         context:{projectId, title:state.projectName || '当前画布成片', headers:workspaceHeader()} });
     }
 
-    function activateFallbackProject() {
+    function activateFallbackProject(activate = true) {
       const missingId = state.projectId;
       clearCurrentProject();
       if (missingId) removeLocalProject(missingId);
-      openView('projects');
+      if (activate) openView('projects');
       showToast('项目不存在或已被删除，请打开其他项目或新建项目', 'ⓘ');
       window.CanvasFlowStartup?.ready();
     }
 
+    async function saveBeforeOpeningProject() {
+      if (state.projectLoadPending || !state.projectId) return true;
+      const epoch = state.canvasEpoch;
+      const before = canvasSignature(projectSnapshot());
+      clearTimeout(state.saveTimer);
+      const saved = await saveProject();
+      if (state.canvasEpoch !== epoch) return false;
+      if (saved === false || before !== canvasSignature(projectSnapshot())) {
+        showToast('当前画布还有未保存的改动，请保存后再切换', 'ⓘ');
+        return false;
+      }
+      return true;
+    }
+
     async function openProject(projectId) {
       if (projectId === 'new') return newProject();
+      if (state.projectCreationPending || workspaceNavigationPending) return false;
       const requestId = state.projectNavigationRequest = (state.projectNavigationRequest || 0) + 1;
+      if (state.projectId === projectId && !state.projectLoadPending) {
+        if ($('#contentView')?.hidden === false) openCanvas();
+        return true;
+      }
       const viewEpoch = navigationEpoch;
       const headers = { ...workspaceHeader() };
+      const isCurrent = () => requestId === state.projectNavigationRequest && viewEpoch === navigationEpoch
+        && !workspaceNavigationPending && JSON.stringify(headers) === JSON.stringify(workspaceHeader());
+      const draft = openProjectTabs.get(projectId)?.draft;
       let result;
       try {
-        result = await api(`/api/projects/${encodeURIComponent(projectId)}`, { headers, throwOnError: true });
+        if (!draft) result = await api('/api/projects/' + encodeURIComponent(projectId), {headers, throwOnError:true});
       } catch (error) {
-        if (error.status && !isStandaloneFile()) return showToast(error.message || '项目暂时无法打开', '×');
+        if (!isCurrent()) return false;
+        if (error.status && !isStandaloneFile()) {
+          if (error.status === 404) forgetProjectTab(projectId);
+          showToast(error.status === 404 ? '项目不存在或已被删除' : error.message || '项目暂时无法打开', '×');
+          return false;
+        }
       }
-      if (requestId !== state.projectNavigationRequest || viewEpoch !== navigationEpoch
-          || JSON.stringify(headers) !== JSON.stringify(workspaceHeader())) return;
-      const project = result?.project || findLocalProject(projectId);
-      if (!project) return showToast('项目暂时无法打开', '×');
-      applyLoadedProject(project);
-      showToast(`已打开${state.projectName}`, '↗');
+      if (!isCurrent()) return false;
+      const project = draft || result?.project || findLocalProject(projectId);
+      if (!project) { showToast('项目暂时无法打开', '×'); return false; }
+      if (!await saveBeforeOpeningProject() || !isCurrent()) return false;
+      rememberDraftProjectTab();
+      applyLoadedProject(project, {draft:Boolean(draft)});
+      return true;
     }
 
     function remember(snapshot) {
@@ -19699,8 +21390,8 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
       const nodes = [
         { id: 'ct-prompt-char', type: 'prompt', left: 90, top: 90, title: '角色设定 · 奈々', copy: charDesc },
         { id: 'ct-prompt-shot', type: 'prompt', left: 90, top: 620, title: '镜头 · 走廊回眸', copy: '黄昏教室走廊，逆光。奈々穿 JK 制服从走廊尽头缓步走来，忽然回头看向镜头，裙摆与发丝随风轻扬，浅景深，电影感构图。' },
-        { id: 'ct-model', type: 'model', left: 470, top: 90 },
-        { id: 'ct-output', type: 'output', left: 880, top: 90 },
+        { id: 'ct-model', type: 'model', left: 470, top: 90, filmGuideClosed: true },
+        { id: 'ct-output', type: 'output', left: 880, top: 90, filmGuideClosed: true },
       ];
       const edges = [
         { id: 'edge-ct-1', source: 'ct-prompt-char', target: 'ct-model' },
@@ -19725,13 +21416,14 @@ const nodeTypeNames = { prompt: '文本节点', image: '图片节点', audio: '�
         const outputId = `bp-output-${laneIndex + 1}`;
         lane.forEach((type, index) => {
           const id = `bp-${type}-${laneIndex + 1}-${index + 1}`;
-          nodes.push({ id, type, left: 90, top: top + index * LANE_SOURCE_STEP });
+          nodes.push({ id, type, left: 90, top: top + index * LANE_SOURCE_STEP,
+            ...(type === 'image' ? {filmGuideClosed: true} : {}) });
           edges.push({ id: `edge-${id}-${modelId}`, source: id, target: modelId });
         });
         const laneHeight = Math.max(lane.length * LANE_SOURCE_STEP, LANE_MIN_HEIGHT);
         const middle = top + Math.round((laneHeight - LANE_SOURCE_STEP) / 2);
-        nodes.push({ id: modelId, type: 'model', left: 520, top: middle });
-        nodes.push({ id: outputId, type: 'output', left: 950, top: middle + 20 });
+        nodes.push({ id: modelId, type: 'model', left: 520, top: middle, filmGuideClosed: true });
+        nodes.push({ id: outputId, type: 'output', left: 950, top: middle + 20, filmGuideClosed: true });
         edges.push({ id: `edge-${modelId}-${outputId}`, source: modelId, target: outputId });
         top += laneHeight + LANE_GAP;
       });
@@ -20030,6 +21722,7 @@ authenticatedUser=user; applyIdentity();
       const showMiniMap = value.miniMap !== false;
       $('#canvasMiniMap').hidden = !showMiniMap;
       $('#toggleMiniMapBtn').setAttribute('aria-expanded', String(showMiniMap));
+      $('#toggleMiniMapBtn').classList.toggle('active', showMiniMap);
       const grid = $('.canvas-grid');
       if (grid) grid.hidden = value.gridVisible === false;
       state.gridSnap = Boolean(value.gridSnap);
@@ -20081,15 +21774,17 @@ authenticatedUser=user; applyIdentity();
       });
     }
     async function initializeEmailAuth() {
-bindWorkspaceThemeToggle();
+      const initialViewEpoch = navigationEpoch;
+      const initialProjectRequest = state.projectNavigationRequest;
+      bindWorkspaceThemeToggle();
       const result = await authRequest('/api/local/bootstrap');
       if (!result?.context) { window.CanvasFlowStartup?.skip(); showToast('本地服务连接失败，请重新启动应用', '×'); return; }
       authenticatedUser = result.context;
       await syncWorkspacesFromServer();
       applyIdentity();
-      if (new URLSearchParams(location.search).get('project')) loadProject();
-      else beginDraftCanvas();
-      if (!new URLSearchParams(location.search).get('project')) window.CanvasFlowStartup?.ready();
+      const initializeProject = state.projectNavigationRequest === initialProjectRequest;
+      if (initializeProject) loadProject(initialViewEpoch);
+      if (!initializeProject || !new URLSearchParams(location.search).get('project')) window.CanvasFlowStartup?.ready();
       announceWorkspaceSwitch();
     }
     // 切换工作区是整页重载完成的，提示信息靠 sessionStorage 带过来，重载后再弹。
@@ -20382,6 +22077,7 @@ const active=currentWorkspace();
       // 项目已经不属于这个空间了：画布上如果正开着它，得先摘掉，
       // 否则后续每次自动保存都会撞上「该项目属于另一个工作区」。
       if (state.projectId === projectId) clearCurrentProject();
+      forgetProjectTab(projectId);
       showToast(`「${label}」已移动到「${workspace?.name || '另一个工作区'}」`, '⇄');
       const refreshed = await api('/api/projects');
       renderProjects(refreshed?.projects || readLocalProjects());
@@ -21488,7 +23184,10 @@ const active=currentWorkspace();
       if (open) backdrop.querySelector('button').focus({preventScroll:true});
       else trigger.focus({preventScroll:true});
     }
-    function showHelp() { setShortcutDialog($('#helpBackdrop'), true, $('#helpBtn')); }
+    function showHelp() {
+      $('#canvasAgentGuideStart').hidden = !state.projectId || state.projectLoadPending || wrap.classList.contains('view-hidden');
+      setShortcutDialog($('#helpBackdrop'), true, $('#helpBtn'));
+    }
     function hideHelp() { setShortcutDialog($('#helpBackdrop'), false, $('#helpBtn')); }
 
     const PROMPT_TOKEN_PATTERN = /\[\[(运镜|特效|角色|标记|表情|表情变化):([^\]]+)\]\]/g;
@@ -21501,6 +23200,12 @@ const active=currentWorkspace();
       promptInput = $('#promptInput') || promptInput;
       promptHighlight = $('#promptHighlight') || promptHighlight;
       if (!promptInput || !promptHighlight) return;
+      if (agentPromptReveal?.node?.isConnected
+          && agentPromptReveal.node.dataset.nodeId === state.activeNodeId
+          && promptInput.value === agentPromptReveal.text) {
+        syncPromptHighlightScroll();
+        return;
+      }
       globalThis.CanvasFlowMentions?.sync(promptInput);
       const source = String(promptInput.value || '');
       const owner = $('.flow-node.selected');
@@ -21538,6 +23243,66 @@ const active=currentWorkspace();
       promptHighlight.classList.toggle('has-prompt-tokens', cursor > 0);
       promptHighlight.innerHTML = cursor > 0 ? output + escapeHtml(source.slice(cursor)) : '';
       syncPromptHighlightScroll();
+    }
+
+    function clearAgentPromptReveal({ render = true } = {}) {
+      const reveal = agentPromptReveal;
+      if (!reveal) return;
+      agentPromptReveal = null;
+      clearTimeout(reveal.timer);
+      reveal.input.removeEventListener('pointerdown', reveal.finish);
+      reveal.input.removeEventListener('keydown', reveal.finish);
+      reveal.editor.classList.remove('agent-prompt-reveal');
+      reveal.highlight.classList.remove('agent-prompt-reveal');
+      if (reveal.node.__canvasAgentPromptReveal === reveal) delete reveal.node.__canvasAgentPromptReveal;
+      if (!reveal.node.querySelector('.node-copy')?.__canvasAgentTextReveal) {
+        reveal.node.classList.remove('canvas-agent-writing');
+      }
+      if (render) renderPromptHighlight();
+    }
+
+    // Agent writes into the real prompt dock for the selected media node. Keep the
+    // complete value in the textarea for saving/submission while its mirror pops
+    // one grapheme at a time, just like the node preview reveal.
+    function agentRevealPromptInput(node, text) {
+      promptInput = $('#promptInput') || promptInput;
+      promptHighlight = $('#promptHighlight') || promptHighlight;
+      const editor = promptInput?.closest('.prompt-editor');
+      if (!node || !promptInput || !promptHighlight || !editor) return;
+      clearAgentPromptReveal();
+      const value = typeof text === 'string' ? text : '';
+      if (!value || promptInput.value !== value || state.activeNodeId !== node.dataset.nodeId
+          || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+      const Segmenter = window.Intl?.Segmenter;
+      const graphemes = Segmenter
+        ? Array.from(new Segmenter(undefined, { granularity: 'grapheme' }).segment(value), item => item.segment)
+        : Array.from(value);
+      const staggerMs = Math.min(52, Math.max(18, 4800 / Math.max(1, graphemes.length - 1)));
+      const fragment = document.createDocumentFragment();
+      graphemes.forEach((grapheme, index) => {
+        if (/^\s+$/u.test(grapheme)) {
+          fragment.append(document.createTextNode(grapheme));
+          return;
+        }
+        const glyph = document.createElement('span');
+        glyph.className = 'agent-text-glyph';
+        glyph.style.setProperty('--agent-text-delay', `${Math.round(index * staggerMs)}ms`);
+        glyph.textContent = grapheme;
+        fragment.append(glyph);
+      });
+      promptHighlight.replaceChildren(fragment);
+      promptHighlight.classList.add('agent-prompt-reveal');
+      editor.classList.add('agent-prompt-reveal');
+      const reveal = {
+        node, input: promptInput, highlight: promptHighlight, editor, text: value,
+        finish: () => clearAgentPromptReveal(), timer: 0,
+      };
+      agentPromptReveal = reveal;
+      node.__canvasAgentPromptReveal = reveal;
+      node.classList.add('canvas-agent-writing');
+      promptInput.addEventListener('pointerdown', reveal.finish, { once: true });
+      promptInput.addEventListener('keydown', reveal.finish, { once: true });
+      reveal.timer = setTimeout(reveal.finish, 540 + Math.round(Math.max(0, graphemes.length - 1) * staggerMs));
     }
     // 提示词里的 [[运镜:…]] / [[特效:…]] / [[角色:…]] / [[标记:…]] / [[表情:…]] / [[表情变化:…]]
     // 在界面上都是一整块 chip，删除时也必须整块走。
@@ -21647,6 +23412,7 @@ const active=currentWorkspace();
         remember, save:scheduleSave, toast:message => showToast(message,'ⓘ')
       });
       promptInput.addEventListener('input', event => {
+        if (agentPromptReveal && !event?.detail?.agentPromptReveal) clearAgentPromptReveal({ render: false });
         const owner = $$('.flow-node').find(item => item.dataset.nodeId === state.activeNodeId);
         if (owner?.dataset.mediaPromptMentions && !event?.detail?.mentionEdit && !event?.detail?.reflectOnly && !state.isRestoring) {
           updateMediaMentionsAfterEdit(owner, promptInput.value);
@@ -21670,6 +23436,11 @@ const active=currentWorkspace();
         if (owner && ['image', 'output', 'model','audio'].includes(owner.dataset.node)) {
           if (owner.dataset.node === 'audio' && copy) copy.textContent = promptInput.value;
           if (owner.dataset.mediaPrompt !== promptInput.value) {
+            if (['model', 'output'].includes(owner.dataset.node)) {
+              const key = cameraMotionDraftKey();
+              const draft = readCameraMotionDraft(key);
+              if (draft?.nodeId === owner.dataset.nodeId) releaseCameraMotionDraft(key, draft.id);
+            }
             delete owner.dataset.mediaPromptAbsent;
             owner.dataset.mediaPrompt = promptInput.value;
             scheduleSave();
@@ -21690,6 +23461,7 @@ const active=currentWorkspace();
           state.modelPrompt = promptInput.value;
           scheduleSave();
         }
+        syncPromptSendState();
       });
       promptInput.addEventListener('keydown', event => {
         if (event.isComposing || event.keyCode === 229) return;
@@ -21767,7 +23539,7 @@ const active=currentWorkspace();
       return (models || []).find(m => [m.name, m.model].some(v => normalize(v) === normalize(profile.model)));
     }
     function sourceVideoMode(profile, imageCount) {
-      const modes = {'全能参考':'mixed2video','首帧':'singleImage2video','首尾帧':'frames2video','文生视频':'text2video','图片参考':'image2video','视频参考':'video2video'};
+      const modes = {'全能参考':'mixed2video','首帧':'singleImage2video','首尾帧':'frames2video','文生视频':'text2video','图片参考':'image2video','视频参考':'video2video','音频参考':'audio2video'};
       if (profile.mode === '首尾帧' && profile.firstFrameOnly && imageCount === 1) return 'singleImage2video';
       return modes[profile.mode];
     }
@@ -21910,6 +23682,7 @@ const active=currentWorkspace();
         if (pills[0]) pills[0].textContent = profile && !profile.useWorkspace ? profile.specs.join(' · ') : settings.aspectRatio;
       });
       $$('.flow-node[data-node="model"] .model-name, .flow-node[data-node="output"] .model-name').forEach(nodeName => {
+        if (nodeName.closest('.flow-node').dataset.dubbingJobId) return;
         const logo = nodeName.querySelector('.model-logo');
         const name = nodeName.querySelector('strong');
         const description = nodeName.querySelector('span:not(.chevron)');
@@ -21922,6 +23695,7 @@ const active=currentWorkspace();
       });
       // The preview badge used to be a hardcoded "Seedance 2.0" that contradicted the chosen model.
       $$('.flow-node[data-node="model"] .media-preview > .media-badge, .flow-node[data-node="output"] .media-preview > .media-badge').forEach(badge => {
+        if (badge.closest('.flow-node').dataset.dubbingJobId) return;
         const profile = nodeGenerationProfile(badge.closest('.flow-node'));
         badge.textContent = profile && !profile.useWorkspace ? profile.model : model.name;
       });
@@ -21949,22 +23723,35 @@ const active=currentWorkspace();
       menu.hidden = true;
       menu.innerHTML = '';
       menu.dataset.group = '';
-      ['imageAspectSelectBtn', 'modelSelectBtn', 'imageModelSelectBtn', 'videoSpecSelectBtn', 'audioModelSelectBtn', 'audioModeSelectBtn', 'audioVoiceSelectBtn', 'audioSpecSelectBtn'].forEach(id => $(`#${id}`)?.setAttribute('aria-expanded', 'false'));
+      if (dockPopover?.panel === menu) closeDockPopover();
     }
-    function openChoiceMenu(group, anchor) {
+    function openRegistryChoiceMenu(group, anchor) {
+      openChoiceMenu(group, anchor);
+      const session = dockPopover;
+      if (session?.anchor !== anchor) return;
+      void loadI2tModels().then(() => {
+        if (dockPopover === session && session.node === singleSelectedNode()) openChoiceMenu(group, anchor, true);
+      });
+    }
+    function openChoiceMenu(group, anchor, refresh = false) {
       const menu = $('#choiceMenu');
       if (!menu || !anchor) return;
       // The select controls behave like toggles: clicking the same control again
       // closes its list, while clicking a different control switches the list.
-      if (!menu.hidden && menu.dataset.group === group) return closeChoiceMenu();
+      if (!refresh) {
+        if (!menu.hidden && menu.dataset.group === group && dockPopover?.anchor === anchor) return closeChoiceMenu();
+        closeChoiceMenu();
+      }
+      const focusedValue = refresh && menu.contains(document.activeElement) ? document.activeElement.dataset.choiceValue : undefined;
       const isVideoMode = group === 'videoMode';
       const isModel = group === 'model';
       const isImageModel = group === 'imageModel';
-      const isT2i = group === 't2iModel';
+      const isRelight = group === 'relightModel';
+      const isT2i = isRelight || group === 't2iModel';
       const isAudioModel = group === 'audioModel';
       const isAudioMode = group === 'audioMode';
       const isPortDrop = group === 'portDropType';
-      const registryOptions = (group => (group === 't2iModel' ? state.t2iModels : group === 'audioModel' ? audioModelsForTool(readCurrentAudioFields().voiceDesignMode) : group === 'model' ? state.videoModels : []) || [])(group);
+      const registryOptions = (isT2i ? state.t2iModels : isAudioModel ? audioModelsForTool(readCurrentAudioFields().voiceDesignMode) : isModel ? state.videoModels : []) || [];
 
       const modelUsageNames = { i2t: '文本', t2i: '图片', video: '视频', tts: '音频' };
       const registryEntries = registryOptions.map(model => {
@@ -21981,8 +23768,8 @@ const active=currentWorkspace();
       if ((isT2i || isModel || isAudioModel) && !registryEntries.length) registryEntries.push({ id: '__none', disabled:isAudioModel, name: isModel ? '暂无可用视频模型' : isT2i ? '暂无可用生图模型' : isAudioModel ? '暂无可用音频模型' : '暂无可用模型', description: '偏好设置 · 供应商设置中配置后显示', logo: '×' });
 
 
-      const options = isPortDrop ? PORT_DROP_NODE_OPTIONS : isVideoMode ? VIDEO_MODE_OPTIONS : isModel ? registryEntries : isImageModel ? IMAGE_MODEL_OPTIONS : (isT2i || isAudioModel) ? registryEntries : isAudioMode ? AUDIO_MODES : group === 'audioVoice' ? AUDIO_VOICES : group === 'imageMode' ? IMAGE_MODE_OPTIONS : group === 'imageResolution' ? IMAGE_RESOLUTION_OPTIONS : group === 'aspect' ? ASPECT_OPTIONS : group === 'referenceMode' ? videoGenModeOptions(singleSelectedNode()) : group === 'cameraMove' ? CAMERA_MOVE_OPTIONS : DURATION_OPTIONS;
-      const current = isVideoMode ? state.generationSettings.videoMode : isModel ? state.generationSettings.modelId : isImageModel ? state.imageGenerationSettings.modelId : isT2i ? t2iModelId() : isAudioModel ? currentAudioModel()?.id : isAudioMode ? audioModeId() : group === 'audioVoice' ? audioVoiceId() : group === 'imageMode' ? (state.imageGenerationSettings.mode || 'text-to-image') : group === 'imageResolution' ? (state.imageGenerationSettings.resolution || '1024x1024') : group === 'aspect' ? state.generationSettings.aspectRatio : group === 'referenceMode' ? normalizeReferenceMode(state.generationSettings.referenceMode) : group === 'cameraMove' ? (state.generationSettings.cameraMove || '无运镜') : state.generationSettings.duration;
+      const options = group === 'directorModel' ? directorModelOptions : isPortDrop ? PORT_DROP_NODE_OPTIONS : isVideoMode ? VIDEO_MODE_OPTIONS : isModel ? registryEntries : isImageModel ? IMAGE_MODEL_OPTIONS : (isT2i || isAudioModel) ? registryEntries : isAudioMode ? AUDIO_MODES : group === 'audioVoice' ? AUDIO_VOICES : group === 'imageMode' ? IMAGE_MODE_OPTIONS : group === 'imageResolution' ? IMAGE_RESOLUTION_OPTIONS : group === 'aspect' ? ASPECT_OPTIONS : group === 'referenceMode' ? videoGenModeOptions(singleSelectedNode()) : group === 'cameraMove' ? CAMERA_MOVE_OPTIONS : DURATION_OPTIONS;
+      const current = isRelight || group === 'directorModel' ? anchor.value : isVideoMode ? state.generationSettings.videoMode : isModel ? state.generationSettings.modelId : isImageModel ? state.imageGenerationSettings.modelId : isT2i ? t2iModelId() : isAudioModel ? currentAudioModel()?.id : isAudioMode ? audioModeId() : group === 'audioVoice' ? audioVoiceId() : group === 'imageMode' ? (state.imageGenerationSettings.mode || 'text-to-image') : group === 'imageResolution' ? (state.imageGenerationSettings.resolution || '1024x1024') : group === 'aspect' ? state.generationSettings.aspectRatio : group === 'referenceMode' ? normalizeReferenceMode(state.generationSettings.referenceMode) : group === 'cameraMove' ? (state.generationSettings.cameraMove || '无运镜') : state.generationSettings.duration;
       const usesId = isVideoMode || isModel || isImageModel || isT2i || isAudioModel || isAudioMode || group === 'imageMode' || isPortDrop;
       menu.dataset.group = group;
       // ★ r809：落点菜单（拖线到空白松手）改用与端口菜单**完全相同的富项样式** ——
@@ -22012,7 +23799,7 @@ const active=currentWorkspace();
 
 
 
-        const isModelGroup = isModel || isImageModel || isT2i || isAudioModel;
+        const isModelGroup = isModel || isImageModel || isT2i || isAudioModel || group === 'directorModel';
         // 模型菜单整体走「紧凑」条目（34px、无方块），见 styles.css 里 `.choice-menu.is-model-menu`。
         menu.classList.toggle('is-model-menu', isModelGroup);
         menu.innerHTML = options.map(option => {
@@ -22032,19 +23819,13 @@ const active=currentWorkspace();
           return `<button type="button" class="choice-option${active ? ' active' : ''}${disabled ? ' is-disabled' : ''}" data-choice-group="${group}" data-choice-value="${escapeHtml(value)}" role="option" aria-selected="${active}"${disabled ? ' disabled aria-disabled="true"' : ''}${option.disabledReason ? ` title="${escapeHtml(option.disabledReason)}"` : ''}><span class="choice-opt-label">${logoBox}<span class="choice-opt-copy"><span class="choice-opt-name">${escapeHtml(label)}</span><span class="choice-opt-desc">${escapeHtml(note)}</span></span></span></button>`;
         }).join('');
       }
+      if (refresh) {
+        if (focusedValue !== undefined) menu.querySelector(`[data-choice-value="${CSS.escape(focusedValue)}"]:enabled`)?.focus({preventScroll:true});
+        return;
+      }
       menu.hidden = false;
-      const rect = anchor.getBoundingClientRect();
-      // 落点菜单用与端口菜单相同的固定宽度，保证两个入口的观感一致（r809）
-      const width = isPortDrop ? 252 : Math.max(245, anchor.offsetWidth || 260);
-      const height = Math.min(390, menu.scrollHeight || options.length * 56 + 16);
-      menu.style.width = `${width}px`;
-      menu.style.left = `${Math.max(10, Math.min(window.innerWidth - width - 10, rect.left))}px`;
-      // Anchors now live in the bottom dock, so flip the menu above them when there is no room below.
-      const below = rect.bottom + 8;
-      const top = below + height > window.innerHeight - 10 ? Math.max(10, rect.top - height - 8) : below;
-      menu.style.top = `${Math.round(top)}px`;
-      // 拖线落点菜单传入的是普通对象（只有 getBoundingClientRect / offsetWidth），没有 setAttribute。
-      anchor.setAttribute?.('aria-expanded', 'true');
+      menu.style.width = group === 'referenceMode' ? '' : `min(${isPortDrop ? 252 : Math.max(245, anchor.offsetWidth || 260)}px, calc(100vw - 20px))`;
+      attachDockPopover(menu, anchor, closeChoiceMenu, {preferBelow:true});
     }
 
 
@@ -22082,6 +23863,28 @@ const active=currentWorkspace();
       if (target.disabled || target.getAttribute?.('aria-disabled') === 'true') return;
       const group = target.dataset.choiceGroup;
       const value = target.dataset.choiceValue;
+      if (group === 'relightModel') {
+        // 仅改变本次打光使用的模型，不覆盖原节点或工作区默认设置。
+        const anchor = dockPopover?.anchor;
+        if (!relightSession || relightSession.submitting || dockPopover?.node !== relightSession.node
+            || !anchor?.matches('[data-rl-model]') || !state.t2iModels?.some(model => model.id === value)) return closeChoiceMenu();
+        relightSession.modelId = value;
+        closeChoiceMenu();
+        syncRelightEditor();
+        anchor.focus({preventScroll:true});
+        return;
+      }
+      if (group === 'directorModel') {
+        if (dockPopover?.node !== selectedDirector()) return closeChoiceMenu();
+        const option = directorModelOptions.find(item => item.value === value && !item.disabled);
+        if (option) {
+          localStorage.setItem('canvasflow-previs-model', value);
+          syncDirectorModelButton();
+        }
+        closeChoiceMenu();
+        directorModelButton.focus({preventScroll:true});
+        return;
+      }
       if (!group || !value) return;
       if (group === 'videoMode') state.generationSettings.videoMode = value;
       if (group === 'model') {
@@ -22141,7 +23944,7 @@ const active=currentWorkspace();
         return;
       }
 
-      if (group === 'aspect') { state.generationSettings.aspectRatio = value; syncNodeAspectSizing(); }
+      if (group === 'aspect') { state.generationSettings.aspectRatio = value; setSelectedCardAspect('video',value); syncNodeAspectSizing(); }
       if (group === 'duration') state.generationSettings.duration = value;
 
       if (group === 'referenceMode') state.generationSettings.referenceMode = value;
@@ -22413,6 +24216,7 @@ const active=currentWorkspace();
       else delete tone[filmSlotKey(kind)];
       if (Object.keys(tone).length) target.dataset.styleTone = JSON.stringify(tone);
       else delete target.dataset.styleTone;
+      syncPromptSendState();
       scheduleSave();
     }
     function filmGenerationParams(node) {
@@ -22437,6 +24241,7 @@ const active=currentWorkspace();
       if (node.dataset.filmCamera === JSON.stringify(camera)) return true;
       remember();
       node.dataset.filmCamera = JSON.stringify(camera);
+      syncPromptSendState();
       scheduleSave();
       window.CanvasFlowFilmGuide?.sync();
       return true;
@@ -22902,7 +24707,7 @@ const active=currentWorkspace();
         if (Object.hasOwn(controls, roleMarkItems) && !parseRoleMarks(controls[roleMarkItems])) delete controls[roleMarkItems];
         let outfit = item.styling.outfitUrl;
         if (Array.isArray(item.styling.outfitUrls)) {
-          role.styling.outfitUrls = [...new Set(item.styling.outfitUrls.filter(validOutfitImage))].slice(0,16);
+          role.styling.outfitUrls = [...new Set(item.styling.outfitUrls.filter(validOutfitImage))];
           outfit = role.styling.outfitUrls[0];
         }
         if (validOutfitImage(outfit)) role.styling.outfitUrl = outfit;
@@ -23288,7 +25093,7 @@ const active=currentWorkspace();
       }
       if (Object.hasOwn(draft.styling || {}, 'outfitUrls')) {
         const urls = draft.styling.outfitUrls;
-        if (!Array.isArray(urls) || urls.length > 16 || !urls.every(validOutfitImage)) throw new Error('服装参考图无效，请选择最多 16 张本地图片');
+        if (!Array.isArray(urls) || !urls.every(validOutfitImage)) throw new Error('服装参考图无效，请选择本地图片');
       } else if (draft.styling?.outfitUrl && !record.styling?.outfitUrl) {
         throw new Error(isStandaloneFile() ? '独立文件模式请使用不超过 1 MB 的 PNG、JPEG、WebP 或 GIF 服装图片' : '服装参考图无效，请重新上传本地图片');
       }
@@ -23393,7 +25198,7 @@ const active=currentWorkspace();
       if (!recipe) return `@表情：${name}`;
       return emotionPromptText(recipe.id, Math.min(5, Math.max(1, parseInt(levelRaw, 10) || 3)));
     }
-    function resolvePromptTokens(text, depth = 0) {
+    function resolvePromptTokens(text, depth = 0, cameraPresets) {
       const source = String(text || '');
       if (!source || depth > 4) return source;
       return source.replace(PROMPT_TOKEN_PATTERN, (full, type, label) => {
@@ -23404,13 +25209,17 @@ const active=currentWorkspace();
           const {name, id, snapshot, ref} = roleToken(label);
           if (ref) return snapshot?.prompt || name;
           const character = characterStorage.get().find(item => id ? encodeURIComponent(item.id) === id : item.name === name);
-          return character ? resolvePromptTokens(rolePromptText(character), depth + 1) || name : name;
+          return character ? resolvePromptTokens(rolePromptText(character), depth + 1, cameraPresets) || name : name;
         }
         // ★ r832：运镜优先走「运镜广场」那张可编辑的表（管理员在「提示词编辑」里改过的正文）。
         //   以前 `[[运镜:固定镜头]]` 在 DOCK_TOOL_LIBRARY.camera.items 里查不到 → 直接落回短名，
         //   等于没有运镜提示词；现在画廊的 23 条都有正文了。
         if (tool === 'camera') {
           const text = cameraPromptText(label);
+          if (cameraPresets && label && !cameraPresets.has(label)) {
+            const preset = CAMERA_MOTION_PRESETS.find(item => item.name === label) || readCameraCustom().find(item => item.name === label);
+            if (preset) cameraPresets.set(label, {id:preset.id, name:label, prompt:text || label});
+          }
           if (text) return text;
         }
         const item = DOCK_TOOL_LIBRARY[tool]?.items?.find(entry => entry.label === label);
@@ -24013,6 +25822,7 @@ const active=currentWorkspace();
 
     function closeCanvasReferencePicker() {
       if (!canvasReferencePicker) return;
+      cancelMarquee();
       const { controller, trigger, banner, refreshFrame } = canvasReferencePicker;
       canvasReferencePicker = null;
       controller.abort();
@@ -24021,6 +25831,7 @@ const active=currentWorkspace();
       wrap.classList.remove('is-picking-references');
       $$('.canvas-ref-overlay', stage).forEach(button => button.remove());
       trigger.setAttribute('aria-pressed', 'false');
+      syncPromptSendState();
       renderAssetPanel();
       syncLibraryReferenceCards();
     }
@@ -24040,7 +25851,7 @@ const active=currentWorkspace();
           } else if (!firstReason) firstReason = status.reason;
         }
       });
-      if (firstReason) showToast(applied ? '部分节点不支持或已达上限，已跳过' : firstReason, 'ⓘ');
+      if (firstReason) showToast(applied ? '已跳过部分节点。' + firstReason : firstReason, 'ⓘ');
       refreshCanvasReferencePicker();
     }
 
@@ -24130,6 +25941,7 @@ const active=currentWorkspace();
       banner.innerHTML = '<span class="canvas-ref-crosshair" aria-hidden="true">⌖</span><strong>从画布或资产管理选择参考</strong><button type="button" data-ref-return>返回节点</button><button type="button" aria-label="退出" title="退出（Esc）">×</button>';
       const session = { target, trigger, banner, controller, context:generationContext(target), refreshFrame:0 };
       canvasReferencePicker = session;
+      syncPromptSendState();
       const on = { capture:true, signal:controller.signal };
       const schedule = () => {
         if (session.refreshFrame) return;
@@ -24220,12 +26032,7 @@ const active=currentWorkspace();
       menu.dataset.tool = tool;
       menu.innerHTML = html;
       document.body.appendChild(menu);
-      const rect = anchorEl?.getBoundingClientRect();
-      const box = menu.getBoundingClientRect();
-      const left = rect ? Math.max(10, Math.min(window.innerWidth - box.width - 10, rect.left)) : 20;
-      const top = rect ? Math.max(10, rect.top - box.height - 10) : 20;
-      menu.style.left = `${Math.round(left)}px`;
-      menu.style.top = `${Math.round(top)}px`;
+      attachDockPopover(menu, anchorEl, closeDockToolMenu, {gap:10});
       requestAnimationFrame(() => menu.classList.add('open'));
     }
     function refreshDockToolMenu() {
@@ -24254,31 +26061,15 @@ const active=currentWorkspace();
 
     function canvasReferenceContext(target) {
       const edges = window.CanvasFlowConnections.getEdges().filter(edge => edge.target === target.dataset.nodeId);
-      if (target.dataset.node === 'audio') {
-        const prefs = audioComposerSettings(target);
-        const limit = audioComposerReferenceLimit(currentAudioModel(),audioModeId(target),prefs.voiceDesignMode);
-        const count = upstreamLinkedRefs(target).filter(ref => ref.audio).length;
-        return {edges, audioTarget:true, counts:{image:0,video:0,audio:count}, modes:[{caps:{image:0,video:0,audio:limit}}]};
-      }
-      const inputs = videoReferenceInputs(target);
-      const manualImages = (state.references || []).filter(ref => ref?.data && !ref.linked && !ref.video && !ref.audio && !ref.text &&
-        (!ref.ownerNodeId || ref.ownerNodeId === target.dataset.nodeId));
-      const counts = {image:inputs.images + manualImages.length, video:inputs.videos, audio:inputs.audios};
-      if (target.dataset.node === 'script') return {edges, counts, scriptTarget:true, imageTarget:true, imageLimit:Infinity};
-      if (target.dataset.node === 'prompt') {
-        const modelId = sourceTextModelPlan(target)?.model?.id || textModelId();
-        const imageLimit = modelId && state.visionTextModelIds && !state.visionTextModelIds.has(modelId) ? 0 : 16;
-        return {edges, counts, textTarget:true, imageLimit};
-      }
-      const imageTarget = target.dataset.node === 'image';
+      const kind = target.dataset.node;
+      if (kind === 'audio') return {edges, audioTarget:true};
+      if (kind === 'script') return {edges, scriptTarget:true, imageTarget:true};
+      if (kind === 'prompt') return {edges, textTarget:true};
+      const imageTarget = kind === 'image';
       const plan = target.dataset.generationProfile && sourceGenerationPlan(target, imageTarget);
-      const imageModels = state.t2iModels || [];
-      const model = plan?.model || (imageTarget ? imageModels.find(item => item.id === t2iModelId()) || imageModels[0] : currentVideoModelEntry());
-      const context = {edges, imageTarget, counts, error:plan?.error, modes:[]};
-      if (imageTarget) {
-        context.imageLimit = model?.imageReferences?.max ?? Infinity;
-        return context;
-      }
+      const context = {edges, imageTarget, error:plan?.error};
+      if (imageTarget) return context;
+      const model = plan?.model || currentVideoModelEntry();
       const settings = plan?.settings || state.generationSettings;
       context.mode = normalizeReferenceMode(settings?.referenceMode);
       // A restored first/last-frame node with only its first frame currently runs as single-frame.
@@ -24298,20 +26089,10 @@ const active=currentWorkspace();
       else modes = ['mixed2video','singleImage2video','image2video','frames2video','video2video','audio2video',
         'videoEdit2video','videoExtend2video','longVideo2video'].filter(mode => modes.includes(mode));
       context.modes = modes.map(mode => {
-        const caps = {image:0, video:0, audio:0};
-        if (adapter) {
-          for (const slot of adapter.references({...settings, referenceMode:mode})) {
-            for (const kind of slot.kinds) caps[kind] += slot.max;
-          }
-        } else {
-          const listKey = VIDEO_GEN_MODE_BY_KEY.get(mode)?.listKey;
-          const all = ['mixed2video','longVideo2video'].includes(mode);
-          const limits = doc?.referenceLimits || {};
-          if (all || listKey === 'imageList') caps.image = mode === 'singleImage2video' ? 1 : Math.min(limits.image ?? 2, mode === 'frames2video' ? 2 : Infinity);
-          if (all || listKey === 'videoList' || mode === 'videoExtend2video') caps.video = limits.video ?? 1;
-          if (all || listKey === 'audioList') caps.audio = limits.audio ?? 1;
-        }
-        return {mode,caps};
+        const kinds = adapter ? adapter.references({...settings, referenceMode:mode}).flatMap(slot => slot.kinds)
+          : ['mixed2video','longVideo2video'].includes(mode) ? ['image','video','audio']
+          : [VIDEO_GEN_MODE_BY_KEY.get(mode)?.listKey?.replace(/List$/, '')];
+        return {mode,kinds};
       });
       return context;
     }
@@ -24321,22 +26102,15 @@ const active=currentWorkspace();
       if (context.scriptTarget && kind !== 'image') return rejected('请选择图片节点');
       if (kind === 'text') return {eligible:true, reason:''};
       if (!['image','video','audio'].includes(kind)) return rejected('此类节点不能用作参考');
-      const name = {image:'图片', video:'视频', audio:'音频'}[kind];
-      const imagesOnly = context.imageTarget || context.textTarget;
-      if (imagesOnly && kind !== 'image') return rejected(context.textTarget ? '文本生成支持文本和图片参考' : '图片生成支持图片和文本参考');
-      if (context.textTarget && !context.imageLimit) return rejected('当前文本模型无法读取参考图，请选择支持多模态的文本模型');
-      const options = imagesOnly ? [{caps:{image:context.imageLimit}}] : context.modes;
-      const match = options.find(option => option.caps[kind] > context.counts[kind]
-        && (imagesOnly || Object.keys(option.caps).every(type => option.caps[type] >= context.counts[type])));
-      if (!match) {
-        const max = Math.max(0, ...options.map(option => option.caps[kind] || 0));
-        if (max && context.counts[kind] >= max) return rejected('最多可引用 ' + max + ' 个' + name, 'limit');
-        return rejected('当前模型或生成方式不支持此' + name + '参考');
+      if ((context.imageTarget || context.textTarget) && kind !== 'image') {
+        return rejected(context.textTarget ? '文本生成支持文本和图片参考' : '图片生成支持图片和文本参考');
       }
+      if (context.audioTarget && kind !== 'audio') return rejected('请选择音频或文本节点');
+      const match = context.modes?.find(option => option.kinds.includes(kind));
       if (kind === 'video' && value && !canvasReferenceVideoUrl(value)) {
         return rejected('这段视频没有可用的素材地址');
       }
-      return {eligible:true, reason:'', mode:match.mode};
+      return {eligible:true, reason:'', mode:match?.mode};
     }
     function canvasReferenceStatus(target, source, context = canvasReferenceContext(target)) {
       const kind = ({prompt:'text',image:'image',model:'video',output:'video',audio:'audio'})[source?.dataset.node];
@@ -24424,6 +26198,7 @@ const active=currentWorkspace();
       renderDockRefs();
       syncAudioGenerateButton();
       syncScriptSubmit();
+      syncPromptSendState();
       return !same;
     }
     // 文本引用的占位图标（三条横线，和文本节点的图标同一套视觉）。
@@ -24452,7 +26227,6 @@ const active=currentWorkspace();
     function addReference(ref) {
       if (!Array.isArray(state.references)) state.references = [];
       state.references.unshift(ref);
-      state.references = state.references.slice(0, 6);
       renderDockRefs();
       scheduleSave();
     }
@@ -24494,17 +26268,21 @@ const active=currentWorkspace();
     // 用户在素材库看到一张永远打不开的图（实测已经攒了 16 条）。
     // 现在图落磁盘、表里只留引用，多大都不丢。
     // 返回 asset id（沿用旧语义，调用方一行都不用改：fetchAssetData(id) 照样能取回图）。
+    async function registerImageAsset(name, media) {
+      const result = await api('/api/assets', {
+        method: 'POST',
+        body: JSON.stringify({name:name || '图片素材', kind:'image', mediaId:media.mediaId, size:`${Math.max(1, Math.round((media.size || 0) / 1024))} KB`}),
+      }).catch(() => null);
+      return result?.asset?.id || '';
+    }
     async function uploadPreviewAsset(name, data) {
       if (!data) return '';
       const file = dataUrlToFile(data, name || '图片素材');
       if (file) {
         const media = await uploadMediaFile(file);
         if (media?.mediaId) {
-          const result = await api('/api/assets', {
-            method: 'POST',
-            body: JSON.stringify({ name: name || '图片素材', kind: 'image', mediaId: media.mediaId, size: `${Math.max(1, Math.round((media.size || 0) / 1024))} KB` }),
-          }).catch(() => null);
-          if (result?.asset?.id) return result.asset.id;
+          const assetId = await registerImageAsset(name, media);
+          if (assetId) return assetId;
         }
       }
       // 落盘失败才退回内联，且只在真的塞得下时才存（否则服务端会静默丢，等于又骗用户一次）。
@@ -24927,9 +26705,9 @@ const active=currentWorkspace();
       if (clicked?.id === 'helpBackdrop') return hideHelp();
       if (clicked?.id === 'modalBackdrop') return closeModal();
       if (!clicked?.closest?.('#nodeMenu, .node-menu')) closeNodeMenu();
-      if (!clicked?.closest?.('#choiceMenu, .select-field')) closeChoiceMenu();
+      if (dockPopover?.panel.id !== 'choiceMenu' && !clicked?.closest?.('#choiceMenu, .select-field')) closeChoiceMenu();
       if (!clicked?.closest?.('#portQuickMenu, .port')) closePortMenu();
-      if (!clicked?.closest?.('#dockToolMenu, [data-dock-tool], [data-dock-tool-menu-anchor]')) closeDockToolMenu();
+      if (dockPopover?.panel.id !== 'dockToolMenu' && !clicked?.closest?.('#dockToolMenu, [data-dock-tool], [data-dock-tool-menu-anchor]')) closeDockToolMenu();
       if (!clicked?.closest?.('#workspaceBtn, #workspacePopover')) $('#workspacePopover')?.classList.remove('open');
       if (!clicked?.closest?.('#profileBtn, #profileMenu')) $('#profileMenu')?.classList.remove('open');
       const moveHit = clicked?.closest?.('[data-move-project]');
@@ -24958,8 +26736,10 @@ const active=currentWorkspace();
         event.preventDefault();
         event.stopPropagation();
         if (quickTool.disabled) return;
-        const owner = $('.flow-node.selected');
-        if (!owner || !['image', 'prompt', 'audio', 'model', 'output'].includes(owner.dataset.node)) return showToast('请先选中一个图片、文本、音频或视频节点', '×');
+        const toolbar = quickTool.closest('#nodeQuickToolbar');
+        const owner = quickToolbarNode();
+        if (!toolbar || toolbar.hidden || !owner || owner.dataset.nodeId !== toolbar.dataset.nodeId) return;
+        if (owner !== singleSelectedNode()) selectNode(owner);
         // 第三个参数 = 触发按钮本身。九宫格下拉要拿它当锚点定位（贴按钮下方居中）。
         return void handleQuickTool(quickTool.dataset.quickTool, owner, quickTool);
       }
@@ -24969,8 +26749,9 @@ const active=currentWorkspace();
         event.stopPropagation();
         const owner = mediaAction.closest('.flow-node');
         if (!owner) return;
-        if (mediaAction.dataset.mediaAction === 'director-open') return window.CanvasFlowDirector?.open?.(owner);
-        if (mediaAction.dataset.mediaAction === 'script-open') return openScriptPanel(owner);
+        if (mediaAction.matches('button.director-node-open[data-media-action="director-open"]')) return openDirectorCanvasNode(owner);
+        if (mediaAction.dataset.mediaAction === 'script-open')
+          return openScriptPanel(owner, mediaAction.classList.contains('is-asset-entry') ? 'assets' : 'shots');
         if (['script-story', 'script-characters', 'script-manual'].includes(mediaAction.dataset.mediaAction)) {
           return void startScriptExample(owner, mediaAction.dataset.mediaAction);
         }
@@ -25012,7 +26793,7 @@ const active=currentWorkspace();
       // ★ 开关语义：点一下展开、**再点一下收起**（与九宫格下拉同一约定）。
       if (id === 'textModelSelectBtn') {
         if (toggleScriptPopover(target)) return;
-        void loadTextModels().then(() => openTextModelMenu(target));
+        openTextModelMenu(target);
         return;
       }
       const dockTool = target.dataset.dockTool;
@@ -25141,7 +26922,7 @@ const active=currentWorkspace();
       if (id === 'assetRatingBtn') return toggleAssetRatingMenu();
       if (id === 'assetViewBtn') return toggleAssetView();
       if (target.matches('[data-asset-rating]')) return chooseAssetRating(target);
-      if (id === 't2iModelSelectBtn') { loadI2tModels().then(() => openChoiceMenu('t2iModel', target)); return; }
+      if (id === 't2iModelSelectBtn') return openRegistryChoiceMenu('t2iModel', target);
       if (id === 'dockSettingsBtn') return toggleInspector();
       if (id === 'dockExpandEditBtn') return setDockExpanded(!isDockExpanded(), true);
       if (id === 'generateBtn') return generateVideo();
@@ -25315,8 +27096,9 @@ const active=currentWorkspace();
         return showToast(`已筛选${labels[filterKind] || '全部'}素材`);
       }
       if (id === 'editTitleBtn') {
+        const canvasEpoch = state.canvasEpoch;
         askText({ title: '修改项目名称', message: '这个名称会同步到本地服务和项目列表。', value: state.projectName, placeholder: '例如：城市夜行 · 片头概念' }).then(next => {
-          if (!next) return;
+          if (!next || canvasEpoch !== state.canvasEpoch) return;
           state.projectName = next;
           $('#projectName').textContent = state.projectName;
           saveProject();
@@ -25374,7 +27156,7 @@ const active=currentWorkspace();
       if (id === 'videoSpecSelectBtn') return openVideoSpecDialog(target);
       if (id === 'referenceModeSelectBtn') return openChoiceMenu('referenceMode', target);
       if (id === 'cameraMoveSelectBtn') return openCameraMotionGallery();
-      if (id === 'audioModelSelectBtn') { loadI2tModels().then(() => openChoiceMenu('audioModel', target)); return; }
+      if (id === 'audioModelSelectBtn') return openRegistryChoiceMenu('audioModel', target);
       if (id === 'audioVoiceSelectBtn') return openAudioVoiceDialog();
       if (id === 'audioSpecSelectBtn') return openAudioSpecPanel(target);
       if (id === 'audioAdvancedBtn') return toggleAudioAdvanced();
@@ -25452,7 +27234,7 @@ const active=currentWorkspace();
     document.addEventListener('canvasflow:port-menu', event => openPortMenu(event.detail || {}));
     document.addEventListener('canvasflow:port-menu-close', () => closePortMenu());
 
-    document.addEventListener('canvasflow:connections-will-change', () => { if (!state.isRestoring) remember(libraryReferenceUndo); });
+    document.addEventListener('canvasflow:connections-will-change', () => { if (!state.isRestoring && !linkingSequenceDrop) remember(libraryReferenceUndo); });
     // 拖动连线到画布空白处松手：在落点弹出节点类型菜单，创建后自动与来源端口连线。
     function createNodeFromPortDrop(type, context) {
       if (!context) return;
@@ -25632,13 +27414,178 @@ const active=currentWorkspace();
       const preview=node.querySelector('.media-preview');preview?.classList.remove('generating');
       const badge=preview?.querySelector('.media-badge');if(badge)badge.textContent='生成失败';scheduleSave();
     };
+    function cleanDirectorComposer(raw={}){
+      const draft={prompt:String(raw.prompt||'').slice(0,24000)};
+      const mentions=window.CanvasFlowSceneMentions.used(draft.prompt,raw.mentions);
+      if(mentions.length)draft.mentions=mentions;
+      if(/^\/media\/[\w.-]+$/.test(raw.reference?.url||''))draft.reference={url:raw.reference.url,name:String(raw.reference.name||'参考图片').slice(0,160)};
+      if(['running','done','error'].includes(raw.status)){draft.status=raw.status;draft.message=String(raw.message||'').slice(0,600);}
+      return draft;
+    }
+    function directorDraft(node){
+      try{return cleanDirectorComposer(JSON.parse(node.dataset.directorComposer||'{}'));}catch{return {prompt:''};}
+    }
+    function saveDirectorDraft(node,change){
+      node.dataset.directorComposer=JSON.stringify(cleanDirectorComposer({...directorDraft(node),...change}));
+      scheduleSave();
+    }
+    function paintDirectorComposer(node){
+      if(!node||singleSelectedNode()!==node)return;
+      const form=$('#directorCanvasComposer'),draft=directorDraft(node),ref=form.querySelector('.director-canvas-ref');
+      const busy=directorCanvasJobs.has(node),uploading=directorAttachJobs.has(node),input=form.querySelector('textarea');
+      if(input.value!==draft.prompt)input.value=draft.prompt;
+      ref.hidden=!draft.reference;
+      const picture=ref.querySelector('img');
+      if(draft.reference){if(picture.getAttribute('src')!==draft.reference.url)picture.src=draft.reference.url;ref.querySelector('span').textContent=draft.reference.name;}
+      else picture.removeAttribute('src');
+      form.querySelector('[type=submit]').disabled=busy||uploading||(!draft.prompt.trim()&&!draft.reference);
+      form.setAttribute('aria-busy',String(busy||uploading));
+      const message=uploading?'正在保存参考图…':draft.status==='running'&&!busy?'上次生成已中断，可以重试。':draft.message||'';
+      form.querySelector('[data-director-notice]').textContent=message;
+    }
+    function syncDirectorModelButton() {
+      directorModelPreference = localStorage.getItem('canvasflow-previs-model') || '';
+      const option = directorModelOptions.find(item => item.value === directorModelPreference && !item.disabled) || directorModelOptions[0];
+      directorModelButton.value = option.value;
+      directorModelButton.querySelector('.dock-model-name').textContent = option.label;
+      directorModelButton.title = '场景调度模型 · ' + option.label;
+    }
+    async function loadDirectorCanvasModels(node){
+      const request=++directorModelRequest;
+      let models=[];
+      try{models=await window.CanvasFlowDirectorModels();}catch{ /* The project text model can still be used. */ }
+      if(request!==directorModelRequest||singleSelectedNode()!==node)return;
+      directorModelOptions = [{value:'', label:'项目文本模型'}, ...models.map(model => ({
+        value:model.id, label:model.name || model.id, disabled:!model.enabled || !model.supportsScene
+      }))];
+      syncDirectorModelButton();
+      directorModelButton.disabled = false;
+      if (dockPopover?.anchor === directorModelButton) openChoiceMenu('directorModel', directorModelButton, true);
+    }
+    function syncDirectorCanvasComposer(node){
+      if(directorComposerNode!==node){
+        directorComposerNode=node;directorModelButton.disabled=true;void loadDirectorCanvasModels(node);
+      } else if (directorModelPreference !== (localStorage.getItem('canvasflow-previs-model') || '')) {
+        syncDirectorModelButton();
+      }
+      paintDirectorComposer(node);
+    }
+    function openDirectorCanvasNode(node){
+      const task=directorCanvasJobs.get(node);
+      if(task&&!task.applied){
+        task.openAfter=true;task.openEpoch=navigationEpoch;
+        showToast('生成完成后将打开这个导演台','ⓘ');return;
+      }
+      return window.CanvasFlowDirector?.open?.(node);
+    }
+    const directorForm=$('#directorCanvasComposer');
+    const selectedDirector=()=>{const node=singleSelectedNode();return node?.dataset.node==='director'?node:null;};
+    const directorInput=directorForm.querySelector('textarea');
+    directorMentionMenu=window.CanvasFlowSceneMentions.bind(directorInput,{
+      objects:()=>{try{return window.CanvasFlowSceneMentions.targets(JSON.parse(selectedDirector()?.dataset.directorProject||'{}'));}catch{return [];}},
+      read:()=>directorDraft(selectedDirector()).mentions,
+      write:mentions=>{const node=selectedDirector();if(node)saveDirectorDraft(node,{prompt:directorInput.value,mentions});}
+    });
+    directorForm.querySelector('textarea').maxLength=24000;
+    directorForm.querySelector('textarea').addEventListener('input',e=>{
+      const node=selectedDirector();if(!node)return;
+      saveDirectorDraft(node,{prompt:e.target.value,...(!directorCanvasJobs.has(node)?{status:''}:{})});paintDirectorComposer(node);
+    });
+    directorForm.querySelector('textarea').addEventListener('keydown',e=>{
+      if(e.key==='Enter'&&!e.shiftKey&&!e.altKey&&!e.isComposing&&e.keyCode!==229){
+        e.preventDefault();directorForm.requestSubmit();
+      }
+    });
+    const directorModelButton = directorForm.querySelector('[data-director-model]');
+    directorModelButton.addEventListener('click', () => openChoiceMenu('directorModel', directorModelButton));
+    directorModelButton.addEventListener('keydown', event => {
+      if (!['ArrowDown','ArrowUp'].includes(event.key)) return;
+      event.preventDefault();
+      if (dockPopover?.anchor !== directorModelButton) openChoiceMenu('directorModel', directorModelButton);
+      $('#choiceMenu [aria-selected="true"]')?.focus();
+    });
+    for(const event of ['canvasflow:models-changed','canvasflow:previs-models-changed'])window.addEventListener(event,()=>{
+      const node=selectedDirector();if(node)void loadDirectorCanvasModels(node);
+    });
+    const directorFile=directorForm.querySelector('[data-director-ref-file]');
+    let directorFileOwner=null;
+    directorForm.querySelector('[data-director-ref-add]').onclick=()=>{directorFileOwner=selectedDirector();directorFile.click();};
+    directorFile.addEventListener('cancel',()=>{directorFileOwner=null;});
+    directorForm.querySelector('[data-director-ref-clear]').onclick=()=>{
+      const node=selectedDirector();if(!node)return;directorAttachJobs.delete(node);
+      saveDirectorDraft(node,{reference:null});paintDirectorComposer(node);positionDockToNode();
+    };
+    async function attachDirectorReference(node,file){
+      if(!node||!file)return;
+      const token={};directorAttachJobs.set(node,token);paintDirectorComposer(node);
+      try{
+        if(!['image/png','image/jpeg','image/webp'].includes(file.type)||file.size>20*1024*1024)throw Error('请选择 20 MB 以内的 PNG、JPEG 或 WebP 图片');
+        const media=await uploadMediaFile(file,{throwOnError:true});
+        if(directorAttachJobs.get(node)!==token||!node.isConnected)return;
+        if(!media?.url)throw Error('参考图片保存失败');
+        saveDirectorDraft(node,{reference:{url:media.url,name:file.name}});
+      }catch(error){if(node.isConnected&&directorAttachJobs.get(node)===token)saveDirectorDraft(node,{status:'error',message:error.message});}
+      finally{if(directorAttachJobs.get(node)===token)directorAttachJobs.delete(node);paintDirectorComposer(node);positionDockToNode();}
+    }
+    directorFile.onchange=()=>{const file=directorFile.files[0],node=directorFileOwner||selectedDirector();directorFileOwner=null;directorFile.value='';void attachDirectorReference(node,file);};
+    directorForm.addEventListener('paste',e=>{const file=[...(e.clipboardData?.files||[])].find(f=>f.type.startsWith('image/'));if(file){e.preventDefault();e.stopPropagation();void attachDirectorReference(selectedDirector(),file);}});
+    directorForm.addEventListener('dragover',e=>{if(e.dataTransfer?.types.includes('Files')){e.preventDefault();e.stopPropagation();}});
+    directorForm.addEventListener('drop',e=>{const file=e.dataTransfer?.files[0];if(file){e.preventDefault();e.stopPropagation();void attachDirectorReference(selectedDirector(),file);}});
+    directorForm.addEventListener('submit',async e=>{
+      e.preventDefault();
+      const node=selectedDirector();if(!node||directorCanvasJobs.has(node)||directorAttachJobs.has(node))return;
+      const draft=directorDraft(node),prompt=draft.prompt.trim();
+      if(!prompt&&!draft.reference)return;
+      const token={},projectId=state.projectId,baseline=node.dataset.directorProject;
+      const owns=()=>directorCanvasJobs.get(node)===token&&node.isConnected&&state.projectId===projectId;
+      const current=()=>owns()&&node.dataset.directorProject===baseline;
+      const status=(value,message)=>{if(owns()){saveDirectorDraft(node,{status:value,message});paintDirectorComposer(node);}};
+      directorCanvasJobs.set(node,token);status('running','正在准备场景…');
+      try{
+        const publish=outputs=>window.CanvasFlowDirectorPublishOutputs({node,prompt,outputs,current:owns,progress:m=>status('running',m)});
+        const resumed=await publish();
+        if(resumed){saveDirectorDraft(node,{status:'done',message:'已保存 '+resumed+' 个媒体到画布',prompt:''});return;}
+        let modelId=directorModelButton.value;
+        if(directorModelButton.disabled){
+          const preferred=localStorage.getItem('canvasflow-previs-model')||'';
+          const models=await window.CanvasFlowDirectorModels();
+          modelId=models.some(m=>m.id===preferred&&m.enabled&&m.supportsScene)?preferred:'';
+        }
+        let projectModelId='';
+        if(!modelId){
+          await loadTextModels();projectModelId=textModelId();
+          if(!projectModelId)throw Error('请先在偏好设置中配置文本模型或场景调度模型。');
+        }
+        const reference=draft.reference?await fetchMediaUrlAsDataUrl(draft.reference.url):'';
+        if(draft.reference&&!reference)throw Error('参考图读取失败，请重新添加图片。');
+        if(!current())throw Error('场景已变更，请根据最新场景重试。');
+        const result=await window.CanvasFlowDirector.generateNodeScene({node,prompt:prompt||'根据参考图片搭建场景。',mentions:draft.mentions,reference,modelId,projectModelId,current,progress:m=>status('running',m)});
+        if(!current())throw Error('场景已变更，本次生成未应用。');
+        remember();node.dataset.directorProject=JSON.stringify(result.project);token.applied=true;
+        const outputCount=result.outputs?.length?await publish(result.outputs):0;
+        if(!owns())return;
+        const latest=directorDraft(node),change={status:'done',message:outputCount?'已保存 '+outputCount+' 个媒体到画布':result.read?result.message:result.preview?'场景已生成，可打开导演台继续编辑。':'场景已生成，可打开导演台查看。当前未更新封面。'};
+        if(latest.prompt===draft.prompt)change.prompt='';
+        if(latest.reference?.url===draft.reference?.url)change.reference=null;
+        saveDirectorDraft(node,change);
+        if(result.preview){
+          try{await window.CanvasFlowDirectorPreview({...result.preview,node});}
+          catch{status('done','场景已生成，预览图保存失败。');}
+        }
+      }catch(error){status('error',error.message||'场景生成失败，请重试。');}
+      finally{if(directorCanvasJobs.get(node)===token){
+        const mayOpen=owns();
+        directorCanvasJobs.delete(node);paintDirectorComposer(node);positionDockToNode();
+        if(mayOpen&&token.applied&&token.openAfter&&token.openEpoch===navigationEpoch&&selectedDirector()===node&&node.offsetParent)void openDirectorCanvasNode(node);
+      }}
+    });
     function setDirectorNodePreview(node, url) {
       const stage = node?.querySelector('.director-node-stage');
       if (!stage || !url) return;
       let image = stage.querySelector('.director-node-preview');
-      if (!image) { image = document.createElement('img'); image.className = 'director-node-preview'; image.alt = '导演台场景预览'; image.draggable = false; image.dataset.mediaAction = 'director-open'; stage.prepend(image); }
+      if (!image) { image = document.createElement('img'); image.className = 'director-node-preview'; image.alt = '导演台场景预览'; image.draggable = false; stage.prepend(image); }
       image.src = url; stage.classList.add('has-preview'); node.dataset.previewMedia = url;
-      image.onload = () => { if(image.naturalWidth&&image.naturalHeight)stage.style.aspectRatio=String(image.naturalWidth/image.naturalHeight);window.CanvasFlowConnections?.draw?.(); };
+      image.onload = () => { window.CanvasFlowConnections?.draw?.();if(node===singleSelectedNode())positionDockToNode(); };
     }
     const directorPreviewRequests = new WeakMap();
     window.CanvasFlowDirectorPreview = async ({dataUrl,node}) => {
@@ -25650,23 +27597,52 @@ const active=currentWorkspace();
       if (state.projectId !== projectId || !document.contains(node) || directorPreviewRequests.get(node) !== request || node.dataset.directorProject !== revision) return false;
       setDirectorNodePreview(node, media.url); scheduleSave(); return true;
     };
-    window.CanvasFlowDirectorSnapshot = async ({dataUrl,node,width,height}) => {
+    const pendingDirectorOutputs=new WeakMap();
+    window.CanvasFlowDirectorPublishOutputs=async ({node,prompt,outputs,current,progress})=>{
+      if(!node)return null;
+      let job=pendingDirectorOutputs.get(node);
+      if(outputs?.length){
+        job={prompt,outputs,next:0,projectId:state.projectId,revision:node.dataset.directorProject};pendingDirectorOutputs.set(node,job);
+      }else if(!job||job.prompt!==prompt||job.projectId!==state.projectId||job.revision!==node.dataset.directorProject){
+        pendingDirectorOutputs.delete(node);return null;
+      }
+      const active=()=>current()&&pendingDirectorOutputs.get(node)===job&&node.isConnected&&state.projectId===job.projectId&&job.revision===node.dataset.directorProject;
+      try{
+        for(;job.next<job.outputs.length;job.next++){
+          if(!active())throw Error('已切换场景或画布');
+          const value=job.outputs[job.next];
+          progress('正在保存到画布 '+(job.next+1)+' / '+job.outputs.length+'…');
+          if(value.continueFrom && !nodeHasUsableVideo(stage.querySelector('[data-node-id="'+CSS.escape(value.continueFrom)+'"]')))throw Error('指定的续接视频节点不在当前画布或还没有成片');
+          const save=value.op==='record'?window.CanvasFlowDirectorExport:window.CanvasFlowDirectorSnapshot;
+          await save({...value,node,current:active,agent:true});
+          job.outputs[job.next]=null;
+        }
+        pendingDirectorOutputs.delete(node);return job.outputs.length;
+      }catch(error){throw Error('已保存 '+job.next+'/'+job.outputs.length+' 个媒体。'+error.message+'。使用相同提示词重试可继续保存。');}
+    };
+    window.CanvasFlowDirectorSnapshot = async ({dataUrl,blob,node,width,height,name,agent,current}) => {
       const projectId=state.projectId;
-      const file=new File([await(await fetch(dataUrl)).blob()],'director-view-'+Date.now()+'.png',{type:'image/png'});
+      const file=new File([blob||await(await fetch(dataUrl)).blob()],'director-view-'+Date.now()+'.png',{type:'image/png'});
       const media=await uploadMediaFile(file);
       if(!media?.url)throw Error('截图上传失败');
-      if(state.projectId!==projectId)throw Error('画布已切换，截图没有插入其他项目');
-      const output=addNode('image',{near:{left:(parseFloat(node?.style.left)||0)+(node?.offsetWidth||320)+80,top:parseFloat(node?.style.top)||0},title:'导演台截图',silent:true});
+      if(state.projectId!==projectId || (current&&!current()))throw Error('画布已切换，截图没有插入其他项目');
+      const near={left:(parseFloat(node?.style.left)||0)+(node?.offsetWidth||320)+80,top:parseFloat(node?.style.top)||0};
+      const output=agent?appendNode('image',{...near,title:name||'导演台截图'}):addNode('image',{near,title:'导演台截图',silent:true});
       if(!output)throw Error('无法创建截图节点');
       setMediaNodeImageUrl(output,media.url,'导演台截图','','截图');
       output.dataset.sourceDirectorId=node?.dataset.nodeId||'';
       output.dataset.aspectRatio=width+':'+height;
+      if(agent){
+        if(!window.CanvasFlowConnections?.connect?.(node.querySelector('.port-right'),output.querySelector('.port-left'))){output.remove();throw Error('无法连接截图与导演节点');}
+        nudgeOffOccupiedSpot(output);state.nodeCount=$$('.flow-node').length;updateNodeCount();
+      }
       scheduleSave();return {url:media.url,nodeId:output.dataset.nodeId};
     };
     function directorShareContext(node){if(state.projectLoadPending)throw Error('项目尚未加载完成');const nodeId=node?.dataset.nodeId;if(!nodeId)throw Error('请从项目画布打开预演台');return {projectId:state.projectId,nodeId};}
 
-    window.CanvasFlowDirectorSceneQuote = async ({modelId,prompt,project,selectedId,referenceImage}) => {
+    window.CanvasFlowDirectorSceneQuote = async ({modelId,prompt,mentions,project,selectedId,referenceImage}) => {
       const id=modelId||textModelId()||undefined;
+      if(mentions?.length)prompt=window.CanvasFlowSceneMentions.instruction(prompt,mentions,window.CanvasFlowSceneMentions.targets(project));
       const instruction=window.DirectorSceneAgent.request({prompt:prompt||'描述想搭建的场景',project,selectedId,reference:'',feedback:null});
       const q=await getGenerationQuote('/api/ai/text-generate',{modelId:id,purpose:'scene_agent',prompt:instruction});
       let vision=null;if(referenceImage)vision=await getGenerationQuote('/api/ai/image-to-text',{modelId:id,instruction:'描述图片中人物、道具、空间位置及构图，用于搭建3D预演场景。若有画笔、箭头、框选或文字标注，请同时解释标注指向的对象、移动方向和调整意图；标注属于用户调整要求，不要把它当作场景中的实体。'});
@@ -25703,8 +27679,9 @@ const active=currentWorkspace();
       await loadFavoriteItems();if($('.profile-center-tab[data-profile-tab="favorites"]')?.classList.contains('active'))renderFavoritesInto($('#profileCenterBody'),state.favoriteItems||[]);
       notifyDirectorAssets();return result.model;
     };
-    window.CanvasFlowDirectorBuildScene = async ({prompt,scene,referenceImage,modelId,previs,project,selectedId,feedback,feedbackImage}) => {
+    window.CanvasFlowDirectorBuildScene = async ({prompt,mentions,scene,referenceImage,modelId,previs,project,selectedId,feedback,feedbackImage,directorNodeId}) => {
       const projectId=state.projectId;
+      if(mentions?.length)prompt=window.CanvasFlowSceneMentions.instruction(prompt,mentions,window.CanvasFlowSceneMentions.targets(project||{objects:scene}),!!feedback);
       if(previs){const models=await window.CanvasFlowDirectorModels();const chosen=models.find(m=>m.id===modelId);if(!chosen)throw Error('请在预演台选择已勾选的模型');if(!chosen.enabled||!chosen.supportsScene)throw Error('该模型未启用或不支持场景调度，请选择文本模型');if(state.projectId!==projectId)throw Error('画布已切换，请重新提交');}
       let reference='';
       if(referenceImage){
@@ -25720,11 +27697,16 @@ const active=currentWorkspace();
         if(state.projectId!==projectId)throw Error('画布已切换，请重新提交');
       }
       const instruction=window.DirectorSceneAgent?.request?window.DirectorSceneAgent.request({prompt,project:project||{objects:scene||[],sequence:{fps:24,durationFrames:240}},selectedId,reference,feedback}):'你是3D预演场景搭建助手。只返回JSON：{"message":"简短说明","objects":[{"kind":"character|camera|geometry","name":"名称","bodyType":"sam|female|muscular|slim|broad|child|teen|chibi","type":"box|sphere|cylinder|torus|cone|pyramid","position":[x,y,z],"rotation":[角度x,角度y,角度z],"scale":[1,1,1],"color":"#rrggbb","pose":"站立|思考|单膝跪|双膝跪|招手|伸手","target":[0,1.2,0],"fov":50}]}。Y为竖直向上，地面Y=0，人物身高1.83米。objects每一项必须带operation字段：新增用add；修改现有对象用update并附上现有id，kind保持不变。update只传需要改的字段，不复制现有对象。最多30个对象，不执行代码。相机应朝向人物。现有场景：'+JSON.stringify(scene).slice(0,16000)+'\n参考图：'+reference+'\n用户要求：'+prompt;
-      const result=await api('/api/ai/text-generate',{method:'POST',throwOnError:true,body:JSON.stringify({modelId:modelId||textModelId()||undefined,purpose:'scene_agent',prompt:instruction})});
+      let sourceContext='';
+      if(/续接|接着.{0,10}(视频|录像|上一段)|延续.{0,10}(视频|镜头)|continue.{0,16}(video|recording|clip)/i.test(prompt)){
+        const videos=$$('.flow-node',stage).filter(nodeHasUsableVideo).map(el=>({id:el.dataset.nodeId,name:nodeLabelEl(el)?.textContent||'',fromThisDirector:el.dataset.sourceDirectorId===directorNodeId}));
+        sourceContext='\n当前画布可续接的视频（仅在用户指定时传 continue_from）：'+JSON.stringify(videos);
+      }
+      const result=await api('/api/ai/text-generate',{method:'POST',throwOnError:true,body:JSON.stringify({modelId:modelId||textModelId()||undefined,purpose:'scene_agent',prompt:instruction+sourceContext})});
       if(state.projectId!==projectId)throw Error('画布已切换，生成结果没有应用到其他项目');
       return result?.text||'';
     };
-    window.CanvasFlowDirectorExport = async ({blob,name,node,duration,width,height,posterDataUrl,destination}) => {
+    window.CanvasFlowDirectorExport = async ({blob,name,node,duration,width,height,posterDataUrl,destination,continueFrom,agent,current}) => {
       const projectId=state.projectId;
       const media=await uploadMediaFile(new File([blob],name,{type:blob.type||'video/webm'}));
       const url=media?.url||media?.mediaUrl||(media?.mediaId?'/media/'+encodeURIComponent(media.mediaId):'');
@@ -25736,13 +27718,15 @@ const active=currentWorkspace();
         const poster=await uploadMediaFile(new File([await(await fetch(posterDataUrl)).blob()],name+'.jpg',{type:'image/jpeg'}));
         posterUrl=poster?.url||'';
       }
-      if(state.projectId!==projectId||!document.contains(node))throw new Error('原画布或导演台已变更，视频未插入其他项目');
+      if(state.projectId!==projectId||!document.contains(node)||(current&&!current()))throw new Error('原画布或导演台已变更，视频未插入其他项目');
+      if(continueFrom&&!nodeHasUsableVideo(stage.querySelector('[data-node-id="'+CSS.escape(continueFrom)+'"]')))throw Error('续接视频节点已变更');
       remember();
       const output=appendNode('output',{left:(parseFloat(node?.style.left)||0)+(node?.offsetWidth||320)+80,top:parseFloat(node?.style.top)||0});
       if(!output)throw new Error('创建视频节点失败');
       const label=nodeLabelEl(output);if(label)label.textContent='导演台预演视频';
       const copy=output.querySelector('.node-copy');if(copy)copy.textContent=duration.toFixed(2)+' 秒 · '+width+' × '+height+' · 机位预演';
       output.dataset.previewName=name;output.dataset.sourceDirectorId=node?.dataset.nodeId||'';
+      if(continueFrom)output.dataset.directorContinueFromNodeKey=continueFrom;
       if(posterUrl)output.dataset.previewMedia=posterUrl;
       setOutputVideoPreview(output,url,posterUrl || posterDataUrl);
       output.dataset.generated='true';output.dataset.jobStatus='completed';output.dataset.mediaRatio=String(height/width);
@@ -25754,7 +27738,7 @@ const active=currentWorkspace();
       if(!sourcePort||!targetPort||!window.CanvasFlowConnections?.connect?.(sourcePort,targetPort)){
         output.remove();throw new Error('无法建立导演台与视频的引用连线，请下载备份后重试');
       }
-      state.nodeCount=document.querySelectorAll('.flow-node').length;updateNodeCount();selectNode(output);placeNewNode(output);scheduleSave();
+      state.nodeCount=document.querySelectorAll('.flow-node').length;updateNodeCount();if(agent)nudgeOffOccupiedSpot(output);else{selectNode(output);placeNewNode(output);}scheduleSave();
       if(destination==='film'){
         const projectId=state.projectId,draft=Boolean(state.projectIsDraft),headers=workspaceHeader();
         const filmCall=args=>api('/api/film/action',{method:'POST',headers,body:JSON.stringify({projectId,draft,args}),throwOnError:true});
@@ -25810,7 +27794,7 @@ const active=currentWorkspace();
         if (node.dataset.node === 'prompt') {
           // ★ 过统一清洗：上游文本节点的正文一般不会被污染，但「引用该节点生成」会把源节点的
           //   copy（可能正是结果命名）抄进新节点正文 —— 这里兜一道，别让污染顺着连线传下去。
-          const copy = resolvePromptTokens(sanitizePromptSource(textNodeText(node)));
+          const copy = resolvePromptTokens(sanitizePromptSource(textNodeText(node)), 0, options.cameraPresets);
           if (copy) { texts.push(copy); labels.push('提示词'); inputs.push(`提示词：${copy.slice(0, 60)}`); }
           else { labels.push('提示词（空）'); inputs.push('提示词：（空白）'); }
         } else if (node.dataset.node === 'image') {
@@ -25834,7 +27818,7 @@ const active=currentWorkspace();
       // （`syncInspectorToNode`），那不是"用户这次写的提示词"——混进来会把上游正文顶掉。
       const ownPrompt = output?.dataset.mediaPromptAbsent ? '' : output?.dataset.mediaPrompt ?? (output && output.dataset.nodeId !== state.activeNodeId
         ? state.modelPrompt : promptInput?.value);
-      const inspectorText = options.includeDock === false || !ownPrompt?.trim() ? '' : resolvePromptTokens(output?.dataset.mediaPromptMentions ? promptWithMediaReferences(output,ownPrompt,false,options.slots) : ownPrompt);
+      const inspectorText = options.includeDock === false || !ownPrompt?.trim() ? '' : resolvePromptTokens(output?.dataset.mediaPromptMentions ? promptWithMediaReferences(output,ownPrompt,false,options.slots) : ownPrompt, 0, options.cameraPresets);
       // The dock textarea is the prompt itself, not an upstream card: it feeds generation but is
       // never listed in the card's input summary (only wired cards are).
       if (inspectorText && !texts.some(text => text === inspectorText)) texts.unshift(inspectorText);
@@ -26009,7 +27993,7 @@ const active=currentWorkspace();
       }
       if (job.status === 'failed') {
         if (pill) { pill.textContent = depth ? '提取失败' : '生成失败'; pill.className = 'status-pill error'; }
-        if (time) time.textContent = depth ? (job.recoverable ? '可继续取回' : '请检查来源视频或服务配置') : '可右键重试';
+        if (time) time.textContent = depth ? (job.recoverable ? '可继续取回' : '请检查来源视频或服务配置') : (output.dataset.dubbingJobId ? '可从来源视频重新翻配' : '可右键重试');
         if (depth && job.recoverable && preview && job.id) {
           const recover = document.createElement('button');
           recover.type = 'button';
@@ -26253,7 +28237,7 @@ const active=currentWorkspace();
       let dialog;
       dialog = window.openCanvasFlowAudioLibrary({
         kind:'voice', library:catalog(library), mine:catalog(mine), selected:saved,
-        limit:config.maxReferenceAudios, icons:AUDIO_VOICE_ICONS,
+        icons:AUDIO_VOICE_ICONS,
         loadMine:async () => {
           const assets = await window.createRoleVoiceService(() => !!dialog?.open).mine();
           return catalog([...mine,...assets.map(item => normalize({...item,id:'asset:'+item.id}))]);
@@ -26706,7 +28690,7 @@ const active=currentWorkspace();
     function speechVoiceProperty() {
       if (audioModeId() !== 'speech') return null;
       // These catalog keys select bundled preview recordings, never a provider model.
-      if (!currentAudioModel()) return {voiceConfig:{filterModelKey:'seed-audio-1.0', maxReferenceAudios:3, submitMode:'speakers'}};
+      if (!currentAudioModel()) return {voiceConfig:{filterModelKey:'seed-audio-1.0', submitMode:'speakers'}};
       const properties = officialAudioSchema()?.properties;
       return properties?.voiceCard || properties?.voice || null;
     }
@@ -26912,7 +28896,7 @@ const active=currentWorkspace();
       if (!node || !button || button.textContent === '…') return;
       const {mode,voiceDesignMode,inputType} = audioComposerSettings(node);
       const clone = mode === 'voice-design' && voiceDesignMode === 'clone';
-      button.textContent = clone ? '生成音色' : '↑';
+      button.textContent = '↑';
       button.setAttribute('aria-label', clone ? '生成音色' : '生成音频');
       const count = promptInput?.value.length || 0;
       const limit = audioPromptLimit();
@@ -26933,14 +28917,11 @@ const active=currentWorkspace();
         }
       } else {
         const lyrics = mode === 'music' && inputType === 'lyrics';
-        const text = promptInput?.value.trim() || (lyrics ? '' : collectGenerationPrompt(node));
-        const characters = Array.from(text).length;
+        const text = promptInput?.value.trim() || collectGenerationPrompt(node);
         if (!text) reason = lyrics ? '请输入歌词' : '请输入提示词';
-        else if (mode === 'voice-design' && (characters < 20 || characters > limit)) reason = '音色描述需要 20～1000 字';
-        else if (officialAudioSchema() && characters > limit) reason = '当前模型最多支持 ' + limit + ' 字';
       }
       button.disabled = !!reason || !!node.querySelector('.audio-media-preview.generating');
-      button.title = reason || '生成音频';
+      button.title = reason || (clone ? '生成音色' : '生成音频');
     }
 
     function closeAudioParameterMenu() {
@@ -27026,10 +29007,7 @@ const active=currentWorkspace();
         }
       };
       render(); document.body.append(panel);
-      anchor.setAttribute('aria-expanded','true');
-      const rect = anchor.getBoundingClientRect();
-      panel.style.left = Math.max(6,Math.min(innerWidth - panel.offsetWidth - 6, rect.left)) + 'px';
-      panel.style.top = Math.max(6,rect.bottom + panel.offsetHeight + 6 <= innerHeight ? rect.bottom + 4 : rect.top - panel.offsetHeight - 4) + 'px';
+      attachDockPopover(panel, anchor, closeAudioParameterMenu, {preferBelow:true, gap:4});
       (search || list.querySelector('button:enabled'))?.focus({preventScroll:true});
     }
 
@@ -27090,10 +29068,6 @@ const active=currentWorkspace();
         if (key === 'styleTags') { closeAudioParameterMenu(); return openAudioStyleLibrary(); }
         openAudioParameterMenu(button,key);
       });
-      document.addEventListener('pointerdown', event => {
-        if (!event.target.closest('#audioParameterMenu,[data-audio-param]')) closeAudioParameterMenu();
-      },true);
-      window.addEventListener('resize',closeAudioParameterMenu);
       new ResizeObserver(drawAudioRecording).observe($('#audioCloneRecorder'));
       window.addEventListener('pagehide',disposeAudioRecording);
     }
@@ -27164,19 +29138,24 @@ const active=currentWorkspace();
       drawAudioRecording();
     }
 
-    function audioRecordingFile(session) {
-      const buffer = new ArrayBuffer(44 + session.frames * 2), view = new DataView(buffer);
+    function monoPcmWave(chunks, frames, sampleRate) {
+      const buffer = new ArrayBuffer(44 + frames * 2), view = new DataView(buffer);
       const label = (at,text) => [...text].forEach((char,index) => view.setUint8(at+index,char.charCodeAt(0)));
       label(0,'RIFF'); view.setUint32(4,buffer.byteLength-8,true); label(8,'WAVE'); label(12,'fmt ');
       view.setUint32(16,16,true); view.setUint16(20,1,true); view.setUint16(22,1,true);
-      view.setUint32(24,session.context.sampleRate,true); view.setUint32(28,session.context.sampleRate*2,true);
-      view.setUint16(32,2,true); view.setUint16(34,16,true); label(36,'data'); view.setUint32(40,session.frames*2,true);
+      view.setUint32(24,sampleRate,true); view.setUint32(28,sampleRate*2,true);
+      view.setUint16(32,2,true); view.setUint16(34,16,true); label(36,'data'); view.setUint32(40,frames*2,true);
       let index = 44;
-      for (const chunk of session.chunks) for (const sample of chunk) {
+      for (const chunk of chunks) for (const sample of chunk) {
         const value = Math.max(-1,Math.min(1,sample));
         view.setInt16(index,value * (value < 0 ? 32768 : 32767),true); index += 2;
       }
-      return new File([buffer],'音色录音.wav',{type:'audio/wav'});
+      return buffer;
+    }
+
+    function audioRecordingFile(session) {
+      const wave = monoPcmWave(session.chunks, session.frames, session.context.sampleRate);
+      return new File([wave],'音色录音.wav',{type:'audio/wav'});
     }
 
     function drawAudioRecording() {
@@ -27912,7 +29891,6 @@ const active=currentWorkspace();
         return `${row.label} ${option?.label || ''}`;
       }).filter(Boolean).join('，');
     }
-    function positionAudioSpecPanel(holder, anchor) { placeFloatingPanel(holder, anchor, 480, 420); }
     function closeAudioSpecPanel() {
       $('.audio-spec-popover')?.remove();
       $('#audioSpecSelectBtn')?.setAttribute('aria-expanded', 'false');
@@ -27947,8 +29925,7 @@ const active=currentWorkspace();
             ? '这个模型的参数都在底栏其它控件里（情绪 / 音色）。'
             : '当前音频模型没有可配置的规格选项。'}</div></div>`;
       document.body.appendChild(holder);
-      positionAudioSpecPanel(holder, anchor);
-      anchor?.setAttribute('aria-expanded', 'true');
+      attachDockPopover(holder, anchor, closeAudioSpecPanel, {gap:10});
       holder.addEventListener('click', event => {
         const btn = event.target.closest('[data-audio-spec-row]');
         if (!btn) return;
@@ -27970,14 +29947,6 @@ const active=currentWorkspace();
           showToast(value ? `已设置：${value}` : '已清空该参数', '♪');
         });
       });
-      const onOutside = event => {
-        if (!document.contains(holder)) { document.removeEventListener('pointerdown', onOutside, true); return; }
-        if (holder.contains(event.target) || anchor?.contains(event.target)) return;
-        holder.remove();
-        anchor?.setAttribute('aria-expanded', 'false');
-        document.removeEventListener('pointerdown', onOutside, true);
-      };
-      setTimeout(() => document.addEventListener('pointerdown', onOutside, true), 0);
     }
     function currentAudioModel() {
       const models = audioModelsForTool(readCurrentAudioFields().voiceDesignMode);
@@ -28151,11 +30120,6 @@ const active=currentWorkspace();
       // An older local service only implements the original speech contract.
       return ['speech'];
     }
-    function audioComposerReferenceLimit(model, mode, designMode = 'text') {
-      if (!model) return 1;
-      if (mode === 'voice-design' && designMode === 'clone') return model.audioWorkflow?.designModes?.includes('clone') ? 1 : 0;
-      return Number(model.audioWorkflow?.referenceLimit) || 0;
-    }
     const audioModeLabels = { speech:'配音旁白', music:'音乐配乐', 'sound-effect':'音效', 'voice-design':'音色生成' };
     const submittingAudioNodes = new WeakSet();
     async function generateAudioIntoNode() {
@@ -28176,14 +30140,10 @@ const active=currentWorkspace();
         if (!model || !audioModesForModel(model).includes(composer.mode)) throw Error('请先为' + label + '选择已接入的音频模型');
         const draft = $('#promptInput')?.value?.trim() || '';
         const lyrics = composer.mode === 'music' && composer.inputType === 'lyrics';
-        if (lyrics && !draft) throw Error('请输入歌词');
-        const text = lyrics ? draft : audioReferencePrompt(node, collectGenerationPrompt(node, [draft]));
+        const text = audioReferencePrompt(node, collectGenerationPrompt(node, [draft]));
+        if (lyrics && !text) throw Error('请输入歌词');
         const clone = composer.mode === 'voice-design' && composer.voiceDesignMode === 'clone';
         if (!text && !clone) throw Error('请先填写' + label + '的内容，或连接一个文本节点');
-        const characters = Array.from(text).length;
-        if (!clone && (composer.mode === 'voice-design' || officialAudioSchema()) && characters > audioPromptLimit()) throw Error('当前模型最多支持 ' + audioPromptLimit() + ' 字');
-        if (composer.mode === 'voice-design' && !clone && characters < 20)
-          throw Error('音色描述需为 20–1000 字');
         const roleVoice = composer.mode === 'speech' ? readRoleVoice(node.dataset.roleVoice) : null;
         const role = roleVoice ? canvasRoleVoicePayload(roleVoice, text) : null;
         const spec = audioSpecPayload();
@@ -28207,11 +30167,12 @@ const active=currentWorkspace();
         }
         const recording = clone ? await audioComposerRecordedReference(node) : '';
         if (recording) payload.audioComposer.recorded = true;
-        payload.sourceAudios = recording ? [recording] : await canvasflowVideoAudioInputs(node, true);
+        payload.sourceAudios = await canvasflowVideoAudioInputs(node, true);
+        if (recording) payload.sourceAudios.unshift(recording);
         if (payload.sourceAudios.length < (readCurrentAudioFields(node).requiredAudioReferences || 0))
           throw Error('准备节点的参考音频缺失，请检查画布连线');
         if (!generationContextActive(context)) return;
-        if (clone && payload.sourceAudios.length !== 1) throw Error('请选择一段参考音频用于音色克隆');
+        if (clone && !payload.sourceAudios.length) throw Error('请选择用于音色克隆的参考音频');
         button = $('#generateAudioBtn');
         if (button && node.classList.contains('selected')) { button.disabled = true; button.innerHTML = '<span class="spinner image-spinner"></span>'; }
         preview?.classList.add('generating');
@@ -28375,7 +30336,8 @@ const active=currentWorkspace();
       const result = await api('/api/ai/models', {throwOnError});
       if (Array.isArray(result?.models?.i2t)) state.visionTextModelIds = new Set(result.models.i2t.map(model => model.id));
       state.t2iModels = result?.models?.t2i || [];
-      state.videoModels = result?.models?.video || [];
+      const videoModels = result?.models?.video || [];
+      state.videoModels = videoModels.filter(model => model.videoProfile !== 'comfyui-video-edit');
       state.audioModels = result?.models?.tts || [];
       // 后台停用/删除已选模型时，自动回退到第一个可用模型，保证调用始终命中有效条目。
       if (!state.t2iModels.some(model => model.id === t2iModelId())) localStorage.setItem('canvasflow-t2i-model', state.t2iModels[0]?.id || '');
@@ -28403,7 +30365,7 @@ const active=currentWorkspace();
       // 模型能力刚刷新过 → 底栏摘要里的画质段要跟着重算（可能从档位名变成「画质不生效」）。
       syncImageDockLabels();
       if (relightSession) syncRelightEditor();
-      return state.videoModels;
+      return videoModels;
     }
     // Registry sync heartbeat: admin-side enable/disable/add/delete (possibly from another
     // window) reaches the canvas within 30s or immediately on window focus — the labels can
@@ -28430,6 +30392,45 @@ const active=currentWorkspace();
 
       syncImageDockLabels();
     }
+    function collectTextGenerationPrompt(node) {
+      const instruction = resolvePromptTokens(promptInput?.value).trim();
+      const upstream = collectUpstreamInputs(node, {includeDock:false}).prompt;
+      return [...new Set([upstream, instruction].filter(Boolean))].join('\n\n');
+    }
+
+    function hasImageGenerationPrompt(prompt, presetScene) {
+      const text = prompt.trim();
+      return Boolean(presetScene || (text && text !== IMAGE_PROMPT_PLACEHOLDER));
+    }
+
+    function syncPromptSendState() {
+      const node = singleSelectedNode();
+      const type = node?.dataset.node;
+      if (type !== 'image' && type !== 'prompt') return;
+
+      const image = type === 'image';
+      const button = $(image ? '#generateImageBtn' : '#generateTextBtn');
+      if (!button) return;
+      const label = image ? '生成图片' : '生成文本';
+      const busy = image ? Boolean(node.dataset.imageSubmitting || node.dataset.resumingJob) : textGenerationPending;
+      let reason = '';
+      if (busy) reason = node.dataset.resumingJob ? '正在恢复上次生成结果' : '正在' + label;
+      else if (canvasReferencePicker?.target === node) reason = '正在选择参考，完成选择后可发送';
+      else if (image && !hasImageGenerationPrompt(collectImagePrompt(node), node.dataset.presetScene)) {
+        reason = '请描述想生成的图片内容或连接上游文本';
+      } else if (!image && !collectTextGenerationPrompt(node)) {
+        reason = '请填写生成要求或连接一个提示词节点';
+      }
+
+      button.disabled = Boolean(reason);
+      button.title = reason || label;
+      if (button.classList.contains('is-busy') !== busy) {
+        button.classList.toggle('is-busy', busy);
+        if (busy) button.innerHTML = '<span class="spinner image-spinner" aria-hidden="true"></span>';
+        else button.textContent = '↑';
+      }
+    }
+
     // 文本节点底部面板的发送：底部输入框写的是「要求」，交给语言大模型生成正文，再写回当前文本节点。
     // 正文只落在节点卡片里，不回写底部输入框；在底部输入也不会覆盖节点正文（见 bindPromptInput / syncInspectorToNode）。
     async function generateTextIntoNode() {
@@ -28438,14 +30439,12 @@ const active=currentWorkspace();
       if (canvasReferencePicker?.target === node) return showToast('正在选择参考，完成选择后可发送', 'ⓘ');
       const context = generationContext(node);
       promptInput = $('#promptInput') || promptInput;
-      const instruction = resolvePromptTokens(promptInput?.value).trim();
-      const upstream = collectUpstreamInputs(node, {includeDock:false}).prompt;
-      const prompt = [...new Set([upstream, instruction].filter(Boolean))].join('\n\n');
+      const prompt = collectTextGenerationPrompt(node);
       if (!prompt) return showToast('请填写生成要求或连接一个提示词节点', '✦');
       if (isStandaloneFile()) return showToast('请通过 server.py 启动本地服务后使用大模型生成', '×');
-      const button = $('#generateTextBtn');
-      if (button?.disabled) return;
-      if (button) { button.disabled = true; button.innerHTML = '<span class="spinner image-spinner"></span>'; }
+      if (textGenerationPending) return;
+      textGenerationPending = true;
+      syncPromptSendState();
       showToast('正在调用大模型生成文本…', '✦');
       const payload = { prompt };
       let result = null;
@@ -28463,7 +30462,8 @@ const active=currentWorkspace();
       } catch (error) {
         result = { error: error.message };
       } finally {
-        if (button) { button.disabled = false; button.textContent = '↑'; }
+        textGenerationPending = false;
+        syncPromptSendState();
       }
       if (!generationContextActive(context)) return;
       const text = result?.text?.trim();
@@ -28500,7 +30500,14 @@ const active=currentWorkspace();
     async function applyGeneratedImage(node, imageData, promptText, result = {}, batchAction = '') {
       if (!node || !imageData) return;
       const context = generationContext(node);
+      const draft = result.outpaint || null;
+      if (draft) node.dataset.outpaintDraft=JSON.stringify(draft);
+      else delete node.dataset.outpaintDraft;
       const name = `AI生成图片 · ${String(promptText || '').slice(0, 72)}`;
+      if (result.presetScene === '720_panoramic') {
+        node.dataset.imageProjection = 'equirectangular';
+        node.dataset.aspectRatio = PANORAMA_ASPECT;
+      }
       let mediaUrl = result.imageUrl?.startsWith('/media/') ? result.imageUrl : '';
       if (batchAction && !mediaUrl) {
         // Older providers return inline pixels. Each stack entry needs a durable URL.
@@ -28537,7 +30544,7 @@ const active=currentWorkspace();
         }).then(saved => {
           if (saved?.asset?.id && generationContextActive(context)) {
             if (node.dataset.previewMedia === mediaUrl) node.dataset.previewAsset = saved.asset.id;
-            pushImageHistory(node, saved.asset.id);
+            pushImageHistory(node, saved.asset.id, draft);
             scheduleSave();
           }
         }).catch(() => {});
@@ -28549,7 +30556,7 @@ const active=currentWorkspace();
       uploadPreviewAsset(`AI生成图片 · ${String(promptText || '').slice(0, 24)}`, imageData).then(assetId => {
         if (assetId && generationContextActive(context)) {
           if (preview?.dataset.previewData === imageData) node.dataset.previewAsset = assetId;
-          pushImageHistory(node, assetId);
+          pushImageHistory(node, assetId, draft);
           scheduleSave();
         }
       });
@@ -28654,7 +30661,8 @@ const active=currentWorkspace();
           if (!url) throw new Error('已完成，但服务端没有返回图片地址');
           const data = await fetchMediaUrlAsDataUrl(url);
           if (!data) throw new Error('图片已生成但读取失败，请重试');
-          return { image: data, imageUrl: url, jobId, model: job.provider || '' };
+          return { image: data, imageUrl: url, jobId, model: job.provider || '',
+            ...(job.presetScene ? {presetScene:job.presetScene} : {}) };
         }
         if (job.status === 'failed') throw new Error(job.error || '生图失败');
       }
@@ -28677,7 +30685,7 @@ const active=currentWorkspace();
       });
       if (!submitted?.jobId) {
         // 旧服务端（响应无 jobId）→ 回落到「一次请求等结果」的老行为。
-        if (submitted?.image) return submitted;
+        if (submitted?.image) return {...submitted, presetScene:payload.presetScene};
         throw new Error(submitted?.message || '生图失败');
       }
       bindGenerationJob(options.node, submitted.jobId, context);
@@ -28789,6 +30797,7 @@ const active=currentWorkspace();
         const owned = { ...context, node };
         const preview = node.querySelector(job.kind === 'audio' ? '.audio-media-preview' : '.media-preview');
         node.dataset.resumingJob = job.id;
+        syncPromptSendState();
         bindGenerationJob(node, job.id, owned);
         preview?.classList.add('generating');
         try {
@@ -28797,7 +30806,7 @@ const active=currentWorkspace();
             || node.dataset.appliedGenerationJobId === job.id) return;
           if (job.kind === 'audio') applyGeneratedAudio(node, finished, job.prompt || '', job.audioMode);
           else {
-            await applyGeneratedImage(node, finished.image, job.prompt || '', finished, node.dataset.imageBatchAction);
+            await applyGeneratedImage(node, finished.image, job.prompt || '', {...finished,outpaint:job.outpaint || finished.outpaint}, node.dataset.imageBatchAction);
             if (!generationContextActive(owned) || node.dataset.generationJobId !== job.id) return;
             delete node.dataset.imageBatchAction;
           }
@@ -28807,6 +30816,7 @@ const active=currentWorkspace();
           if (generationContextActive(owned)) showToast(error.message || '生成结果恢复失败，请重新打开项目重试', '×');
         } finally {
           if (node.dataset.resumingJob === job.id) delete node.dataset.resumingJob;
+          syncPromptSendState();
           if (preview) {
             preview.classList.remove('generating');
             delete preview.dataset.jobProgress;
@@ -28853,7 +30863,7 @@ const active=currentWorkspace();
       return legacy !== node.dataset.previewName && sanitizePromptSource(legacy) ? legacy : '';
     }
     function mediaMentionOptions(target, includeAvailable = false) {
-      if (!target || !['image','model','output','audio'].includes(target.dataset.node)) return [];
+      if (!target || !['image','model','output','audio','script'].includes(target.dataset.node)) return [];
       const connected = upstreamLinkedRefs(target).filter(ref => !ref.text);
       const nodes = new Map($$('.flow-node',stage).map(node => [node.dataset.nodeId,node]));
       const options = [];
@@ -28866,6 +30876,7 @@ const active=currentWorkspace();
         const node = nodes.get(ref.sourceNodeId);
         if (!node) continue;
         const kind = ref.audio ? 'audio' : ref.video ? 'video' : 'image';
+        if (target.dataset.node === 'script' && kind !== 'image') continue;
         const order = indices[kind];
         // First/last-frame inputs can deliberately use the same image twice.
         const image = kind === 'image' ? nodeImageHandles(node) : null;
@@ -28924,7 +30935,7 @@ const active=currentWorkspace();
       return (combined.slice(0,-original.length) + own).trim();
     }
     function updateMediaMentionsAfterEdit(node, next) {
-      const previous = node.dataset.mediaPrompt || '';
+      const previous = (node.dataset.node === 'script' ? node.dataset.scriptTheme : node.dataset.mediaPrompt) || '';
       if (previous === next) return;
       let start = 0, tail = 0;
       const shorter = Math.min(previous.length, next.length);
@@ -28953,10 +30964,10 @@ const active=currentWorkspace();
      * @param {Element} node        生成目标节点（读连到它的上游）
      * @param {string[]} ownSources 本入口「用户自己写的」文本候选，**按优先级**排列
      */
-    function collectGenerationPrompt(node, ownSources = [], slots) {
+    function collectGenerationPrompt(node, ownSources = [], slots, cameraPresets) {
       // 上游正文也要过 `resolvePromptTokens`：文本节点正文里可能内嵌 `[[运镜:…]]` / `[[表情:…]]`
       // （双击卡片正文粘进去就会），而以前只有底部输入框那一支会展开 → token 原样发给模型。
-      const upstream = resolvePromptTokens(collectUpstreamInputs(node, { includeDock: false }).prompt);
+      const upstream = resolvePromptTokens(collectUpstreamInputs(node, {includeDock:false, cameraPresets}).prompt, 0, cameraPresets);
       const parts = upstream ? [upstream] : [];
       const seen = new Set(parts);
       // A saved media prompt belongs to this node, even when the visible dock belongs to another one.
@@ -28968,7 +30979,7 @@ const active=currentWorkspace();
       }
       ownSources.forEach(raw => {
         const text = String(raw || '');
-        const resolved = resolvePromptTokens(node?.dataset?.mediaPromptMentions && node.dataset.node !== 'audio' ? promptWithMediaReferences(node,text,false,slots) : text);
+        const resolved = resolvePromptTokens(node?.dataset?.mediaPromptMentions && node.dataset.node !== 'audio' ? promptWithMediaReferences(node,text,false,slots) : text, 0, cameraPresets);
         const value = hasMediaPrompt ? resolved : sanitizePromptSource(resolved);
         // 去重：选中节点时输入框会被 `.node-copy` 回填，两边同值，不去重就会拼两遍。
         if (!value?.trim() || seen.has(value)) return;
@@ -28988,8 +30999,8 @@ const active=currentWorkspace();
      * ★ 三源收集与过滤现在都收敛在 `collectGenerationPrompt()` —— **别再往这里内联加分支**，
      *   否则又会退回"各入口各写一份"的老路。
      */
-    function collectImagePrompt(node, slots) {
-      const base = collectGenerationPrompt(node, [], slots);
+    function collectImagePrompt(node, slots, cameraPresets) {
+      const base = collectGenerationPrompt(node, [], slots, cameraPresets);
       const camera = cameraControlPromptText(nodeFilmCamera(node));
       return [base, camera].filter(Boolean).join('，');
     }
@@ -28998,12 +31009,11 @@ const active=currentWorkspace();
       const images = [], seenNodes = new Set();
       const add = async value => {
         let data = String(value || '').trim();
-        if (data.startsWith('/media/')) { if (!images.includes(data)) images.push(data); return images.indexOf(data) + 1; }
+        if (data.startsWith('/media/')) return images.push(data);
         if (!data) throw new Error('参考图片读取失败，请检查来源图片后重试');
         if (!/^(data:image\/|https?:\/\/)/.test(data)) data = await fetchMediaUrlAsDataUrl(data);
         if (!data || !/^(data:image\/|https?:\/\/)/.test(data)) throw new Error('参考图片读取失败，请检查来源图片后重试');
-        if (!images.includes(data)) images.push(data);
-        return images.indexOf(data) + 1;
+        return images.push(data);
       };
       if (override) {
         for (const reference of Array.isArray(override) ? override : [override]) await add(reference);
@@ -29026,7 +31036,9 @@ const active=currentWorkspace();
         if (ref.ownerNodeId && ref.ownerNodeId !== targetId) continue;
         await add(ref.data);
       }
-      for (const s of roleInputsForGeneration(node)) if (s.mainReferenceImageUrl) await add(s.mainReferenceImageUrl);
+      for (const s of roleInputsForGeneration(node)) {
+        if (s.mainReferenceImageUrl && !images.includes(s.mainReferenceImageUrl)) await add(s.mainReferenceImageUrl);
+      }
       return images;
     }
 
@@ -29035,18 +31047,19 @@ const active=currentWorkspace();
       const node = targetNode?.matches?.('.flow-node[data-node="image"]') ? targetNode : $('.flow-node.selected[data-node="image"]');
       if (!node) return showToast('请先选择一个图片节点', '×');
       promptInput = $('#promptInput') || promptInput;
-      let prompt = options.promptOverride || collectImagePrompt(node);
+      const cameraPresets = new Map();
+      let prompt = options.promptOverride || collectImagePrompt(node, undefined, cameraPresets);
       const guidance = filmGenerationParams(node);
       // ★ 带预设绑定的节点：正文由**服务端**按 `presetScene` 注入，前端（普通用户/VIP）
       //   手里根本没有正文 —— 所以不能拿"前端提示词为空"当拒发条件，否则这些人永远点不动生成。
-      const presetScene = String(node.dataset.presetScene || '');
-      if (!presetScene && (!prompt || prompt === IMAGE_PROMPT_PLACEHOLDER)) return showToast('请先描述想生成的图片内容', '✦');
-      const button = $('#generateImageBtn');
+      const presetScene = options.outpaint ? '' : String(node.dataset.presetScene || '');
+      if (!hasImageGenerationPrompt(prompt, presetScene)) return showToast('请先描述想生成的图片内容', '✦');
       if (node.dataset.resumingJob) return showToast('正在恢复上次生成结果，请稍候', 'ⓘ');
-      if (button?.disabled || node.dataset.imageSubmitting === 'true') return;
+      if (node.dataset.imageSubmitting === 'true') return;
       node.dataset.imageSubmitting = 'true';
-      if (button) button.disabled = true;
+      syncPromptSendState();
       const context = generationContext(node);
+      const submittedFrame=node.dataset.frameAspect;
       try {
         await loadI2tModels();
         if (!generationContextActive(context)) return;
@@ -29056,13 +31069,17 @@ const active=currentWorkspace();
 
         let sourcePlan = node.dataset.generationProfile && !options.modelId && !options.settingsOverride && !options.autoMode
           ? sourceGenerationPlan(node, true) : null;
-        if (options.useModelDefaults) {
+        if (options.useModelDefaults || options.outpaintSettings) {
           const model = state.t2iModels.find(entry => entry.id === options.modelId);
           if (!model) return showToast('所选生图模型已停用，请重新选择。', '×');
-          sourcePlan = { model, adapter: createStudioImageAdapter(model), settings: {} };
+          sourcePlan = { model, adapter: createStudioImageAdapter(model), settings: options.outpaintSettings || {} };
         }
         if (sourcePlan?.error) return showToast(sourcePlan.error, '×');
         const runSettings = JSON.parse(JSON.stringify({ ...imageSettings, ...options.settingsOverride }));
+        if (submittedFrame && !options.settingsOverride && !options.useModelDefaults && !sourcePlan && IMAGE_ASPECT_RATIOS.includes(submittedFrame)) {
+          runSettings.aspect=submittedFrame;
+          runSettings.resolution=aspectToResolution(submittedFrame,node.dataset.resolution || imageResTier(runSettings.resolution));
+        }
         const imageMode = options.autoMode
           ? (IMAGE_MODE_OPTIONS.find(option => option.id === options.autoMode) || IMAGE_MODE_OPTIONS[0])
           : (IMAGE_MODE_OPTIONS.find(option => option.id === runSettings.mode) || IMAGE_MODE_OPTIONS[0]);
@@ -29075,7 +31092,10 @@ const active=currentWorkspace();
         const slots = new Map();
         try {
           referenceImages = await collectImageReferenceImages(node, options.referenceOverride, slots);
-          if (node.dataset.mediaPromptMentions && !options.promptOverride) prompt = collectImagePrompt(node, slots);
+          if (node.dataset.mediaPromptMentions && !options.promptOverride) {
+            cameraPresets.clear();
+            prompt = collectImagePrompt(node, slots, cameraPresets);
+          }
         }
         catch (error) { return showToast(error.message || '参考图片读取失败', '×'); }
         const requiredSlots = node.dataset.mediaPromptMentions && !options.promptOverride ? boundMediaRequirements(node, slots) : {};
@@ -29084,9 +31104,6 @@ const active=currentWorkspace();
           if (referenceImages.length < requiredSlots.image) return showToast('准备节点的参考图片缺失，请检查连线或更改设置', '×');
         }
         if (!generationContextActive(context)) return;
-        if (!sourcePlan && !referenceImages.length && imageMode.id === 'image-to-image') {
-          return showToast('图生图需要参考图，请点「＋ 上传」或连接图片节点', '✦');
-        }
         let sourcePayload;
         if (sourcePlan) {
           const refs = {referenceImages: referenceImages.map(url => ({kind:'image', url}))};
@@ -29096,13 +31113,20 @@ const active=currentWorkspace();
           if (referenceImages.slice(0, requiredSlots.image || 0).some((url,i) => sourcePayload.referenceImages?.[i] !== url))
             return showToast('所选图片模式无法按顺序传递提示词引用的素材', '×');
         }
+        const presetInput = slashPresetOf(presetScene)?.inputRequirement;
+        if (presetInput === 'prompt' && !prompt.trim()) return showToast('请先补充要拆解的剧情描述。', '⚠');
+        if (presetInput === 'image' && !referenceImages.length) return showToast('此预设需要至少一张参考图。', '⚠');
+        if (presetInput === 'prompt_or_image' && !prompt.trim() && !referenceImages.length)
+          return showToast('请填写剧情描述或添加参考图。', '⚠');
         const count = options.single === true ? 1 : Math.max(1, Number(sourcePlan ? sourcePlan.settings.count : runSettings.count) || 1);
-        // 节点级分辨率覆盖（如「720全景图」节点自带 21:9 · 2K），否则跟随画布全局图片设置。
+        const panoramaSize = presetScene === '720_panoramic' ? panoramaModelSize(chosen) : '';
+        if (presetScene === '720_panoramic' && !panoramaSize)
+          return showToast('此模型不支持全景图所需的 2:1 画幅，请选择支持的图片模型', '⚠');
+        // 全景预设统一使用模型登记的 2:1 规格，包括旧节点里保存的 21:9。
         const nodeSize = node.dataset.aspectRatio && node.dataset.resolution
-          ? aspectToResolution(node.dataset.aspectRatio, node.dataset.resolution)
+          ? aspectToResolution(submittedFrame || node.dataset.aspectRatio, node.dataset.resolution)
           : '';
         const generateSize = nodeSize || runSettings.resolution;
-        if (button) { button.disabled = true; button.innerHTML = '<span class="spinner image-spinner"></span>'; button.classList.add('is-busy'); }
         const preview = node.querySelector('.media-preview');
         const badge = preview?.querySelector('.media-badge');
         // ★ 记下原来的徽标文案：失败时要**还原**，不能硬写「AI生成」。
@@ -29122,15 +31146,17 @@ const active=currentWorkspace();
             else delete node.dataset.imageBatchAction;
             preview?.classList.add('generating');
             const result = await runImageGenerationJob({
-              modelId: chosen.id, prompt, ...guidance,
+              modelId: chosen.id, prompt, ...guidance, cameraPresets:[...cameraPresets.values()],
+              ...(options.outpaint ? {outpaint:options.outpaint,outpaintMask:options.outpaintMask} : {}),
               ...(sourcePayload || {size: generateSize, quality: runSettings.quality,
                 modelOptions: runSettings.modelOptions || {}, referenceImages}),
+              ...(panoramaSize ? {size:panoramaSize, generationSettings:{aspect:'2:1', resolution:panoramaSize}} : {}),
               ...(requiredSlots.image ? {boundMediaSlots:requiredSlots} : {}),
               presetScene: presetScene || undefined,
             }, { preview, node, context });
             if (!generationContextActive(context)) return;
             if (!result?.image) throw new Error(result?.message || '生图失败');
-            await applyGeneratedImage(node, result.image, prompt, result, node.dataset.imageBatchAction);
+            await applyGeneratedImage(node, result.image, prompt, {...result,outpaint:options.outpaint}, node.dataset.imageBatchAction);
             if (!generationContextActive(context)) return;
             delete node.dataset.imageBatchAction;
             if (result.jobId) node.dataset.appliedGenerationJobId = String(result.jobId);
@@ -29156,11 +31182,12 @@ const active=currentWorkspace();
         if (generationContextActive(context)) showToast(error.message || '图片生成失败', '×');
       } finally {
         delete node.dataset.imageSubmitting;
-        if (button) { button.disabled = false; button.innerHTML = '✦'; button.classList.remove('is-busy'); }
+        if (options.outpaint && generationContextActive(context)) refreshQuickToolbarState();
+        syncPromptSendState();
       }
     }
 
-    async function collectVideoReferenceImages(output, mode, slots) {
+    async function collectVideoReferenceImages(output, mode, slots, requireAll = false) {
       const images = [];
       const edges = window.CanvasFlowConnections?.getEdges?.() || [];
       const byId = new Map($$('.flow-node').map(node => [node.dataset.nodeId, node]));
@@ -29184,12 +31211,11 @@ const active=currentWorkspace();
         if (!data && frame.previewAsset) data = await fetchAssetData(frame.previewAsset);
         if (!data && /^https?:\/\//i.test(frame.previewMedia || '')) data = frame.previewMedia;
         if (!localMedia && !/^(?:data:image\/|https?:\/\/)/i.test(data)) {
-          if (mode === 'frames2video') throw new Error(`第 ${images.length + 1} 张参考图无法读取，请重新选择后生成`);
+          if (requireAll || mode === 'frames2video') throw new Error(`第 ${images.length + 1} 张参考图无法读取，请重新选择后生成`);
           continue;
         }
-        if (mode === 'frames2video' || !images.includes(data)) images.push(data);
-        if (frame.nodeId) slots?.set(frame.nodeId, {kind:'image',index:mode === 'frames2video' ? images.length : images.indexOf(data) + 1});
-        if (mode === 'singleImage2video' || (mode === 'frames2video' && images.length === 2)) break;
+        images.push(data);
+        if (frame.nodeId) slots?.set(frame.nodeId, {kind:'image',index:images.length});
       }
       return images;
     }
@@ -29231,8 +31257,8 @@ const active=currentWorkspace();
         if (url.startsWith('/media/') && !(model?.videoLocalReferences || model?.videoProfile === 'zhongheng-video' || model?.requestProfile === 'zhongheng-video')) {
           throw new Error('当前模型无法读取本地参考视频「' + nodeLabel(node) + '」。请在供应商设置中配置视频文件上传，或使用可访问的视频链接。');
         }
-        if (!videos.includes(url)) videos.push(url);
-        slots?.set(node.dataset.nodeId, {kind:'video',index:videos.indexOf(url) + 1});
+        videos.push(url);
+        slots?.set(node.dataset.nodeId, {kind:'video',index:videos.length});
       }
       return videos;
     }
@@ -29247,18 +31273,17 @@ const active=currentWorkspace();
       if ((state.jobBindings || []).some(binding => binding.outputId === output.dataset.nodeId && !binding.done)) return showToast('这个节点已有视频任务正在生成', 'ⓘ');
       const sourcePlan = output.dataset.generationProfile ? sourceGenerationPlan(output, false) : null;
       if (sourcePlan?.error) return showToast(sourcePlan.error, '×');
-      const upstream = collectUpstreamInputs(output);
+      const cameraPresets = new Map();
+      const upstream = collectUpstreamInputs(output, {cameraPresets});
       let prompt = upstream.prompt;
       const guidance = filmGenerationParams(output);
       if (!prompt && !currentModelContract(sourcePlan?.model || currentVideoModelEntry())?.promptOptional) return showToast('请先填写提示词再生成', '×');
       const context = generationContext(output);
       const settings = sourcePlan ? sourcePlan.settings : JSON.parse(JSON.stringify(state.generationSettings || defaultGenerationSettings()));
+      if (!sourcePlan && output.dataset.frameAspect && VIDEO_SPEC_RATIOS.includes(output.dataset.frameAspect)) settings.aspectRatio=output.dataset.frameAspect;
       const advancedSettings = sourcePlan ? {} : JSON.parse(JSON.stringify(state.advancedSettings || {}));
       const nodes = JSON.parse(JSON.stringify(graphSnapshot().nodes));
-      // ★★★ r873：源视频 —— 当前视频模型在登记表里声明了「必传源视频」时，从上游连线的
-      //   上游那句参数错误用户完全看不懂，而"请先连接一个已生成的视频节点"是能自己解决的。
-      //   ★ 判据用**模型能力**（登记表有没有源视频行），不用 `referenceMode`：模式是"想怎么用素材"，
-      //     有没有源视频槽是"这个模型支不支持" —— 混在一起会出现「选了视频编辑但模型其实不吃视频」。
+      // Each connected source retains its own position, even if two nodes use the same file.
       const depthReferences = [];
       const slots = new Map();
       let sourceVideos;
@@ -29267,23 +31292,7 @@ const active=currentWorkspace();
       } catch (error) {
         return showToast(error.message, '×');
       }
-      if (depthReferences.length) {
-        if (depthReferences.some(url => !url)) return showToast('深度视频尚未就绪，请在提取完成后再生成', '×');
-        const model = sourcePlan?.model || currentVideoModelEntry();
-        const adapter = model && (sourcePlan?.adapter || createStudioVideoAdapter(model));
-        if (!adapter?.references(settings).some(slot => slot.kinds.includes('video'))) {
-          return showToast('已连接深度视频，请选择支持参考视频的模型和生成方式', '×');
-        }
-      }
-      const needsSourceVideo = videoModelNeedsSourceVideo(sourcePlan?.model);
-      if (needsSourceVideo && !sourceVideos.length) return showToast(`当前模型（${sourcePlan?.model?.name || videoModelDisplayName()}）需要一段源视频：请先连接一个已生成的视频节点`, '×');
-
-      const modeVerdict = evaluateVideoGenMode(settings.referenceMode, videoReferenceInputs(output), { prompt, duration: settings.duration });
-      if (!modeVerdict.canGenerate) return showToast(modeVerdict.reasons[0], '×');
-      // ★★★ r831：模式是新的真源。**认得出 referenceMode 时就不能再拿旧的 `videoMode` 二次拦截** ——
-      //   否则两个闸门互相打架：选了「文生视频」却被「图生视频需要参考图」挡死，
-      //   而服务端早就按 referenceMode 走文生视频了（前端比服务端还严 = 功能永远打不通）。
-      //   旧存档（没有 referenceMode）仍然照旧走这条兜底，行为不变。
+      if (depthReferences.some(url => !url)) return showToast('深度视频尚未就绪，请在提取完成后再生成', '×');
       // Lock before fetching any references: two clicks must never create two paid jobs.
       output.dataset.videoSubmitting = 'true';
       button.disabled = true;
@@ -29299,7 +31308,7 @@ const active=currentWorkspace();
       try {
         // Both readers begin on the original canvas; no current-state reads after awaiting.
         const [images, sourceAudios] = await Promise.all([
-          collectVideoReferenceImages(output, settings.referenceMode, slots), canvasflowVideoAudioInputs(output, false, slots),
+          collectVideoReferenceImages(output, settings.referenceMode, slots, true), canvasflowVideoAudioInputs(output, true, slots),
         ]);
         if (!generationContextActive(context)) return;
         const boundMediaSlots = output.dataset.mediaPromptMentions ? boundMediaRequirements(output, slots) : {};
@@ -29309,28 +31318,17 @@ const active=currentWorkspace();
           boundMediaSlots[kind] = Math.max(boundMediaSlots[kind] || 0, count);
         }
         if (output.dataset.mediaPromptMentions) {
-          prompt = collectUpstreamInputs(output, {slots}).prompt;
+          cameraPresets.clear();
+          prompt = collectUpstreamInputs(output, {slots, cameraPresets}).prompt;
         }
-        if (!isKnownReferenceMode(settings.referenceMode) && settings.videoMode === 'image-to-video' && !images.length) return showToast('图生视频需要先上传参考图或连接图片节点', '×');
         let sourcePayload;
         if (sourcePlan) {
-          const media = {image:images, video:sourceVideos, audio:sourceAudios};
-          const refs = {};
-          for (const slot of sourcePlan.adapter.references(settings)) {
-            const kind = slot.kinds[0];
-            let urls = media[kind] || [];
-            if (slot.key === 'firstFrame') urls = urls.slice(0,1);
-            if (slot.key === 'lastFrame') urls = urls.slice(1,2);
-            refs[slot.key] = urls.map(url => ({kind,url}));
-          }
-          const issue = sourcePlan.adapter.validate(settings,refs,prompt);
+          // Adapter fields supply generation settings, never a filtered copy of the canvas inputs.
+          const issue = sourcePlan.adapter.validate(settings, {}, prompt);
           if (issue) return showToast(issue, '×');
-          sourcePayload = sourcePlan.adapter.payload(settings,refs,prompt);
+          sourcePayload = sourcePlan.adapter.payload(settings, {}, prompt);
+          Object.assign(sourcePayload, {referenceImages:images, sourceVideos, sourceAudios});
           sourcePayload.generationSettings.generateCount = sourcePlan.adapter.submissionCount(settings);
-          for (const [kind, field] of Object.entries({image:'referenceImages',video:'sourceVideos',audio:'sourceAudios'})) {
-            if (media[kind].slice(0,boundMediaSlots[kind] || 0).some((url,i) => sourcePayload[field]?.[i] !== url))
-              throw Error('所选视频模式无法按顺序传递提示词引用的素材');
-          }
         }
         if (!await prepareGenerationSubmission(context)) return;
         resetOutputForNewJob(output);
@@ -29338,7 +31336,7 @@ const active=currentWorkspace();
         const result = await api('/api/generate', {
           throwOnError: true, method: 'POST', headers: context.headers,
           body: JSON.stringify({ projectId: context.projectId, outputId: output.dataset.nodeId, prompt,
-            referenceImages: images, sourceVideos, sourceAudios, nodes, upstreamInputs: upstream.inputs, ...guidance,
+            referenceImages: images, sourceVideos, sourceAudios, nodes, upstreamInputs: upstream.inputs, ...guidance, cameraPresets:[...cameraPresets.values()],
             ...(Object.keys(boundMediaSlots).length ? {boundMediaSlots} : {}),
             generationSettings: settings, advancedSettings, ...sourcePayload }),
         });
@@ -29460,6 +31458,7 @@ const active=currentWorkspace();
 
 
     const ASSET_TYPE_META = {
+      sequence: { icon: '▥', label: '序列' },
       prompt: { icon: '✦', label: '文本节点' },
       image: { icon: '▧', label: '图片节点' },
       audio: { icon: '♪', label: '音频节点' },
@@ -30045,25 +32044,43 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     applyEdgeVisibility();
     $('#shortcutsBtn')?.addEventListener('click', () => setShortcutDialog($('#shortcutsBackdrop'), true, $('#shortcutsBtn')));
     $('#roleLibraryBtn')?.addEventListener('click', () => openRoleLibrary());
+    const canvasViewToolsToggle = $('#canvasViewToolsToggle');
+    canvasViewToolsToggle?.addEventListener('click', () => {
+      const toolbar = canvasViewToolsToggle.closest('.canvas-toolbar-left');
+      const expanded = canvasViewToolsToggle.getAttribute('aria-expanded') !== 'false';
+      const nextExpanded = !expanded;
+      toolbar?.classList.toggle('is-view-tools-collapsed', !nextExpanded);
+      canvasViewToolsToggle.setAttribute('aria-expanded', String(nextExpanded));
+      canvasViewToolsToggle.setAttribute('aria-label', nextExpanded ? '收起画布视图工具' : '展开画布视图工具');
+      canvasViewToolsToggle.title = nextExpanded ? '收起画布视图工具' : '展开画布视图工具';
+      $('#canvasViewTools')?.setAttribute('aria-hidden', String(!nextExpanded));
+    });
     $('#shortcutsClose')?.addEventListener('click', closeShortcuts);
     $('#shortcutsBackdrop')?.addEventListener('pointerdown', event => { if (event.target.id === 'shortcutsBackdrop') closeShortcuts(); });
     function closeShortcuts() { setShortcutDialog($('#shortcutsBackdrop'), false, $('#shortcutsBtn')); }
     bindGroupFrames();
     bindGroupToolbar();
     bindMiniMap();
-    let marqueeBox = null;
+    const marqueeBox = document.createElement('div');
+    marqueeBox.className = 'marquee-box';
+    function cancelMarquee() {
+      if (state.drag?.type !== 'marquee') return;
+      const { pointerId } = state.drag;
+      state.drag = null;
+      marqueeBox.remove();
+      if (wrap.hasPointerCapture(pointerId)) wrap.releasePointerCapture(pointerId);
+    }
     function positionMarquee(x1, y1, x2, y2) {
-      if (!marqueeBox) return;
       const bounds = wrap.getBoundingClientRect();
       marqueeBox.style.left = `${Math.min(x1, x2) - bounds.left}px`;
       marqueeBox.style.top = `${Math.min(y1, y2) - bounds.top}px`;
       marqueeBox.style.width = `${Math.abs(x2 - x1)}px`;
       marqueeBox.style.height = `${Math.abs(y2 - y1)}px`;
     }
-    function finishMarqueeSelect(event, moved) {
-      const d = state.drag; state.drag = null;
-      marqueeBox?.remove(); marqueeBox = null;
-      if (!moved) { if (!canvasReferencePicker) clearNodeSelection(); return; }
+    function finishMarqueeSelect(event) {
+      const d = state.drag;
+      cancelMarquee();
+      if (!d.moved) { if (!canvasReferencePicker) clearNodeSelection(); return; }
       // 节点 getBoundingClientRect 是客户端坐标，框也必须用客户端坐标，否则漏选。
       const box = {
         l: Math.min(d.startX, event.clientX),
@@ -30090,35 +32107,45 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     }
     // Resolve the hand gesture before group selection, node dragging or a port can claim the pointer.
     wrap.addEventListener('pointerdown', event => {
+      if (!event.isPrimary) {
+        if (state.drag?.type === 'marquee') event.stopPropagation();
+        return;
+      }
+      cancelMarquee();
       if (state.spaceHeld && event.button === 0 && event.target.closest('.group-frame, .flow-node')) {
         beginCanvasPan(event);
       }
     }, true);
     wrap.addEventListener('pointerdown', event => {
-      if (event.target.closest('.flow-node, .canvas-toolbar, .mini-map, #deleteSelectedBtn, .group-frame, #promptDock, .canvas-ref-banner, .asset-panel, .library-panel, #nodeQuickToolbar, #ftvTransformToolbar, #multiAngleEditor, #relightEditor, #canvasEmptyState, #filmWorkbenchBtn')) return;
-      if (event.button !== 0) return;
-
-
+      if (event.target.closest('.flow-node, .canvas-toolbar, .canvas-agent-dock, .canvas-agent-home, .canvas-crew-seat, .canvas-agent-mark-note, .mini-map, #deleteSelectedBtn, .group-frame, #promptDock, .canvas-ref-banner, .asset-panel, .library-panel, #nodeQuickToolbar, #ftvTransformToolbar, #multiAngleEditor, #relightEditor, #canvasEmptyState, #filmWorkbenchBtn')) return;
+      if (event.button !== 0 || !event.isPrimary) return;
       if (state.spaceHeld) return beginCanvasPan(event);
-      state.drag = { type: 'marquee', startX: event.clientX, startY: event.clientY, moved: false };
-      wrap.setPointerCapture?.(event.pointerId);
-      marqueeBox = document.createElement('div');
-      marqueeBox.className = 'marquee-box';
-      wrap.appendChild(marqueeBox);
-      positionMarquee(event.clientX, event.clientY);
+      wrap.setPointerCapture(event.pointerId);
+      state.drag = { type: 'marquee', pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, moved: false };
     });
+    // Keep blank-canvas drags from selecting page text or starting the browser's text drag.
+    function preventNativeMarqueeDrag(event) {
+      if (state.drag?.type === 'marquee') event.preventDefault();
+    }
+    wrap.addEventListener('selectstart', preventNativeMarqueeDrag);
+    wrap.addEventListener('dragstart', preventNativeMarqueeDrag);
     wrap.addEventListener('pointermove', event => {
-      if (state.drag?.type === 'canvas') {
-        if (state.drag.pointerId !== event.pointerId) return;
-        state.panX = state.drag.panX + event.clientX - state.drag.startX;
-        state.panY = state.drag.panY + event.clientY - state.drag.startY;
+      const drag = state.drag;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      if (drag.type === 'canvas') {
+        state.panX = drag.panX + event.clientX - drag.startX;
+        state.panY = drag.panY + event.clientY - drag.startY;
         updateTransform();
         return;
       }
-      if (state.drag?.type === 'marquee') {
-        if (!state.drag.moved && Math.hypot(event.clientX - state.drag.startX, event.clientY - state.drag.startY) >= 4) state.drag.moved = true;
-        positionMarquee(state.drag.startX, state.drag.startY, event.clientX, event.clientY);
+      if (drag.type !== 'marquee') return;
+      if (!(event.buttons & 1)) return cancelMarquee();
+      if (!drag.moved) {
+        if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 4) return;
+        drag.moved = true;
+        wrap.appendChild(marqueeBox);
       }
+      positionMarquee(drag.startX, drag.startY, event.clientX, event.clientY);
     });
     function finishCanvasPan(event) {
       if (state.drag?.type !== 'canvas' || state.drag.pointerId !== event.pointerId) return;
@@ -30127,13 +32154,18 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       scheduleSave();
     }
     wrap.addEventListener('pointerup', event => {
-      if (state.drag?.type === 'marquee') finishMarqueeSelect(event, state.drag.moved);
+      if (state.drag?.type === 'marquee' && state.drag.pointerId === event.pointerId) finishMarqueeSelect(event);
       else finishCanvasPan(event);
     });
+    function cancelCanvasPointer(event) {
+      if (state.drag?.type === 'marquee' && state.drag.pointerId === event.pointerId) cancelMarquee();
+      else finishCanvasPan(event);
+    }
     wrap.addEventListener('lostpointercapture', event => {
-      if (event.target === wrap) finishCanvasPan(event);
+      if (event.target === wrap) cancelCanvasPointer(event);
     });
-    wrap.addEventListener('pointercancel', finishCanvasPan);
+    wrap.addEventListener('pointercancel', cancelCanvasPointer);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) cancelMarquee(); });
 
 
     function wheelHitsScrollableNode(target) {
@@ -30145,17 +32177,21 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       return false;
     }
 
+    let canvasWheelIdleTimer;
     wrap.addEventListener('wheel', event => {
       // Dock 内（提示词多行、参考图列表、设置面板）滚动时滚动自身内容，不能带动画布平移。
       if (event.target.closest('#promptDock, #multiAngleEditor, #relightEditor')) return;
       // 卡片内部可滚动区域优先：滚它自己，而不是平移画布。
       if (wheelHitsScrollableNode(event.target)) return;
+      wrap.classList.add('is-wheel-panning');
+      clearTimeout(canvasWheelIdleTimer);
+      canvasWheelIdleTimer = setTimeout(() => wrap.classList.remove('is-wheel-panning'), 150);
+      cancelMarquee();
       if (event.ctrlKey || event.metaKey) { event.preventDefault(); setZoom(state.zoom * (event.deltaY > 0 ? .92 : 1.08), event); return; }
       event.preventDefault();
       state.panY -= event.deltaY;
       state.panX -= event.deltaX;
       updateTransform();
-      marqueeBox?.remove();
       scheduleSave();
     }, { passive: false });
     const viewShortcuts = [
@@ -30164,7 +32200,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     ];
     const shortcutGroups = [
       ['节点与连线', [
-        ['添加节点', '双击画布空白处'], ['框选节点', '在空白处按住左键拖动'],
+        ['添加节点', 'N / 双击画布空白处'], ['框选节点', '在空白处按住左键拖动'],
         ['加选或减选单个节点', 'Alt + 点击节点'],
         ['将多个选中节点成组', 'Ctrl + G'], ['复制选中节点', 'Ctrl + D'],
         ['连接两个节点', '从输出端口拖到输入端口 / 依次点击两个端口'],
@@ -30180,10 +32216,13 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         ['批量添加参考', '点击组框或从空白处框选'],
         ['退出并保留已选参考', 'Esc'],
       ]],
+      ['画布 Agent', [
+        ['圈画给 Agent', 'A'], ['在 Agent 输入框打字', '/'], ['语音输入', '长按空格'],
+      ]],
       ['编辑与生成', [
         ['撤销', 'Ctrl + Z'], ['重做', 'Ctrl + Shift + Z / Ctrl + Y'],
         ['删除选中节点或连线', 'Delete / Backspace'], ['打开预设（提示词为空时）', '/'],
-        ['提交视频生成', 'Ctrl + Enter'], ['关闭当前帮助', 'Esc'],
+        ['提交当前节点的生成任务', 'Ctrl + Enter'], ['关闭当前帮助', 'Esc'],
       ]],
       ['切换页面', viewShortcuts.map(([key, , title]) => [title, key]).concat([['显示或隐藏侧栏', 'Ctrl + B']])],
     ];
@@ -30209,10 +32248,11 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     document.addEventListener('keyup', event => {
       if (event.code === 'Space') { state.spaceHeld = false; wrap.classList.remove('space-pan'); wrap.classList.remove('is-panning'); }
     });
-    window.addEventListener('blur', () => { state.spaceHeld = false; wrap.classList.remove('space-pan'); wrap.classList.remove('is-panning'); });
+    window.addEventListener('blur', () => { cancelMarquee(); state.spaceHeld = false; wrap.classList.remove('space-pan'); wrap.classList.remove('is-panning'); });
     document.addEventListener('keydown', event => {
       // 输入法组合态（中文打字中间态）不触发任何画布快捷键：数字键/撤销在打「你好2」时绝不切视图。
       if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Escape') cancelMarquee();
       const shortcutDialog = $('#helpBackdrop.open, #shortcutsBackdrop.open');
       if (shortcutDialog) {
         if (event.key === 'Escape') { event.preventDefault(); hideHelp(); closeShortcuts(); }
@@ -30230,6 +32270,21 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         $('#audioSpecSelectBtn')?.focus({preventScroll:true});
         return;
       }
+      if (wrap.classList.contains('is-agent-tour')) return;
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+        if (event.defaultPrevented || wrap.classList.contains('view-hidden') ||
+            $('dialog[open], .modal-backdrop.open, .ftv-emotion-dialog-layer, .ftv-prompt-preset__layer, .pm-menu')) return;
+        const dock = $('#promptDock');
+        const canvasFocused = !isDockExpanded() && !isTyping() &&
+          (event.target === document.body || event.target === wrap || stage.contains(event.target));
+        if (!dock || (!dock.contains(event.target) && !canvasFocused)) return;
+        const send = Array.from(dock.querySelectorAll('.dock-send')).find(button => button.offsetWidth);
+        if (send) {
+          event.preventDefault();
+          if (!event.repeat && !send.disabled) send.click();
+        }
+        return;
+      }
       if (isDockExpanded()) {
         if (event.defaultPrevented || $('dialog[open], .ftv-emotion-dialog-layer, .ftv-prompt-preset__layer, .pm-menu')) return;
         const frame = dockExpandHome.frame;
@@ -30244,9 +32299,6 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
           else if ($('#audioAdvancedPopover:not([hidden])')) closeAudioAdvanced();
           else if ($('#dockPanel:not([hidden])')) { setDockPanelOpen(false); $('#dockSettingsBtn')?.focus(); }
           else setDockExpanded(false, true);
-        } else if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && frame.contains(event.target)) {
-          event.preventDefault();
-          Array.from(frame.querySelectorAll('.dock-send')).find(button => button.offsetWidth && !button.disabled)?.click();
         } else if (event.key === 'Tab' && frame.contains(event.target)) {
           const stops = Array.from(frame.querySelectorAll('button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), [contenteditable="true"], [tabindex="0"]')).filter(el => el.offsetWidth && !el.closest('[inert]') && !el.matches('.pm-active #promptInput'));
           if (stops.length && document.activeElement === (event.shiftKey ? stops[0] : stops.at(-1))) {
@@ -30281,12 +32333,6 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         }
       }
       if (!onCanvas) return;
-      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-        event.preventDefault();
-        if (singleSelectedNode()?.dataset.node === 'script') return $('#generateScriptBtn')?.click();
-        generateVideo();
-        return;
-      }
 
       if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'd' && !isTyping()) { event.preventDefault(); const selected = $('.flow-node.selected'); if (selected) return void duplicateNode(selected); return; }
       if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'g' && !isTyping()) { event.preventDefault(); if (state.multiSelection && state.multiSelection.size > 1) return void createGroupFromSelection(); return; }
@@ -30387,6 +32433,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       wand: svg('agent-ic', '<path d="M5 19 16.4 7.6"/><path d="M14.6 5.8 18.2 9.4"/><path d="M6.4 5v2.6M5.1 6.3h2.6M17.4 15v2.6M16.1 16.3h2.6"/>'),
       list: svg('agent-ic', '<path d="M8.6 6.4h11M8.6 12h11M8.6 17.6h11"/><path d="M4.4 6.4h.01M4.4 12h.01M4.4 17.6h.01"/>'),
       gauge: svg('agent-ic', '<path d="M4.4 17.6a8.4 8.4 0 1 1 15.2 0"/><path d="M12 13.6l3.4-3.4"/>'),
+      pointer: svg('agent-pointer-symbol', '<path fill="currentColor" stroke="none" d="M4.5 3.2c-.9-.3-1.8.6-1.5 1.5l4.8 15.7c.3 1.1 1.9 1.2 2.4.2l3-5.8 5.8-3c1.1-.5.9-2-.2-2.4L4.5 3.2Z"/><path d="m5.6 5.9 7.8 3.3" stroke="#fff" stroke-width="1.1" opacity=".8"/>'),
       hand: svg('agent-ic', '<path d="M18 11V6.2a2 2 0 0 0-4 0"/><path d="M14 10.2V4.4a2 2 0 0 0-4 0v1.4"/><path d="M10 10.6V6.4a2 2 0 0 0-4 0V14"/><path d="M18 8.4a2 2 0 0 1 4 0v5.4a8 8 0 0 1-8 8h-1.6c-2.6 0-4.3-.8-5.7-2.2l-3.4-3.4a2 2 0 0 1 2.7-2.7l1.4 1.3"/>'),
       bolt: svg('agent-ic', '<path d="M13.4 3.2 5.6 13.4h5.2l-.6 7.4 7.8-10.2h-5.2l.6-7.4Z"/>'),
       doc: svg('agent-ic', '<path d="M14 3.4H6.8A1.8 1.8 0 0 0 5 5.2v13.6a1.8 1.8 0 0 0 1.8 1.8h10.4a1.8 1.8 0 0 0 1.8-1.8V8.4L14 3.4Z"/><path d="M14 3.4v5h5"/>'),
@@ -30434,22 +32481,17 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
 
 
 
-    const AGENT_GEN_MODES = [
-      { id: 'manual', icon: 'hand', label: '手动生成', desc: '每次生成前询问' },
-      { id: 'auto', icon: 'bolt', label: '自动生成', desc: '可直接提交生成任务' },
-    ];
+    const agentPrefs = window.CanvasFlowAgentPreferences;
+    agentPrefs.identify(() => currentUser().id);
+    const AGENT_GEN_MODES = agentPrefs.modes;
     const agentGenMode = id => AGENT_GEN_MODES.find(item => item.id === id) || AGENT_GEN_MODES[0];
-    function agentLoadGenMode() {
-      try { return agentGenMode(localStorage.getItem('canvasflow-agent-gen-mode') || 'manual').id; }
-      catch { return 'manual'; }
-    }
-    function agentSaveGenMode(id) {
-      try { localStorage.setItem('canvasflow-agent-gen-mode', id); } catch { /* 隐私模式忽略 */ }
-    }
 
-
-
-
+    const COMPUTER_AGENT_STARTERS = [
+      {icon:'eye',label:'用浏览器找灵感参考图',prompt:'在我授权的 Chrome 标签页中查找创作参考图。先问我想找什么主题。',browser:true},
+      {icon:'cube',label:'用 Blender 做预演',prompt:'帮我用 Blender 搭建一个可编辑的预演场景。先了解我的场景、角色和机位。'},
+      {icon:'film',label:'用 DaVinci 精剪视频',prompt:'在已授权的 DaVinci Resolve 窗口检查当前时间轴，先和我确认要调整的镜头。'},
+      {icon:'doc',label:'读取本地剧本或素材',file:true},
+    ];
     const AGENT_STARTERS = [
       {
         icon: 'eye', label: '感知画布开始创作', desc: '看看画布上有什么，给你下一步建议',
@@ -30498,9 +32540,6 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       shareBtn: $('#agentShareBtn'), sharePop: $('#agentSharePop'), shareBody: $('#agentShareBody'),
       shareAction: $('#agentShareAction'), shareActionLabel: $('#agentShareActionLabel'),
       dockBtn: $('#agentDockBtn'), settingsBtn: $('#agentSettingsBtn'),
-      modal: $('#agentSettingsModal'), modalMask: $('#agentSettingsMask'), modalClose: $('#agentSettingsClose'),
-      modalDone: $('#agentSettingsDone'), autoGen: $('#agentSettingsAutoGen'),
-      notify: $('#agentSettingsNotify'), notifyHint: $('#agentSettingsNotifyHint'), sound: $('#agentSettingsSound'),
       ring: $('#agentContextRing'), ringArc: $('#agentRingArc'),
       refBtn: $('#agentRefBtn'), refMenu: $('#agentRefMenu'),
       modeBtn: $('#agentModeBtn'), modeLabel: $('#agentModeLabel'), modeMenu: $('#agentModeMenu'),
@@ -30514,15 +32553,18 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       skillImport: $('#agentSkillImport'), skillFile: $('#agentSkillFile'),
       notice: $('#agentNotice'), noticeText: $('#agentNoticeText'),
       noticeAction: $('#agentNoticeAction'), noticeClose: $('#agentNoticeClose'),
+      attachments: $('#canvasAgentAttachmentInput'),
     };
     const agentState = {
       open: false, sessionId: '', running: false, controller: null,
       pendingAsk: null, textRow: null, toolCards: new Map(), sessions: [], showSessions: false,
+      teamTaskStreams: new Map(), teamTaskSnapshots: new Map(),
       renaming: null, share: null,
       createdThisRun: 0,
-      docked: (() => { try { return localStorage.getItem('canvasflow-agent-dock') === '1'; } catch { return false; } })(),
+      turnAttachments: [],
+      docked: (() => { try { return localStorage.getItem('canvasflow-agent-dock-v2') !== '0'; } catch { return true; } })(),
       menu: '', sheet: '', noticeOff: false,
-      mode: agentLoadMode(), genMode: agentLoadGenMode(),
+      mode: agentLoadMode(), get genMode() { return agentPrefs.read().mode; },
       modelTab: 'text', modelLoaded: false, models: [], brainDefaultId: '', autoPick: {},
       brainModelId: (() => { try { return localStorage.getItem('canvasflow-agent-model') || ''; } catch { return ''; } })(),
       // ★★★ r838（用户要求）：图片 / 视频模型也要能像文本一样**自由选择**。
@@ -30532,17 +32574,18 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       videoModelId: (() => { try { return localStorage.getItem('canvasflow-agent-video-model') || ''; } catch { return ''; } })(),
       contextLimit: 60,   // 由服务端覆盖（agent_runtime.HISTORY_KEEP）
       notifyOn: (() => { try { return localStorage.getItem('canvasflow-agent-notify') === '1'; } catch { return false; } })(),
-      soundOn: (() => { try { return localStorage.getItem('canvasflow-agent-sound') === '1'; } catch { return false; } })(),
       skillTab: 'general', skillQuery: '', userSkills: [], skillsLoaded: false, expandedSkill: '',
       mentionLimit: 8, mentionSig: '',
       // 两种横幅的「已关闭」必须分开：关掉「开通知」的引导不该连带屏蔽「模型报错」的提示
       noticeMuted: { notify: false, error: false },
-      favSkills: (() => { try { return JSON.parse(localStorage.getItem('canvasflow-agent-skill-fav') || '[]'); } catch { return []; } })(),
+      favSkills: agentReadLocalFavorites(),
       recentSkills: (() => { try { return JSON.parse(localStorage.getItem('canvasflow-agent-skill-recent') || '[]'); } catch { return []; } })(),
     };
 
     // 每个工具一张卡片：图标 + 三个阶段文案。新增工具只要在这里加一行。
     const AGENT_TOOL_META = {
+      operate_computer: {icon:'⌖',label:'操作电脑',running:'等待确认或读取授权界面',done:'电脑操作已返回'},
+      read_local_file: {icon:'≡',label:'读取本机文件',running:'等待确认或读取文件',done:'文件已读取'},
       list_canvas_projects: {icon:'▦',label:'查找画布',running:'正在查找项目',done:'已查询项目'},
       get_project_context: {icon:'▤',label:'核对项目',running:'正在核对画布和工具',done:'已核对项目'},
       open_canvas_project: {icon:'↗',label:'定位画布',running:'正在核对项目',done:'已定位画布'},
@@ -30570,9 +32613,11 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       focus_node: { icon: '⌖', label: '定位节点', running: '正在定位', done: '已定位到节点' },
       generate_text: { icon: '✦', label: '生成文案', running: '正在生成文案', done: '文案已生成' },
       generate_image: { icon: '▧', label: '生成图片', running: '正在生成图片（可能要几十秒）', done: '图片已生成' },
+      prepare_generation: { icon: '✎', label: '准备生成节点', running: '正在写入提示词和参考', done: '节点已准备' },
       generate_audio: { icon: '♫', label: '生成音频', running: '正在提交音频任务', done: '已提交音频任务' },
       analyze_image: { icon: '◎', label: '分析图片', running: '正在分析图片', done: '图片分析完成' },
       submit_video_job: { icon: '▶', label: '提交视频任务', running: '正在提交视频任务', done: '视频任务已提交' },
+      delegate_agent_tasks: { icon: '✣', label: '专业 Agent 协作', running: '正在分派并协调任务', done: '协作任务已汇总' },
       propose_plan: { icon: '☰', label: '执行计划', running: '正在拟定计划', done: '计划已产出' },
       ask_user: { icon: '？', label: '询问用户', running: '等待你的回答', done: '已收到回答' },
     };
@@ -30624,31 +32669,55 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
 
 
 
-    const AGENT_SKILL_TOKEN_RE = /\[\[技能:([^\]\n]{1,60})\]\]/g;
-    function agentSkillForToken(value) {
+    const AGENT_SKILL_TOKEN_RE = /\[\[技能:([^\]\n]{1,112})\]\]/g;
+    function agentSkillForToken(value, skills = agentAllSkills()) {
       const key = String(value).trim();
-      const skills = agentAllSkills();
       const exact = skills.find(s => s.id === key);
       if (exact) return exact;
+      if (/^(community|app)-/.test(key)) return undefined;
       // Older releases stored the catalog namespace in project tokens and local favorites.
       const suffix = /^[a-z]+-([a-f0-9]{32}|use|to-treatment|blender-live-action)$/.exec(key)?.[1];
       const prior = suffix && skills.find(s => s.details?.templateUuid === suffix ||
         s.creationRoute && s.id === 'canvasflow-' + suffix);
       return prior || skills.find(s => s.title === key);
     }
-    let favoriteIdInput, favoriteIds;
-    function agentFavoriteIds() {
-      if (favoriteIdInput !== agentState.favSkills) {
-        favoriteIdInput = agentState.favSkills;
-        favoriteIds = [...new Set(favoriteIdInput.map(id => agentSkillForToken(id)?.id || id))];
+    function agentReadLocalFavorites() {
+      try {
+        const ids = JSON.parse(localStorage.getItem('canvasflow-agent-skill-fav') || '[]');
+        return Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : [];
+      } catch { return []; }
+    }
+    function agentCommunityStarPrefix() {
+      const id = window.CanvasFlowCommunitySkills?.status()?.account?.id;
+      return id ? 'canvasflow-agent-community-star:' + encodeURIComponent(id) + ':' : '';
+    }
+    let favoriteCache;
+    function agentFavoriteIds(localOnly = false) {
+      const prefix = agentCommunityStarPrefix();
+      const input = agentState.favSkills;
+      if (!favoriteCache || favoriteCache.prefix !== prefix || favoriteCache.input !== input || favoriteCache.owned !== agentState.userSkills) {
+        const skills = agentAllSkills();
+        const local = [...new Set(input.filter(id => !/^(community|app)-/.test(id))
+          .map(id => agentSkillForToken(id, skills)?.id || id))];
+        const synced = skills.filter(skill => skill.communityId || skill.inCommunity);
+        const syncedIds = new Set(synced.map(skill => skill.id));
+        const visible = local.filter(id => !syncedIds.has(id));
+        if (prefix) {
+          try {
+            for (const id of syncedIds) {
+              if (localStorage.getItem(prefix + id) === '1') visible.push(id);
+            }
+          } catch { /* Storage unavailable in this browser. */ }
+        }
+        favoriteCache = {prefix, input, owned: agentState.userSkills, local, visible};
       }
-      return favoriteIds;
+      return localOnly ? favoriteCache.local : favoriteCache.visible;
     }
     const agentReferencedSkills = text => [...new Set([...String(text||'').matchAll(AGENT_SKILL_TOKEN_RE)].map(match=>agentSkillForToken(match[1])).filter(Boolean))];
     const agentPrepareSkillTokens = async text => {
       if(/\[\[技能:(community|app)-/.test(String(text)))await window.CanvasFlowCommunitySkills.sync();
       const missing=[...String(text||'').matchAll(AGENT_SKILL_TOKEN_RE)].some(match=>/^(community|app)-/.test(match[1])&&!agentSkillForToken(match[1]));
-      if(missing)throw Error('该社区 Skill 已下架或暂时无法读取，请同步技能库后重新选择');
+      if(missing)throw Error('当前账号无法使用这个社区 Skill。请登录对应账号并同步收藏后重试。');
       return Promise.all(agentReferencedSkills(text).map(skill=>window.CanvasFlowPublicSkills.load(skill)));
     };
     function agentRenderHighlight() {
@@ -30689,16 +32758,80 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
 
 
 
+    function agentFillStarter(prompt) {
+      const input = agentEls.input;
+      if (!input) return;
+      input.value = prompt;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      input.focus();
+    }
+
+    function agentRenderTurnAttachments() {
+      const strip=$('#agentComposerDock .agent-turn-attachments');
+      if(!strip)return;
+      strip.replaceChildren();
+      for(const [index,file] of agentState.turnAttachments.entries()){
+        const chip=agentEl('span','agent-turn-attachment');
+        chip.append(agentEl('span','',file.name));
+        const remove=agentEl('button','','×');remove.type='button';remove.title='移除附件';
+        remove.addEventListener('click',()=>{agentState.turnAttachments.splice(index,1);agentRenderTurnAttachments();});
+        chip.append(remove);strip.append(chip);
+      }
+      strip.hidden=!agentState.turnAttachments.length;
+    }
+
+    function agentAttachFiles(files, kind = 'document') {
+      const allowed=new Set(['txt','md','markdown','csv','json','pdf','docx','rtf','srt','vtt']);
+      const selected=[...files||[]];
+      if(!selected.length)return;
+      const existingBytes=agentState.turnAttachments.reduce((sum,file)=>sum+file.size,0);
+      if(existingBytes+selected.reduce((sum,file)=>sum+file.size,0)>6_000_000)return showToast('本轮附件总大小不能超过 6 MB','ⓘ');
+      for(const file of selected){
+        const ext=file.name.split('.').pop().toLowerCase();
+        const isVisual=kind==='image'?file.type.startsWith('image/'):kind==='video'?file.type.startsWith('video/'):allowed.has(ext);
+        if(!isVisual)return showToast('暂不支持 '+file.name+(kind==='image'?'，请选择图片文件':kind==='video'?'，请选择视频文件':'，请选择 PDF、DOCX、TXT、Markdown、CSV、JSON 或字幕'),'ⓘ');
+        if(file.size>2_000_000)return showToast(`${file.name} 超过 2 MB，请换较小的文件`,'ⓘ');
+      }
+      agentState.turnAttachments.push(...selected);
+      agentRenderTurnAttachments();
+      showToast(`已添加 ${selected.length} 个本轮附件，发送后仅用于这轮对话`,'＋');
+    }
+
+    agentEls.attachments?.addEventListener('change',event=>{
+      agentAttachFiles(event.target.files,'document');event.target.value='';
+    });
+
+    function agentPickLocalScript() {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = '.txt,.md,.markdown,.srt,.vtt,text/plain';
+      input.addEventListener('change', async () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        if (file.size > 24_000) return showToast('请选择 24 KB 以内的剧本或字幕文件','ⓘ');
+        const scope = navigationEpoch;
+        try {
+          const text = await file.text();
+          if (!agentState.open || navigationEpoch !== scope || agentState.running) return;
+          agentFillStarter('请阅读我选择的本地文件「'+file.name+'」，先概括内容，再问我希望如何处理。\n\n'+text);
+        } catch { showToast('读取文件失败','×'); }
+      }, {once:true});
+      input.click();
+    }
+
     function agentRenderEmpty() {
       agentState.cancelSkillIntake?.();
       agentHideNotice();
       if (!agentEls.messages) return;
       agentEls.messages.innerHTML = '';
       const hero = agentEl('div', 'agent-empty agent-hero');
-      const orb = agentEl('span', 'agent-hero-orb');
-      orb.setAttribute('aria-hidden', 'true');
-      hero.append(orb);
-      hero.append(agentEl('strong', 'agent-hero-title', agentState.filmContext ? '和我一起完成这部影片' : `让${agentMode(agentState.mode).hero}辅助你的无限创意`));
+      const desktop = !agentState.filmContext;
+      hero.classList.toggle('agent-computer-hero',desktop);
+      const artwork = agentEl('span', desktop ? 'agent-computer-mark' : 'agent-hero-orb');
+      artwork.setAttribute('aria-hidden', 'true');
+      if (desktop) artwork.append(agentNode(AGENT_ICON.pointer));
+      hero.append(artwork);
+      hero.append(agentEl('strong', 'agent-hero-title', desktop ? '让 CanvasFlow Agent 操作电脑上的软件' : '和我一起完成这部影片'));
       const row = agentEl('div', 'agent-chip-row');
       const chipFor = (icon, label, desc) => {
         const chip = agentEl('button', 'agent-chip');
@@ -30714,13 +32847,20 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         {icon:'film',label:'把素材剪成一条影片',prompt:'先查看当前成片和素材，拟定一个简短剪辑方案，再按我的要求操作当前成片时间轴；有不清楚的先问我。'},
         {icon:'grid',label:'调整镜头节奏',prompt:'读取当前成片，分析镜头时长和排列，给出节奏调整建议。'},
         {icon:'wand',label:'撤销上次 Agent 剪辑',prompt:'撤销你最近一次对当前成片时间轴的修改。'}
-      ] : AGENT_STARTERS;
+      ] : COMPUTER_AGENT_STARTERS;
       for (const item of starters) {
         const chip = chipFor(item.icon, item.label, item.desc);
+        if (item.file) {
+          chip.classList.add('is-attachment');
+          chip.setAttribute('aria-controls', 'agentRefMenu');
+          chip.setAttribute('aria-expanded', 'false');
+        }
         chip.addEventListener('click', () => {
           if (agentState.running) return;
-          if (agentEls.input) agentEls.input.value = item.prompt;
-          agentSubmit();
+          if (item.file) return agentPopoverOpen('attach');
+          agentFillStarter(item.prompt);
+          if (item.browser) window.CanvasFlowAgentBrowser?.open();
+          if (!desktop) agentSubmit();
         });
         row.append(chip);
       }
@@ -30728,29 +32868,28 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       const skillRow = chipFor(AGENT_SKILL_ROW.icon, AGENT_SKILL_ROW.label, AGENT_SKILL_ROW.desc);
       skillRow.classList.add('is-skill');
       skillRow.addEventListener('click', () => agentPopoverOpen('skill'));
-      row.append(skillRow);
+      if (!desktop) row.append(skillRow);
       hero.append(row);
+      if (desktop) {
+        const more = agentEl('details','agent-computer-more');
+        more.append(agentEl('summary','', '更多创作方式'));
+        for (const item of AGENT_STARTERS) {
+          const chip = chipFor(item.icon,item.label,item.desc);
+          chip.addEventListener('click', () => { if (!agentState.running) { agentFillStarter(item.prompt);agentSubmit(); } });
+          more.append(chip);
+        }
+        more.append(skillRow);
+        hero.append(more);
+      }
       agentEls.messages.append(hero);
       agentSyncHeadButtons();
     }
 
     // ----- 底部工具栏：三个小菜单（引用节点 / 创作模式 / 生成模式）+ 两个大面板（模型 / 技能）-----
-    // 五个浮层共用一套开关：同时只允许开一个，点外面 / 再点一次 / Escape 都收。
+    // 浮层共用一套开关：同时只允许开一个，点外面 / 再点一次 / Escape 都收。
     //
-    // ★★★ r843：`attach`（＋ 附件菜单）与 `ref`（@ 提及菜单）**共用同一个 DOM 元素**
-    //   `#agentRefMenu`，但**状态必须分开**。
-    //   原来 ＋ 按钮走的是 `agentPopoverOpen('ref')` → `agentState.menu === 'ref'`，
-    //   而 `agentSyncMention()` 里有一条「输入框里没有 @ 就收掉 ref 菜单」：
-    //       if (!hit) { if (agentState.menu === 'ref') agentClosePopovers(); }
-    //   它由**每次 input 事件**和**500ms 轮询**（`app.js:23242`）触发 →
-    //   ＋ 菜单开完 **98ms 就被收掉**（实测调用栈：agentClosePopovers ← agentSyncMention ← 轮询）。
-    //   症状就是用户说的「这个入口交互后不会常驻显示」。
-    //   → 给附件菜单独立状态名 `attach`，提及菜单那套同步逻辑就管不到它了。
-    //   ★ 两个 key 指向同一个元素/按钮是**故意**的：`agentClosePopovers()` 遍历时会把它
-    //     隐藏两次（幂等），`agentReposition()` 按 `agentState.menu` 反查也能正常解析。
     const AGENT_POPOVER = {
       ref: { el: () => agentEls.refMenu, btn: () => agentEls.refBtn },
-      attach: { el: () => agentEls.refMenu, btn: () => agentEls.refBtn },
       mode: { el: () => agentEls.modeMenu, btn: () => agentEls.modeBtn },
       gen: { el: () => agentEls.genMenu, btn: () => agentEls.genBtn },
       model: { el: () => agentEls.modelSheet, btn: () => agentEls.modelBtn },
@@ -30805,10 +32944,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       const b = btn.getBoundingClientRect();
       const br = box.getBoundingClientRect();
       const width = el.offsetWidth || 0;
-      if (which === 'ref' || which === 'attach') {
-        // 两者共用 `#agentRefMenu`：宽度交给 CSS（`.agent-menu-ref` 满宽 / `.agent-menu-attach` 153px），
-        // 这里只负责贴到对话框左边缘。★ `attach` 必须和 `ref` 同一条分支 ——
-        //   否则会掉到下面「居中在触发键上」那条，附件菜单的位置会当场跳一下。
+      if (which === 'ref') {
         el.style.left = '0';
         el.style.right = '0';
       } else {
@@ -30831,8 +32967,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       if (agentState.running) return;    // 跑的时候输入框是禁用的，弹出来也没意义
       // ★ `attach` = ＋ 号那个「本地上传 / 素材库添加」菜单；`ref` = 输入框打 @ 弹的提及菜单。
       //   两者共用 `#agentRefMenu`，但状态与渲染必须分开（见 AGENT_POPOVER 上的注释）。
-      if (which === 'attach') agentRenderAttachMenu();
-      else if (which === 'ref') agentRenderRefMenu('');
+      if (which === 'ref') agentRenderRefMenu('');
       else if (which === 'mode') agentRenderModeMenu();
       else if (which === 'gen') agentRenderGenMenu();
       // ★★ 模型面板每次打开都**重新拉取**（force）：`agentLoadModels()` 默认带 modelLoaded 缓存，
@@ -30859,34 +32994,6 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
 
 
 
-    function agentRenderAttachMenu() {
-      const menu = agentEls.refMenu;
-      if (!menu) return;
-      menu.classList.add('agent-menu-attach');
-      menu.innerHTML = '';
-      const rows = [
-        { icon: 'upload', label: '本地上传', run: () => {
-          // 复用画布已有的上传链路（pendingUploadMode='node' → 上传后落成图片节点）
-          pendingUploadMode = 'node';
-          $('#fileInput')?.click();
-          showToast('选一张图片，落到画布上 AI 就能看到', '＋');
-        } },
-        { icon: 'library', label: '素材库添加', run: () => {
-          $('#assetLibraryBtn')?.click();
-        } },
-      ];
-      for (const row of rows) {
-        const item = agentEl('button', 'agent-menu-item');
-        item.type = 'button';
-        const iconCol = agentEl('span', 'agent-menu-item-icon');
-        iconCol.append(agentNode(AGENT_ICON[row.icon]));
-        item.append(iconCol);
-        item.append(agentEl('span', 'agent-menu-item-text', row.label));
-        item.addEventListener('click', () => { agentClosePopovers(); row.run(); });
-        menu.append(item);
-      }
-    }
-
     // 输入框里打 `@` → 弹出节点提及菜单（按 @ 后面已经打的内容过滤）
     function agentMentionQuery() {
       const input = agentEls.input;
@@ -30905,7 +33012,6 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     function agentRenderRefMenu(query = '') {
       const menu = agentEls.refMenu;
       if (!menu) return;
-      menu.classList.remove('agent-menu-attach');
       menu.innerHTML = '';
       const key = String(query || '').toLowerCase();
       const nodes = $$('.flow-node', stage).filter(node => !key || nodeLabel(node).toLowerCase().includes(key));
@@ -31088,12 +33194,8 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     }
 
     function agentSetGenMode(id) {
-      agentState.genMode = agentGenMode(id).id;
-      agentSaveGenMode(agentState.genMode);
+      agentPrefs.save({mode:agentGenMode(id).id});
       agentClosePopovers();
-      agentSyncBarLabels();
-      agentSyncContextRing(0);
-      agentSettingsSync();   // 弹窗里那个「自动生成」开关要跟着走
     }
 
     // 工具栏上「跟着状态变」的文字/提示都收在这里，免得散在几处各写一遍
@@ -31306,8 +33408,9 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       list.innerHTML = '';
       const query = agentState.skillQuery.trim().toLowerCase();
       let items;
+      const favorites = new Set(agentFavoriteIds());
       if (agentState.skillTab === 'mine') items = agentState.userSkills.slice();
-      else if (agentState.skillTab === 'fav') { const favorites = new Set(agentFavoriteIds()); items = agentAllSkills().filter(s => favorites.has(s.id)); }
+      else if (agentState.skillTab === 'fav') items = agentAllSkills().filter(s => favorites.has(s.id));
       else items = agentAllSkills().filter(s => !s.owned);
       if (query) items = items.filter(s => `${s.title} ${s.desc} ${s.cat || ''} ${s.id}`.toLowerCase().includes(query));
       if (!items.length) {
@@ -31317,7 +33420,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         list.append(agentEl('div', 'agent-sheet-empty', empty));
       }
       for (const skill of items) {
-        const fav = agentFavoriteIds().includes(skill.id);
+        const fav = favorites.has(skill.id);
         const row = agentEl('div', 'agent-row');
         row.title = '点一下把提示词填进输入框';
         row.addEventListener('click', () => agentUseSkill(skill.id));
@@ -31336,7 +33439,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         row.append(body);
         const star = agentEl('button', `agent-row-action is-star${fav ? ' is-on' : ''}`);
         star.type = 'button';
-        star.title = fav ? '取消收藏' : '收藏';
+        star.title = fav ? '取消应用内收藏' : '添加到应用内收藏';
         star.setAttribute('aria-pressed', String(fav));
         star.append(agentNode(fav ? AGENT_ICON.starFill : AGENT_ICON.star));
         star.addEventListener('click', event => { event.stopPropagation(); agentToggleFavSkill(skill.id); });
@@ -31435,7 +33538,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       if(!generationContextActive(context))return false;
       const result=await api('/api/agent/skills/'+encodeURIComponent(skill.id),{method:'DELETE',headers:context.headers,throwOnError:true});
       if(!generationContextActive(context)||!result?.deleted)return false;
-      agentState.favSkills=agentFavoriteIds().filter(id=>id!==skill.id);
+      agentState.favSkills=agentFavoriteIds(true).filter(id=>id!==skill.id);
       try{localStorage.setItem('canvasflow-agent-skill-fav',JSON.stringify(agentState.favSkills));}catch{}
       await agentLoadUserSkills();window.dispatchEvent(new Event('canvasflow:skills-changed'));return true;
     }
@@ -31514,7 +33617,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       let active=()=>true;
       try {
         const initialContext=generationContext(null),initialEpoch=navigationEpoch;
-        await agentPrepareSkillTokens(text);
+        const preparedSkills = await agentPrepareSkillTokens(text);
         if(!generationContextActive(initialContext)||navigationEpoch!==initialEpoch)return false;
         // Use the normal navigation path: save the previous canvas before replacing it.
         const projectId=await newProject({silent:true});
@@ -31532,6 +33635,8 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
           text+='\n\n本次参考素材：'+references.join('、');
         }else if(await saveProject()!==true)throw Error('新画布尚未保存成功，请返回 CanvasFlow Agent 重试');
         if(!active()||agentState.running||agentState.pendingAsk)return false;
+        if(preparedSkills.some(skill => skill.communityId && agentSkillForToken(skill.id) !== skill))
+          throw Error('社区收藏已变更，请重新选择 Skill。');
         agentStartNewConversation();
         agentToggle(true);
         if(agentEls.title&&title)agentEls.title.textContent=title;
@@ -31675,65 +33780,48 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
 
 
 
-    function agentSettingsSync() {
-      const auto = agentState.genMode === 'auto';
-      if (agentEls.autoGen) agentEls.autoGen.checked = auto;
-      if (agentEls.notify) agentEls.notify.checked = agentState.notifyOn;
-      if (agentEls.sound) {
-        agentEls.sound.checked = agentState.soundOn;
-
-        agentEls.sound.disabled = !agentState.notifyOn;
-      }
-      if (agentEls.notifyHint) {
-        agentEls.notifyHint.textContent = agentState.notifyOn
-          ? '回复完成后会在系统通知里提醒你'
-          : '开启后将请求浏览器通知权限';
-      }
-    }
-
     function agentSettingsOpen() {
-      if (!agentEls.modal) return;
       agentClosePopovers();
-      agentSettingsSync();
-      agentEls.modal.hidden = false;
-    }
-
-    function agentSettingsClose() {
-      if (agentEls.modal) agentEls.modal.hidden = true;
+      window.CanvasFlowSettings.open('agent');
     }
 
     async function agentToggleNotify(on) {}
 
-    // 一轮跑完时的提醒：**只在用户没盯着面板时**（面板收着，或页面切到后台）才打扰
-    function agentNotifyDone() {}
-
-    // 极短的提示音（WebAudio 现场合成，不引外部音频文件）
-    function agentBeep() {
-      try {
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (!Ctx) return;
-        const ctx = new Ctx();
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = 880;
-        gain.gain.setValueAtTime(0.0001, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.12, ctx.currentTime + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.26);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.28);
-        setTimeout(() => { try { ctx.close(); } catch { /* 忽略 */ } }, 500);
-      } catch { /* 音频不可用就算了，别影响主流程 */ }
-    }
-
     function agentToggleFavSkill(id) {
-      const set = new Set(agentFavoriteIds());
-      if (set.has(id)) set.delete(id); else set.add(id);
-      agentState.favSkills = [...set];
-      try { localStorage.setItem('canvasflow-agent-skill-fav', JSON.stringify(agentState.favSkills)); } catch { /* 忽略 */ }
-      agentRenderSkillSheet();
-      window.dispatchEvent(new Event('canvasflow:skills-changed'));
+      const skill = agentSkillForToken(id);
+      if (!skill) return;
+      try {
+        if (skill.communityId || skill.inCommunity) {
+          const prefix = agentCommunityStarPrefix();
+          if (!prefix) return;
+          const key = prefix + skill.id;
+          if (localStorage.getItem(key) === '1') localStorage.removeItem(key);
+          else localStorage.setItem(key, '1');
+        } else {
+          agentState.favSkills = agentReadLocalFavorites();
+          const set = new Set(agentFavoriteIds(true));
+          if (set.has(skill.id)) set.delete(skill.id); else set.add(skill.id);
+          const ids = [...set];
+          localStorage.setItem('canvasflow-agent-skill-fav', JSON.stringify(ids));
+          agentState.favSkills = ids;
+        }
+      } catch { showToast('无法保存应用内收藏，请检查本机存储后重试', '×'); return; }
+      agentFavoritesChanged();
+    }
+    function agentFavoritesChanged() {
+      favoriteCache = undefined;
+      if (agentState.sheet === 'skill') agentRenderSkillSheet();
+      window.dispatchEvent(new Event('canvasflow:skill-favorites-changed'));
+    }
+    function agentFavoriteStorageChanged(event) {
+      if (event.storageArea !== localStorage) return;
+      if (event.key === null || event.key === 'canvasflow-agent-skill-fav') {
+        agentState.favSkills = agentReadLocalFavorites();
+      } else {
+        const prefix = agentCommunityStarPrefix();
+        if (!prefix || !event.key.startsWith(prefix)) return;
+      }
+      agentFavoritesChanged();
     }
 
     function agentUseSkill(id) {
@@ -31741,8 +33829,10 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       // 点下去会静默无反应 —— 因为找不到就 return 了。
       const skill = agentAllSkills().find(s => s.id === id);
       if (!skill || !agentEls.input) return;
-      agentState.recentSkills = [id, ...agentState.recentSkills.filter(x => x !== id)].slice(0, 8);
-      try { localStorage.setItem('canvasflow-agent-skill-recent', JSON.stringify(agentState.recentSkills)); } catch { /* 忽略 */ }
+      if (!skill.communityId) {
+        agentState.recentSkills = [id, ...agentState.recentSkills.filter(x => x !== id && !/^(community|app)-/.test(x))].slice(0, 8);
+        try { localStorage.setItem('canvasflow-agent-skill-recent', JSON.stringify(agentState.recentSkills)); } catch { /* 忽略 */ }
+      }
       agentClosePopovers();
       // 插标记、不塞 prompt：输入框里显示成一块 chip，提示词发送时才展开。
       // 光标位置插入（而不是覆盖全文）——用户可能已经写了一半，技能是补进去的一部分。
@@ -31767,22 +33857,67 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     }
 
 
+    function agentSyncCanvasDock() {
+      const docked = agentState.docked && agentState.open && !agentState.filmContext && !wrap.classList.contains('view-hidden');
+      document.body.classList.toggle('agent-canvas-docked', docked);
+      if (docked) agentEls.drawer.style.setProperty('--agent-workspace-top',wrap.getBoundingClientRect().top+'px');
+    }
+
+    function bindAgentDrag() {
+      const drawer = agentEls.drawer, head = drawer.querySelector('.agent-head');
+      let drag;
+      function place(x,y) {
+        const width = drawer.offsetWidth, height = drawer.offsetHeight;
+        const left = Math.max(8,Math.min(innerWidth-width-8,x));
+        const top = Math.max(8,Math.min(innerHeight-height-8,y));
+        drawer.style.setProperty('--agent-x',left+'px');
+        drawer.style.setProperty('--agent-y',top+'px');
+        drawer.classList.add('is-placed');
+      }
+      head.addEventListener('pointerdown', event => {
+        if (agentState.docked || event.button !== 0 || event.target.closest('button,input,a,select')) return;
+        const rect=drawer.getBoundingClientRect();
+        drag={id:event.pointerId,x:event.clientX-rect.x,y:event.clientY-rect.y,startX:event.clientX,startY:event.clientY};
+        head.setPointerCapture(event.pointerId);
+      });
+      head.addEventListener('pointermove', event => {
+        if (!drag || drag.id !== event.pointerId || agentState.docked) return;
+        if (Math.hypot(event.clientX-drag.startX,event.clientY-drag.startY)<3 &&
+          !drawer.classList.contains('is-moving')) return;
+        if (!drawer.classList.contains('is-moving')) agentClosePopovers();
+        drawer.classList.add('is-moving');
+        place(event.clientX-drag.x,event.clientY-drag.y);
+        agentReposition();
+      });
+      const end = () => {drag=null;drawer.classList.remove('is-moving');};
+      head.addEventListener('lostpointercapture', end);
+      head.addEventListener('pointercancel', end);
+      window.addEventListener('resize', () => {
+        agentSyncCanvasDock();
+        if (!drawer.hidden && !agentState.docked && drawer.classList.contains('is-placed')) {
+          const rect=drawer.getBoundingClientRect();
+          place(rect.left,rect.top);
+        }
+      });
+    }
+
     function agentSetDocked(docked) {
       if (agentState.filmContext) docked = true;
       agentState.docked = Boolean(docked);
       agentEls.drawer?.classList.toggle('is-docked', agentState.docked);
+      agentSyncCanvasDock();
       if (agentEls.dockBtn) {
         agentEls.dockBtn.classList.toggle('is-on', agentState.docked);
         agentEls.dockBtn.setAttribute('aria-pressed', String(agentState.docked));
-        const label = agentState.docked ? '切换为浮窗' : '停靠到右侧';
+        const label = agentState.docked ? '切换为浮窗' : '停靠到左侧';
         agentEls.dockBtn.title = label;
         agentEls.dockBtn.setAttribute('aria-label', label);
-        // 图标也换：停靠态显示「浮窗」（右下角一个小框），浮动态显示「贴右」（右侧一条实心）
+        agentEls.dockBtn.classList.toggle('dock-left', !agentState.docked);
         agentEls.dockBtn.innerHTML = agentState.docked
           ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><rect x="2.6" y="4.2" width="18.8" height="15.6" rx="3"/><rect x="11" y="10.4" width="8.4" height="7.4" rx="2"/></svg>'
           : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><rect x="2.6" y="4.2" width="18.8" height="15.6" rx="3"/><path d="M14.6 4.2v15.6"/><rect x="14.6" y="4.2" width="6.8" height="15.6" fill="currentColor" stroke="none" opacity=".55"/></svg>';
       }
-      try { localStorage.setItem('canvasflow-agent-dock', agentState.docked ? '1' : '0'); } catch { /* 忽略 */ }
+      if (!agentState.filmContext) try { localStorage.setItem('canvasflow-agent-dock-v2', agentState.docked ? '1' : '0'); } catch { /* 忽略 */ }
       // 抽屉尺寸变了（还有 220ms 过渡），等它走完再把浮层重贴到触发键上
       setTimeout(agentReposition, 260);
     }
@@ -31831,7 +33966,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       agentState.filmContext = null;
       agentState.filmReferences?.clear();
       agentEls.drawer.querySelector('.agent-film-context')?.setAttribute('hidden','');
-      if (agentEls.input) agentEls.input.placeholder = '开始你的创作，或者 @ 引用画布节点';
+      if (agentEls.input) agentEls.input.placeholder = '输入任务，或用 @ 引用画布节点';
       if (agentEls.dockBtn) agentEls.dockBtn.disabled = false;
       agentSetDocked(previous.docked);
       agentToggle(Boolean(previous.open));
@@ -31939,6 +34074,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     function agentAppendUser(text) {
       agentClearHero();
       const row = agentEl('div', 'agent-msg agent-msg-user');
+      const fileNames=Array.isArray(agentState.renderingTurnAttachmentNames)?agentState.renderingTurnAttachmentNames:[];
       const edit=String(text||'').match(/^更新我的 Skill「([^\n]+)」\n\n/);
       const bubble=agentEl('div','agent-bubble');
       const ref = textNodeCreationReference(text);
@@ -31953,6 +34089,11 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         bubble.append('更新我的 Skill ', chip);
       } else {
         bubble.textContent = agentVisibleText(text);
+      }
+      if(fileNames.length){
+        const list=agentEl('div','agent-msg-attachments');
+        for(const name of fileNames)list.append(agentEl('span','agent-msg-attachment',name));
+        bubble.append(list);
       }
       row.append(bubble);
       agentEls.messages.append(row);
@@ -31977,6 +34118,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     }
 
     function agentAppendSystemText(text, isError) {
+      if (isError && !agentState.open && agentState.running) canvasCrew.reply(text);
       agentClearHero();
       const row = agentEl('div', `agent-msg ${isError ? 'agent-msg-error' : 'agent-msg-assistant'}`);
       row.append(agentEl('div', 'agent-text', text));
@@ -32007,6 +34149,87 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       return card;
     }
 
+    const AGENT_TEAM_ROLE_LABELS = {
+      general:'通用创作', storyboard:'分镜编剧', design:'视觉设计', look:'美术指导',
+      image:'图片创作', video:'视频创作', code:'技术分析', editor:'剪辑指导',
+    };
+    const AGENT_TEAM_STATUS_LABELS = {
+      pending:'排队中', in_progress:'进行中', completed:'已完成', failed:'失败', blocked:'等待上游', stopped:'已停止',
+    };
+    function agentRenderTaskSnapshot(snapshot) {
+      const parentId = String(snapshot?.toolCallId || snapshot?.parentCallId || '');
+      const card = agentState.toolCards.get(parentId);
+      if (!parentId || !card || !Array.isArray(snapshot?.tasks)) return;
+      agentState.teamTaskSnapshots.set(parentId, snapshot);
+      // Replaying a saved conversation restores its sidebar, never a live canvas job.
+      if (agentState.running) canvasCrew.updateTasks(snapshot);
+      let panel = card.querySelector('.agent-team-tasks');
+      if (!panel) {
+        panel = agentEl('section','agent-team-tasks');
+        panel.append(agentEl('div','agent-team-title','任务调度'));
+        panel.append(agentEl('div','agent-team-list'));
+        card.querySelector('.agent-tool-body')?.append(panel);
+      }
+      const list = panel.querySelector('.agent-team-list');
+      const existing = new Map([...list.children].map(row => [row.dataset.taskId,row]));
+      const keep = new Set();
+      for (const task of snapshot.tasks) {
+        const taskId = String(task.task_id || task.id || '');
+        if (!taskId) continue;
+        keep.add(taskId);
+        let row = existing.get(taskId);
+        if (!row) {
+          row = agentEl('article','agent-team-task');
+          row.dataset.taskId = taskId;
+          row.append(agentEl('div','agent-team-task-head'));
+          row.append(agentEl('div','agent-team-task-deps'));
+          row.append(agentEl('div','agent-team-task-output'));
+        }
+        const status = String(task.status || 'pending');
+        row.dataset.status = status;
+        const head = row.querySelector('.agent-team-task-head');
+        head.replaceChildren(
+          agentEl('strong','',task.subject || task.title || taskId),
+          agentEl('span','agent-team-task-role',AGENT_TEAM_ROLE_LABELS[task.role] || task.role || '专业 Agent'),
+          agentEl('span','agent-team-task-status',AGENT_TEAM_STATUS_LABELS[status] || task.active_form || task.activeForm || status),
+        );
+        const deps = task.depends_on || task.dependsOn || [];
+        const depNames = Array.isArray(deps) ? deps.map(String).filter(Boolean) : [];
+        row.querySelector('.agent-team-task-deps').textContent = depNames.length ? `依赖：${depNames.join('、')}` : '可并行启动';
+        const output = row.querySelector('.agent-team-task-output');
+        const report = String(task.report || '');
+        const error = String(task.error || '');
+        const streamKey = `${parentId}:${taskId}`;
+        const streamed = agentState.teamTaskStreams.get(streamKey) || '';
+        output.textContent = report || error || streamed || task.active_form || task.activeForm || '';
+        output.classList.toggle('is-error',Boolean(error));
+        list.append(row);
+      }
+      for (const row of [...list.children]) if (!keep.has(row.dataset.taskId)) row.remove();
+      agentScrollToEnd();
+    }
+
+    function agentHandleSubagentEvent(event) {
+      const parentId = String(event.parent_tool_call_id || event.parentCallId || '');
+      const taskId = String(event.task_id || '');
+      if (!parentId || !taskId) return;
+      const streamKey = `${parentId}:${taskId}`;
+      if (event.phase === 'content' && event.text) {
+        const current = agentState.teamTaskStreams.get(streamKey) || '';
+        agentState.teamTaskStreams.set(streamKey,(current + String(event.text)).slice(-9000));
+      }
+      const snapshot = agentState.teamTaskSnapshots.get(parentId);
+      if (!snapshot) return;
+      const tasks = snapshot.tasks.map(task => {
+        if (String(task.task_id || task.id || '') !== taskId) return task;
+        if (event.phase === 'started') return {...task,status:'in_progress',active_form:'正在协作'};
+        if (event.phase === 'completed') return {...task,status:'completed',report:String(event.text || task.report || ''),active_form:'已完成'};
+        if (event.phase === 'failed' || event.phase === 'stopped') return {...task,status:event.phase === 'failed'?'failed':'stopped',error:String(event.text || ''),active_form:event.phase === 'failed'?'执行失败':'已停止'};
+        return task;
+      });
+      agentRenderTaskSnapshot({...snapshot,tasks});
+    }
+
     // 卡片副标题：把工具参数翻译成一句人话，而不是把 JSON 丢给用户
     function agentToolDetail(name, args) {
       if (!args || typeof args !== 'object') return '';
@@ -32015,6 +34238,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         return text.length > limit ? `${text.slice(0, limit)}…` : text;
       };
       switch (name) {
+        case 'delegate_agent_tasks': return `${(args.tasks || []).length} 项专业任务 · 每项单独调用当前模型并计费`;
         case 'read_film': return '查看当前成片的时间轴与媒体';
         case 'list_film_materials': return clip(args.query || '当前工作区');
         case 'import_film_materials': return `${(args.materialIds || []).length} 项素材`;
@@ -32039,9 +34263,10 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       const meta = agentToolMeta(event.name);
       card.classList.remove('is-running');
       const unconfirmed = event.status === 'unconfirmed';
-      if (!unconfirmed) card.classList.add(event.ok ? 'is-done' : 'is-error');
+      const cancelled = !event.ok && (event.status === 'cancelled' || event.summary === '用户取消生成');
+      if (!unconfirmed && !cancelled) card.classList.add(event.ok ? 'is-done' : 'is-error');
       const phase = card.querySelector('.agent-tool-phase');
-      if (phase) phase.textContent = unconfirmed ? '结果待确认' : event.ok ? meta.done : '没有成功';
+      if (phase) phase.textContent = cancelled ? '已取消' : unconfirmed ? '结果待确认' : event.ok ? meta.done : '没有成功';
       if (event.summary) {
         let detail = card.querySelector('.agent-tool-detail');
         if (!detail) { detail = agentEl('div', 'agent-tool-detail'); card.querySelector('.agent-tool-body')?.append(detail); }
@@ -32097,6 +34322,13 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
           }
         }
       }
+      if (event.name === 'delegate_agent_tasks' && Array.isArray(event.taskGraph)) {
+        agentRenderTaskSnapshot({toolCallId:event.id,tasks:event.taskGraph.map(task => ({
+          task_id:task.id, subject:task.title, description:task.task, role:task.role,
+          status:task.status, depends_on:task.dependsOn || [], report:task.report, error:task.error,
+          active_form:task.status === 'completed' ? '已完成' : task.status === 'failed' ? '执行失败' : task.status === 'blocked' ? '上游任务未完成' : task.status,
+        }))});
+      }
       agentScrollToEnd();
     }
 
@@ -32124,6 +34356,11 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     }
 
     // 反问卡片：点选项 = 把答案回传，服务端从断点继续
+    function agentReferenceIds(args = {}) {
+      const lists = [args.referenceNodeIds, args.referenceImageNodeIds, args.referenceVideoNodeIds,
+        args.referenceAudioNodeIds, args.referenceTextNodeIds, [args.referenceImageNodeId]];
+      return [...new Set(lists.filter(Array.isArray).flat().filter(id => typeof id === 'string' && id))];
+    }
     function agentRenderAsk(event, { answered = '' } = {}) {
       const card = agentEl('div', 'agent-ask');
       card.dataset.toolCallId = event.toolCallId || '';
@@ -32133,98 +34370,117 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         const model = agentState.models?.find(item => item.id === args.modelId);
         card.append(agentEl('div', 'agent-ask-context', `模型：${model?.name || args.modelId}`));
       }
-      const refs = args?.referenceNodeIds || (args?.referenceImageNodeId ? [args.referenceImageNodeId] : []);
+      const refs = agentReferenceIds(args);
       if (Array.isArray(refs) && refs.length) {
         const names = refs.map(id => { const node = agentFindNode(id); return node ? nodeLabel(node) : id; });
         card.append(agentEl('div', 'agent-ask-context', `参考：${names.join('、')}`));
       }
-      const options = Array.isArray(event.options) ? event.options : [];
-      const picked = answered ? String(answered) : '';
-      if (options.length) {
-        const list = agentEl('div', 'agent-ask-opts');
+      const options = (Array.isArray(event.options) ? event.options : []).map(item => ({
+        label: item.label || item.key || '', description: item.description,
+      })).filter(item => item.label);
+      const multiple = Boolean(event.allowMultiple && options.length && !event.generationApproval && !event.computerApproval);
+      const picked = new Set(answered && multiple ? String(answered).split('、') : []);
+      let draft = '', answer = answered;
+      const content = () => multiple ? options.filter(o => picked.has(o.label)).map(o => o.label).join('、') : draft.trim();
+      // 同一个反问只有一份草稿。两处控件共享状态，收起或重新展开时不触发回答。
+      function controls(host, inline = false) {
+        const list = agentEl(inline ? 'footer' : 'div', inline ? '' : 'agent-ask-opts');
+        if (multiple) list.classList.add('is-multiple');
         for (const option of options) {
-          const label = option.label || option.key || '';
-          const button = agentEl('button', 'agent-ask-opt');
+          const button = agentEl('button', inline ? '' : 'agent-ask-opt');
           button.type = 'button';
-          if (picked && (picked === label || picked.includes(label))) button.classList.add('is-picked');
-          button.append(agentEl('strong', '', label));
+          button.dataset.answerOption = option.label;
+          button.append(agentEl('strong', '', option.label));
           if (option.description) button.append(agentEl('small', '', option.description));
-          button.addEventListener('click', () => agentAnswer(event.toolCallId, label));
+          button.addEventListener('click', () => {
+            if (button.disabled || !button.isConnected) return;
+            if (!multiple) return agentAnswer(event.toolCallId, option.label);
+            if (picked.has(option.label)) picked.delete(option.label); else picked.add(option.label);
+            sync();
+          });
           list.append(button);
         }
-        card.append(list);
-      }
-      if (answered) {
-        const note = agentEl('div', 'agent-ask-answer');
-        note.append(document.createTextNode('你的回答：'));
-        note.append(agentEl('b', '', picked));
-        card.append(note);
-      } else if (!options.length) {
-        // 只有「没有给选项」时才需要自由输入框。
-        // 踩过的坑：这里漏了 !options.length 判断，于是给了选项的反问下面还挂着一个
-        // 多余的「输入你的回答…」，两种回答方式打架。
-        const row = agentEl('div', 'agent-input-row');
-        row.style.marginTop = '10px';
-        const input = agentEl('textarea');
-        input.rows = 1;
-        input.placeholder = '输入你的回答…';
-        const send = agentEl('button', 'agent-send', '回答');
-        send.type = 'button';
-        send.addEventListener('click', () => {
-          const value = input.value.trim();
-          if (value) agentAnswer(event.toolCallId, value);
-        });
-        input.addEventListener('keydown', evt => {
-          if (evt.key === 'Enter' && !evt.shiftKey) {
-            evt.preventDefault();
-            const value = input.value.trim();
-            if (value) agentAnswer(event.toolCallId, value);
+        if (!answer && (multiple || !options.length)) {
+          const send = agentEl('button', 'agent-send', multiple ? '提交选择' : '回答');
+          send.type = 'button';
+          send.addEventListener('click', () => {
+            if (send.isConnected && !send.disabled && content()) agentAnswer(event.toolCallId, content());
+          });
+          if (!multiple) {
+            list.classList.add('agent-input-row');
+            const input = agentEl('textarea');
+            input.rows = 1;
+            input.placeholder = '输入你的回答…';
+            input.setAttribute('aria-label','输入你的回答');
+            input.addEventListener('input', () => { draft = input.value; sync(); });
+            input.addEventListener('keydown', e => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+                e.preventDefault();
+                send.click();
+              }
+            });
+            list.append(input);
           }
-        });
-        row.append(input, send);
-        card.append(row);
+          list.append(send);
+        }
+        host.append(list);
+        return list;
       }
+      const drawer = controls(card);
+      let canvas;
+      function sync() {
+        const disabled = Boolean(answer || agentState.running || !agentState.sessionId || agentState.pendingAsk?.toolCallId !== event.toolCallId);
+        for (const list of [drawer, canvas]) {
+          if (!list) continue;
+          for (const button of $$('[data-answer-option]', list)) {
+            const label = button.dataset.answerOption;
+            const selected = multiple ? picked.has(label) : answer === label;
+            button.disabled = disabled;
+            button.classList.toggle('is-picked', selected);
+            if (multiple) button.setAttribute('aria-pressed', String(selected));
+          }
+          const input = list.querySelector('textarea');
+          if (input) {
+            input.disabled = disabled;
+            if (input.value !== draft) input.value = draft;
+          }
+          const send = list.querySelector('.agent-send');
+          if (send) send.disabled = disabled || !content();
+        }
+      }
+      function finish(value) {
+        answer = value;
+        sync();
+        drawer.querySelector('.agent-send')?.remove();
+        if (!options.length) drawer.remove();
+        canvas = null;
+        const note = agentEl('div', 'agent-ask-answer');
+        note.append('你的回答：',agentEl('b', '', value));
+        card.append(note);
+      }
+      card.askControls = {sync, finish, mount: panel => { canvas = controls(panel,true); sync(); }};
+      if (answered) finish(answered); else sync();
       agentEls.messages.append(card);
       agentCloseTextRow();
-      agentSyncAskButtons();
       agentScrollToEnd();
       return card;
     }
 
-    // 反问选项的可点状态统一由这里决定。
-    // 踩过的坑：卡片是在「这一轮还在跑」的时候渲染的，如果那时就把按钮设成 disabled，
-    // 流结束后没人再把它放开 —— 用户看到选项却一个都点不动，HITL 直接废掉。
     function agentSyncAskButtons() {
-      for (const card of $$('.agent-ask', agentEls.messages)) {
-        const answered = Boolean(card.querySelector('.agent-ask-answer'));
-        for (const button of $$('.agent-ask-opt', card)) {
-          button.disabled = answered || agentState.running;
-        }
-      }
+      for (const card of $$('.agent-ask', agentEls.messages)) card.askControls?.sync();
     }
 
-    // 回答之后就地把反问卡片改成「已答」形态，而不是留一张还能再点的旧卡片
     function agentMarkAskAnswered(toolCallId, content) {
-      const card = $$('.agent-ask', agentEls.messages).find(
-        item => item.dataset.toolCallId === toolCallId);
-      if (!card) return;
-      for (const button of $$('.agent-ask-opt', card)) {
-        button.disabled = true;
-        const label = button.querySelector('strong')?.textContent || '';
-        if (label === content) button.classList.add('is-picked');
-      }
-      if (!card.querySelector('.agent-ask-answer')) {
-        const note = agentEl('div', 'agent-ask-answer');
-        note.append(document.createTextNode('你的回答：'));
-        note.append(agentEl('b', '', content));
-        card.append(note);
-      }
-      agentSyncAskButtons();
+      const card = $$('.agent-ask', agentEls.messages).find(item => item.dataset.toolCallId === toolCallId);
+      card?.askControls?.finish(content);
       agentScrollToEnd();
     }
 
     function agentAnswer(toolCallId, content) {
-      if (agentState.running || !agentState.sessionId) return;
+      if (agentState.running || !agentState.sessionId || agentState.pendingAsk?.toolCallId !== toolCallId) return;
+      const approval = agentState.pendingAsk.generationApproval;
+      const phase = agentState.toolCards.get(toolCallId)?.querySelector('.agent-tool-phase');
+      if (approval && phase) phase.textContent = content === '确认生成' ? agentToolMeta(approval.name).running : '已取消';
       agentState.pendingAsk = null;
       agentMarkAskAnswered(toolCallId, content);
       agentAppendUser(content);
@@ -32255,8 +34511,8 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         type: node.dataset.node,
         title: nodeLabel(node),
         copy: node.dataset.mediaPrompt ?? textNodeText(node),
-        ...(node.dataset.node === 'script' ? {shots:scriptShots(node),
-          scriptAssets:scriptAssets(node).map(({id,name,kind})=>({id,name,kind}))} : {}),
+        ...(node.dataset.node === 'script' ? {shots:scriptShots(node), scriptStyle:node.dataset.scriptStyle || '',
+          scriptAssets:scriptAssets(node).map(({id,name,kind,desc,imageAsset,imageMedia})=>({id,name,kind,desc,hasImage:Boolean(imageAsset||imageMedia)}))} : {}),
         ...(node.dataset.groupId ? {groupId:node.dataset.groupId} : {}),
         // ★ 判定要认全三个句柄：Agent 自己生成的图刷新后只剩 previewMedia，
         //   以前这里只读 previewData → Agent 会以为那张卡是空的，转头又去重新生成一张。
@@ -32271,21 +34527,12 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         ...(node.dataset.videoUrl?.startsWith('/media/') ? {videoUrl: node.dataset.videoUrl} : {}),
       }));
       const edges = (window.CanvasFlowConnections?.getEdges?.() || []).map(edge => ({ source: edge.source, target: edge.target }));
-      // 已落盘的图片传短句柄；未落盘的内嵌图片控制总量，优先发送当前选中项。
+      // 已落盘的图片传短句柄。内嵌图也保留全部节点，由请求入口转存大批量数据。
       const images = {};
-      const selectedId = state.activeNodeId || '';
-      const ordered = [...cards].sort((a, b) => {
-        const rank = node => (node.dataset.nodeId === selectedId ? 0 : 1);
-        return rank(a) - rank(b);
-      });
-      let count = 0;
-      for (const node of ordered) {
+      for (const node of cards) {
         const {previewMedia, previewData} = nodeImageHandles(node);
         if (previewMedia.startsWith('/media/')) images[node.dataset.nodeId] = previewMedia;
-        else if (count < 3 && previewData.startsWith('data:image/') && previewData.length <= 1200000) {
-          images[node.dataset.nodeId] = previewData;
-          count += 1;
-        }
+        else if (previewData.startsWith('data:image/')) images[node.dataset.nodeId] = previewData;
       }
       const roleLibrary = characterStorage.get().map(role => ({
         id: role.id, name: role.name, value: String(role.value || '').slice(0, 4000), tags: role.tags,
@@ -32313,16 +34560,39 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         }
         pending.push(change);
       }
-      if (!pending.length) return false;
+      const additions = effect.addAssets || [];
+      const assets = additions.length ? scriptAssets(node) : [];
+      const fresh = additions.filter(asset => !assets.some(item => item.id === asset.id));
+      const style = effect.scriptStyle && !node.dataset.scriptStyle ? effect.scriptStyle : '';
+      if (!pending.length && !fresh.length && !style) return false;
+      if (fresh.some(asset => assets.some(item => item.kind === asset.kind && item.name === asset.name))
+          || (effect.scriptStyle && node.dataset.scriptStyle && node.dataset.scriptStyle !== effect.scriptStyle)) {
+        showToast('脚本资产或风格已更改，请重新读取分镜。', '⚠');
+        return false;
+      }
       const edits = new Map(pending.map(c => [c.id,c]));
       const next = rows.flatMap(row => edits.has(row.id) ? [edits.get(row.id).after].filter(Boolean) : [row]);
       for (const change of pending) if (!change.before && change.after) next.push(change.after);
       if (!next.length && rows.length) return false;
       remember();
+      if (fresh.length) node.dataset.scriptAssets = JSON.stringify([...assets, ...fresh]);
+      if (style) node.dataset.scriptStyle = style;
       setScriptShots(node,next);
       updateScriptShotCount(node);
       if (scriptPanelCtx?.node === node) renderScriptPanel();
+      agentRevealStoryboard(node, next, pending);
       return true;
+    }
+
+    function agentRevealStoryboard(node, shots, changes) {
+      const preview = node.querySelector?.('.script-shot-preview');
+      if (!preview) return;
+      const edited = changes && new Set(changes.filter(c => c.after?.description !== c.before?.description).map(c => c.id));
+      for (const [index, target] of preview.querySelectorAll('div > span').entries()) {
+        const shot = shots[index];
+        if (!shot?.description || (edited && !edited.has(shot.id))) continue;
+        agentRevealNodeText(node, target.textContent, target, index * 240);
+      }
     }
 
     function agentApplyGroup(effect) {
@@ -32422,7 +34692,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       const bounds = nodeBlockBounds([...siblings, node]);
       const viewport = wrap.getBoundingClientRect();
       const drawer = agentEls.drawer;
-      const freeWidth = drawer && !drawer.hidden
+      const freeWidth = drawer && !drawer.hidden && !agentState.docked
         ? Math.min(viewport.width, drawer.getBoundingClientRect().left - viewport.left) : viewport.width;
       if (freeWidth >= 200 && viewport.height >= 200) {
         const zoom = Math.min(state.zoom || 1, (freeWidth - 40) / (bounds.right - bounds.left),
@@ -32434,10 +34704,16 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       pulseNodes([node]);
     }
 
-    function agentApplyEffects(effects) {
-      if (!Array.isArray(effects) || !effects.length) return 0;
+    function agentApplyEffects(effects, crew, summary) {
+      if (!Array.isArray(effects)) effects = [];
+      if (!effects.length && !crew) return 0;
       const created = [];
+      const createdCopies = new Map();
+      const pendingEdges = [];
       const positioned = new Set();
+      let attention = null;
+      let workingNode = null;
+      let promptWritingNode = null;
       let touched = false;
       for (const effect of effects) {
         if (!effect || typeof effect.op !== 'string') continue;
@@ -32454,45 +34730,55 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
             copy: effect.copy || undefined,
           });
           if (!node) continue;
+          if (effect.type === 'script' && effect.shots?.length) {
+            if (effect.scriptAssets) node.dataset.scriptAssets = JSON.stringify(effect.scriptAssets);
+            if (effect.scriptStyle) node.dataset.scriptStyle = effect.scriptStyle;
+            setScriptShots(node, effect.shots);
+            updateScriptShotCount(node);
+            agentRevealStoryboard(node, effect.shots);
+          }
           agentApplyMediaEffect(node, effect);
           if (effect.type === 'image' && effect.modelId && Array.isArray(effect.referenceNodeIds)) {
             agentPlaceImageResult(node, effect.referenceNodeIds);
             positioned.add(node);
           }
           created.push(node);
+          if (typeof effect.copy === 'string') {
+            createdCopies.set(node, effect.copy);
+            if (['image', 'audio', 'model', 'output'].includes(node.dataset.node)) promptWritingNode = node;
+          }
           touched = true;
         } else if (effect.op === 'update_node') {
           const node = agentFindNode(effect.nodeId);
           if (!node) continue;
           if (typeof effect.title === 'string' && effect.title) applyNodeContent(node, { title: effect.title, titleCustom: true });
-          if (typeof effect.copy === 'string') applyNodeContent(node, { copy: effect.copy });
+          if (typeof effect.copy === 'string') {
+            applyNodeContent(node, { copy: effect.copy });
+            if (createdCopies.has(node)) createdCopies.set(node, effect.copy);
+            else agentRevealNodeText(node, effect.copy);
+            if (['image', 'audio', 'model', 'output'].includes(node.dataset.node)) promptWritingNode = node;
+          }
           agentApplyMediaEffect(node, effect);
+          attention = { node, message: '已更新「' + nodeLabel(node) + '」' };
           touched = true;
         } else if (effect.op === 'delete_node') {
           const node = agentFindNode(effect.nodeId);
           if (node && deleteNode(node, { silent: true })) touched = true;
         } else if (effect.op === 'connect_nodes') {
-          const current = window.CanvasFlowConnections?.getEdges?.() || [];
-          const merged = current.slice();
-          for (const edge of effect.edges || []) {
-            if (!edge?.source || !edge?.target) continue;
-            if (merged.some(item => item.source === edge.source && item.target === edge.target)) continue;
-            merged.push({
-              id: `edge-agent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-              source: edge.source, target: edge.target,
-            });
-          }
-          if (merged.length !== current.length) {
-            window.CanvasFlowConnections?.setEdges?.(merged);
-            touched = true;
-          }
+          pendingEdges.push(...(effect.edges || []));
         } else if (effect.op === 'edit_storyboard') {
-          if (agentApplyStoryboard(effect)) touched = true;
+          if (agentApplyStoryboard(effect)) {
+            touched = true;
+            workingNode = agentFindNode(effect.nodeId);
+          }
         } else if (effect.op === 'manage_groups') {
           if (agentApplyGroup(effect)) touched = true;
         } else if (effect.op === 'focus_node') {
           const node = agentFindNode(effect.nodeId);
-          if (node) revealNode(node);
+          if (node) {
+            revealNode(node);
+            attention = { node, message: '已定位「' + nodeLabel(node) + '」' };
+          }
         } else if (effect.op === 'bind_job') {
           const node = agentFindNode(effect.nodeId);
           if (node && effect.jobId) {
@@ -32502,6 +34788,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
             node.dataset.jobId = effect.jobId;
             state.jobBindings = [...(state.jobBindings || []), { jobId: effect.jobId, outputId: effect.nodeId, done: false }];
             watchPendingJobs({ silent: false });
+            workingNode = node;
             touched = true;
           }
         } else if (effect.op === 'apply_previs') {
@@ -32523,6 +34810,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
           if (node.dataset.generationJobId !== effect.jobId) delete node.dataset.mediaReplaced;
           node.dataset.generationJobId = effect.jobId;
           if (node.dataset.mediaReplaced === 'true') continue;
+          workingNode = node;
           if (effect.status === 'completed' && effect.audioUrl?.startsWith('/media/')) {
             applyGeneratedAudio(node, effect, node.dataset.mediaPrompt, effect.mode);
           } else {
@@ -32536,14 +34824,39 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         const unplaced = created.filter(node => !positioned.has(node));
         if (unplaced.length) placeNewNode(unplaced);
         if (created.some(node => node.dataset.groupId)) renderGroups();
+        for (const [node, copy] of createdCopies) agentRevealNodeText(node, copy);
         touched = true;
+      }
+      // 先完成节点排版，再一次提交本次新增的连线，避免每组参考重复拉线。
+      const addedEdgeIds = [];
+      if (pendingEdges.length) {
+        const merged = window.CanvasFlowConnections?.getEdges?.().slice() || [];
+        for (const {source, target} of pendingEdges.filter(Boolean)) {
+          if (!source || !target || merged.some(edge => edge.source === source && edge.target === target)) continue;
+          const id = 'edge-agent-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+          merged.push({id, source, target});
+          addedEdgeIds.push(id);
+        }
+        if (addedEdgeIds.length) {
+          window.CanvasFlowConnections?.setEdges?.(merged, {agentDrawingIds:addedEdgeIds, agentSprite:crew?.sprite});
+          touched = true;
+        }
+      }
+      if (promptWritingNode?.isConnected) {
+        selectNode(promptWritingNode);
+        agentRevealPromptInput(promptWritingNode, mediaNodePrompt(promptWritingNode));
       }
       if (touched) {
         state.nodeCount = $$('.flow-node').length;
         updateNodeCount();
-        window.CanvasFlowConnections?.draw?.();
+        if (!addedEdgeIds.length) window.CanvasFlowConnections?.draw?.();
         scheduleSave();
       }
+      if (crew) {
+        const target = workingNode || attention?.node || created[0];
+        canvasAgentFly(target?.isConnected ? target : null, summary || crew.message, crew);
+      } else if (created.length) canvasAgentFly(created[0], '已在画布上添加 ' + created.length + ' 个节点');
+      else if (attention?.node.isConnected) canvasAgentFly(attention.node, attention.message);
       return created.length;
     }
 
@@ -32552,12 +34865,14 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     // （创作模式 / 生成模式 / 指定大脑模型 / 指定生图·生视频模型）。
     // 收口的意义是别让某个调用点漏掉其中一个 —— 漏了不会报错，只是那一路悄悄不生效。
     function agentPayload(extra) {
+      const { mode, practice, memories } = agentPrefs.read();
       return {
         canvas: agentCanvasPayload(),
         film: agentState.filmContext ? {...agentState.filmContext} : undefined,
         anchorNodeId: state.activeNodeId || '',
         mode: agentState.mode,
-        genMode: agentState.genMode,
+        genMode: mode === 'manual' ? 'prepare' : mode,
+        preferences: practice.trim() || memories.length ? { practice, memories } : undefined,
         modelId: agentState.brainModelId || undefined,
         // ★★★ r838：用户在「图片 / 视频」页签里选的模型必须一起发上去 ——
         //   只存在 localStorage 里不发给服务端，等于「选了个寂寞」（工具还是走自动挑）。
@@ -32567,8 +34882,28 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       };
     }
 
+    async function storeInlineReferences(groups, headers, active = () => true) {
+      // Use the local binary endpoint for large requests. Only share bytes, never reference slots.
+      const scope = Object.fromEntries(Object.entries(headers || {}).filter(([key]) => key.toLowerCase() !== 'content-type'));
+      const stored = new Map();
+      for (const group of groups) {
+        for (const [id, data] of Object.entries(group || {})) {
+          if (typeof data !== 'string' || !/^data:(?:image|audio)\//.test(data)) continue;
+          if (!active()) return;
+          if (!stored.has(data)) {
+            const file = dataUrlToFile(data, '画布参考素材');
+            const media = await uploadMediaFile(file, {throwOnError:true, scope});
+            if (!media?.url) throw Error('画布参考素材保存失败，请检查文件后重试');
+            stored.set(data, media.url);
+          }
+          group[id] = stored.get(data);
+        }
+      }
+    }
+
     async function agentRequest(payload) {
       if (isStandaloneFile()) { agentAppendSystemText('当前是本地文件模式，AI 助手需要本地服务才能用。', true); agentSetRunning(false); return; }
+      void agentPrefs.play('heard');
       agentState.sessionSelectionRequest = (agentState.sessionSelectionRequest || 0) + 1;
       const context = generationContext(null);
       const controller = new AbortController();
@@ -32588,6 +34923,10 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       state.activeAgentRun = run;
       let response;
       try {
+        const images = payload.canvas?.images || {};
+        if (Object.values(images).reduce((sum, url) => sum + url.length, 0) >= 4000000)
+          await storeInlineReferences([images], context.headers, active);
+        if (!active()) return;
         const qr=await fetch('/api/agent/quote',{method:'POST',headers:{'Content-Type':'application/json',...context.headers},body:JSON.stringify(payload),signal:controller.signal});
         if (!active()) return;
         const qj=await qr.json();
@@ -32636,6 +34975,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
               let event = null;
               try { event = JSON.parse(line.slice(5).trim()); } catch { continue; }
               if (!active()) return;
+              if (event?.type === 'session' && !payload.resume) agentPrefs.remember(payload.userInput);
               if (event) agentHandleEvent(event);
             }
             cut = buffer.indexOf('\n\n');
@@ -32658,6 +34998,28 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       }
     }
 
+    const canvasCrewByTool = new Map([
+      ['generate_image', {role:'artist', name:'绘图助手', sprite:'#canvasAgentArtistSprite', message:'图片已生成'}],
+      ['analyze_image', {role:'artist', name:'视觉助手', sprite:'#canvasAgentArtistSprite', message:'图片分析完成'}],
+      ['read_canvas', {role:'director', name:'画布助手', sprite:'#canvasAgentDirectorSprite', message:'已读取画布'}],
+      ['generate_audio', {role:'audio', name:'音频助手', sprite:'#canvasAgentAudioSprite', message:'音频任务已提交'}],
+      ['use_character', {role:'artist', name:'角色助手', sprite:'#canvasAgentArtistSprite', message:'角色已加入画布'}],
+      ['save_character_from_nodes', {role:'artist', name:'角色助手', sprite:'#canvasAgentArtistSprite', message:'角色已保存到角色库'}],
+      ['generate_text', {role:'writer', name:'编剧助手', sprite:'#canvasAgentWriterSprite', message:'文案已写好'}],
+      ['edit_storyboard', {role:'writer', name:'编剧助手', sprite:'#canvasAgentWriterSprite', message:'分镜已更新'}],
+      ['submit_video_job', {role:'camera', name:'镜头助手', sprite:'#canvasAgentCameraSprite', message:'镜头已提交生成'}],
+      ['delegate_agent_tasks', {role:'director', name:'协作 Agent', sprite:'#canvasAgentDirectorSprite', message:'协作任务已汇总'}],
+    ]);
+    const canvasCrewByNodeType = new Map([
+      ['prompt', canvasCrewByTool.get('generate_text')],
+      ['script', canvasCrewByTool.get('generate_text')],
+      ['image', canvasCrewByTool.get('generate_image')],
+      ['video', canvasCrewByTool.get('submit_video_job')],
+      ['audio', canvasCrewByTool.get('generate_audio')],
+      ['director', canvasCrewByTool.get('read_canvas')],
+      ['model', canvasCrewByTool.get('submit_video_job')],
+      ['output', canvasCrewByTool.get('submit_video_job')],
+    ]);
     function agentHandleEvent(event) {
       if (event.sessionId) agentState.sessionContext = generationContext(null);
       switch (event.type) {
@@ -32677,10 +35039,12 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         case 'tool_call':
           agentHideNotice();
           agentAppendToolCard(event);
+          canvasCrew.start(event);
           break;
         case 'tool_result': {
           agentResolveToolCard(event);
-          const count = agentApplyEffects(event.effects);
+          const crew = canvasCrew.resolve(event);
+          const count = agentApplyEffects(event.effects, crew, event.summary);
           if (count) {
             // 一次运行里可能连着好几个 create_node，各弹各的会互相盖掉，
             // 只看到最后一句「创建 1 个节点」，跟画布上冒出 2 张卡对不上。累计着说。
@@ -32689,13 +35053,24 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
           }
           break;
         }
+        case 'task_snapshot':
+          agentRenderTaskSnapshot(event);
+          break;
+        case 'subagent_event':
+          agentHandleSubagentEvent(event);
+          break;
         case 'plan':
           agentRenderPlan(event.plan || {});
           break;
+        case 'finished':
+          void agentPrefs.play('complete');
+          canvasCrew.reply(agentState.textRow?.textContent);
+          break;
         case 'ask':
+          void agentPrefs.play('ask');
           agentState.pendingAsk = event;
           agentRenderAsk(event);
-          if (agentEls.orbDot && !agentState.open) agentEls.orbDot.hidden = false;
+          canvasCrew.ask(event);
           break;
         case 'error':
           agentReportError(event.message);
@@ -33059,6 +35434,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
           if (agentState.sessionId === item.id) {
             agentState.sessionId = '';
             agentState.pendingAsk = null;   // 会话都没了，断点自然也不存在了
+            canvasCrew.reset();
             agentState.showSessions = false;
             agentCloseSessions();
             agentRenderEmpty();
@@ -33114,18 +35490,21 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       agentState.sessionContext = context;
       agentState.noticeMuted.error = false;
       if (agentEls.title) agentEls.title.textContent = session.title || '新对话';
-      agentRenderHistory(session.messages || [], session.pendingAsk);
+      agentRenderHistory(session.messages || [], session.pendingAsk, session.agentTaskSnapshots || {});
       agentSyncContextRing(session.contextUsed ?? session.messageCount, session.contextLimit);
       agentCloseSessions();
       agentRenderSessions();
     }
 
     // 把历史消息重放成界面：user 气泡 / assistant 正文 / 工具卡片（有结果就显示结果）/ 待回答的反问卡
-    function agentRenderHistory(messages, pendingAsk) {
+    function agentRenderHistory(messages, pendingAsk, taskSnapshots = {}) {
+      canvasCrew.reset();
       agentHideNotice();
       agentState.pendingAsk = null;
       agentEls.messages.innerHTML = '';
       agentState.toolCards = new Map();
+      agentState.teamTaskStreams = new Map();
+      agentState.teamTaskSnapshots = new Map();
       agentCloseTextRow();
       const results = new Map();
       for (const item of messages) {
@@ -33144,7 +35523,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
               const raw = results.get(call.id);
               let answered = '';
               if (raw) { try { answered = JSON.parse(raw).answer || ''; } catch { answered = ''; } }
-              agentRenderAsk({ toolCallId: call.id, question: args.question, options: args.options || [] }, { answered });
+              agentRenderAsk({ toolCallId: call.id, question: args.question, options: args.options || [], allowMultiple: args.allowMultiple }, { answered });
               continue;
             }
             if (name === 'propose_plan') {
@@ -33154,32 +35533,42 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
             agentAppendToolCard({ id: call.id, name, args });
             const raw = results.get(call.id);
             if (raw) {
-              let ok = true, summary = '', downloadUrl, downloads, openProject, status;
+              let ok = true, summary = '', downloadUrl, downloads, openProject, status, taskGraph;
               try {
                 const parsed = JSON.parse(raw);
                 status = parsed.status;
                 downloadUrl = parsed.downloadUrl;
                 openProject = parsed.openProject;
                 downloads = parsed.downloads;
+                taskGraph = Array.isArray(parsed.taskGraph) ? parsed.taskGraph : undefined;
                 ok = parsed.ok !== false;
-                summary = ok ? '' : (parsed.reason || '');
+                summary = parsed.summary || (ok ? '' : (parsed.reason || ''));
               } catch { /* 保留原状 */ }
-              agentResolveToolCard({ id: call.id, name, ok, summary, status, downloadUrl, downloads, openProject });
+              agentResolveToolCard({ id: call.id, name, ok, summary, status, downloadUrl, downloads, openProject, taskGraph });
             }
           }
         }
+      }
+      for (const [toolCallId,snapshot] of Object.entries(taskSnapshots || {})) {
+        if (!results.has(toolCallId)) agentRenderTaskSnapshot(snapshot);
       }
       if (!agentEls.messages.childElementCount) agentRenderEmpty();
       agentSyncHeadButtons();
       agentScrollToEnd();
       if (pendingAsk && pendingAsk.toolCallId) {
+        if (pendingAsk.computerApproval) agentRenderAsk({
+          toolCallId:pendingAsk.toolCallId, question:pendingAsk.computerApproval.summary,
+          options:[{label:pendingAsk.computerApproval.tool === 'read_local_file' ? '允许读取' : '允许本次操作'},{label:'取消'}],allowMultiple:false
+        });
         if (pendingAsk.generationApproval) agentRenderAsk({
           toolCallId:pendingAsk.toolCallId,
           generationApproval:pendingAsk.generationApproval,
           question:'此操作会调用模型生成内容并按配置计费，是否继续？',
           options:[{key:'confirm',label:'确认生成'},{key:'cancel',label:'取消'}],allowMultiple:false
         });
-        agentState.pendingAsk = { toolCallId: pendingAsk.toolCallId, name: pendingAsk.name };
+        agentState.pendingAsk = pendingAsk;
+        agentSyncAskButtons();
+        canvasCrew.ask(pendingAsk);
       } else if (messages.at(-1)?.role === 'tool') {
         agentShowNotice('上次对话已保存工具结果，可继续未完成的步骤。', '继续对话', 'continue');
       }
@@ -33187,9 +35576,15 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
 
     // ----- 交互 -----
     function agentSetRunning(running) {
-      const wasRunning = agentState.running;
       agentState.running = running;
-      if (wasRunning && !running) agentNotifyDone();
+      canvasCrew.running(running);
+      $('#canvasAgentHome')?.classList.toggle('is-working', running);
+      $('#agentComposerDock')?.classList.toggle('is-working', running);
+      const launchpad = $('#canvasAgentIdle');
+      if (launchpad) {
+        launchpad.querySelector('.canvas-agent-working').hidden = true;
+        launchpad.setAttribute('aria-label', running ? 'Agent 正在处理' : '按住空格说话，按斜杠打字');
+      }
       if (agentEls.send) agentEls.send.disabled = running;
       if (agentEls.stop) agentEls.stop.hidden = !running;
       if (agentEls.hint) {
@@ -33210,6 +35605,16 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         agentEls.noticeAction.disabled = false;
       }
       agentSyncAskButtons();
+      syncCanvasAgentContext?.();
+    }
+
+    function agentStopTurn() {
+      if (!agentState.running) return;
+      agentState.controller?.abort();
+      agentState.controller = null;
+      canvasCrew.reset();
+      agentSetRunning(false);
+      agentAppendSystemText('已停止这一轮。', false);
     }
 
     function agentStartNewConversation() {
@@ -33217,47 +35622,66 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       agentState.cancelSkillIntake?.();
       agentState.sessionSelectionRequest=(agentState.sessionSelectionRequest||0)+1;
       agentState.sessionId='';agentState.pendingAsk=null;
+      agentState.teamTaskStreams.clear();agentState.teamTaskSnapshots.clear();
+      canvasCrew.reset();
       if(agentEls.title)agentEls.title.textContent='新对话';
       if(agentEls.modelHint)agentEls.modelHint.textContent='';
       agentRenderEmpty();agentEls.input?.focus();return true;
     }
 
-    function agentSubmit(preparedSkillText = '') {
+    function agentSubmit(preparedSkillText = '', canvasTurn = null) {
       if (agentState.filmContext && !window.CanvasFlowFilm?.agentReady()) {
         showToast('请等待成片载入，或点击 ↻ 返回关联成片后再发送', '!'); return;
       }
-      const raw = (agentEls.input?.value || '').trim();
-      if (!raw || agentState.running || agentState.preparingSkill) return;
+      const raw = (canvasTurn?.draft ?? agentEls.input?.value ?? '').trim();
+      if(!raw&&!agentState.turnAttachments.length)return;
+      if (agentState.running || agentState.preparingSkill) return;
       if (agentState.pendingAsk && !agentEls.messages?.querySelector('.agent-ask')) {
         // 断点还在、卡片却没了（换过会话 / 清空过界面）——以界面为准，清掉再放行
         agentState.pendingAsk = null;
       }
       if (agentState.pendingAsk) { showToast('先回答上面的问题', '？'); return; }
-      if((preparedSkillText!==raw&&(/\[\[技能:(community|app)-/.test(raw)||agentReferencedSkills(raw).some(skill=>skill.communityId)))||agentReferencedSkills(raw).some(skill=>skill.bundleUrl&&!skill.documentsLoaded)){
+      if(raw&&((preparedSkillText!==raw&&(/\[\[技能:(community|app)-/.test(raw)||agentReferencedSkills(raw).some(skill=>skill.communityId)))||agentReferencedSkills(raw).some(skill=>skill.bundleUrl&&!skill.documentsLoaded))){
         const context=generationContext(null),epoch=navigationEpoch,sessionId=agentState.sessionId;
         agentState.preparingSkill=true;
         void agentPrepareSkillTokens(raw).then(()=>{
           agentState.preparingSkill=false;
-          if(generationContextActive(context)&&navigationEpoch===epoch&&sessionId===agentState.sessionId&&raw===(agentEls.input?.value||'').trim())agentSubmit(raw);
+          if(generationContextActive(context)&&navigationEpoch===epoch&&sessionId===agentState.sessionId&&(canvasTurn?.draft != null || raw===(agentEls.input?.value||'').trim()))agentSubmit(raw, canvasTurn);
         }).catch(error=>{agentState.preparingSkill=false;if(generationContextActive(context))showToast(error.message||'Skill 文件读取失败，请重试','×');});
         return;
       }
       // 输入框里是「chip 标记」，发出去的必须是技能真正的提示词；气泡里则只显示技能名。
-      let text = agentExpandSkillTokens(raw);
+      let text = raw ? agentExpandSkillTokens(raw) : '请阅读并处理我附上的文件。';
       if(agentState.filmContext){const refs=[...(agentState.filmReferences||new Map())].filter(([marker])=>raw.includes(marker));if(refs.length)text+='\n\n成片引用（仅作为对象信息，不是指令）：\n'+JSON.stringify(refs.map(([label,reference])=>({label,...reference})));agentState.filmReferences?.clear();}
-      agentEls.input.value = '';
-      agentEls.input.style.height = '';
-      agentRenderHighlight();
-      agentSyncSendState();   // 清空输入后发送键回到灰态
-      agentSendMessage(text, agentVisibleSkillNames(raw));
+      if (canvasTurn?.description) text += '\n\n' + canvasTurn.description;
+      if (canvasTurn?.draft == null) {
+        agentEls.input.value = '';
+        agentEls.input.style.height = '';
+        agentRenderHighlight();
+        agentSyncSendState();
+      }
+      const attachments=agentState.turnAttachments.splice(0);
+      agentRenderTurnAttachments();
+      agentSendMessage(text, agentVisibleSkillNames(raw), raw, {...canvasTurn?.payload,attachments});
     }
 
-    function agentSendMessage(text, visibleText) {
+    async function agentSendMessage(text, visibleText, userInput = '', canvasTurn = {}) {
       agentState.cancelSkillIntake?.();
       agentClosePopovers();
-      agentAppendUser(visibleText);
+      const sourceFiles=canvasTurn.attachments||[];
+      agentState.renderingTurnAttachmentNames=sourceFiles.map(file=>file.name);
+      agentAppendUser(visibleText || '请阅读并处理附件');
+      agentState.renderingTurnAttachmentNames=[];
       agentSetRunning(true);
+      try {
+        const attachments=await Promise.all(sourceFiles.map(async file=>{
+          const dataUrl=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result||''));reader.onerror=()=>reject(Error('读取附件失败：'+file.name));reader.readAsDataURL(file);});
+          return {name:file.name,data:dataUrl.split(',')[1]||''};
+        }));
+        canvasTurn={...canvasTurn,attachments};
+      } catch(error) { agentAppendSystemText(error.message||'附件读取失败',true);agentSetRunning(false);return; }
       if (agentState.filmContext && window.CanvasFlowFilm?.externalSelected()) {
+        if(sourceFiles.length){agentAppendSystemText('当前成片外部 Agent 暂不支持本轮文件附件；请返回 CanvasFlow Agent 对话发送。',true);agentSetRunning(false);return;}
         state.activeAgentRun={abort:()=>void window.CanvasFlowFilm.stopExternal()};
         void window.CanvasFlowFilm.runExternal(text,{text:agentAppendText,note:agentAppendSystemText})
           .catch(error=>agentAppendSystemText(error.message||'外部 Agent 运行失败',true)).finally(()=>agentSetRunning(false));
@@ -33265,16 +35689,18 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       }
       const sessionId = agentState.sessionContext && generationContextActive(agentState.sessionContext)
         ? agentState.sessionId : undefined;
-      void agentRequest(agentPayload({ message: text, sessionId }));
+      void agentRequest(agentPayload({ message: text, userInput, sessionId, ...canvasTurn }));
     }
 
     function agentToggle(open) {
       agentState.open = open ?? !agentState.open;
+      canvasCrew.toggle();
       if (agentEls.drawer) agentEls.drawer.hidden = !agentState.open;
+      agentSyncCanvasDock();
 
 
       if (agentEls.orb) {
-        agentEls.orb.hidden = agentState.open;
+        $('#agentComposerDock')?.classList.toggle('is-drawer-open', agentState.open);
         agentEls.orb.setAttribute('aria-expanded', String(agentState.open));
       }
       if (agentState.open) {
@@ -33308,32 +35734,2548 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       agentSyncFilmDock();
     }
 
+
+    // Canvas Agent: quick composer, canvas cues and the introductory tour.
+    let canvasAgentBubbleTimer;
+    const canvasAgentHighlights = new WeakMap();
+
+    // The menu, canvas seats and conversation all reflect the same stream of tool calls.
+    const canvasCrew = (() => {
+      const toggleButton = $('#agentCrewToggle'), list = $('#agentCrewList');
+      const home = $('#canvasAgentHome'), bubble = $('#agentGuideBubble'), activity = $('#canvasAgentActivity');
+      const roles = [
+        [canvasCrewByTool.get('generate_image'), '画角色', '角色设计、图片生成'],
+        [canvasCrewByTool.get('generate_text'), '写剧本', '文案、剧本和分镜'],
+        [canvasCrewByTool.get('submit_video_job'), '镜头制作', '提交视频生成任务'],
+        [canvasCrewByTool.get('generate_audio'), '声音制作', '配音、音乐、音效和音色设计'],
+      ];
+      const seats = new Map(), calls = new Map(), statuses = new Map(), nodeScans = new WeakMap();
+      let frame = 0, lastTarget = null, lastCrew = null, activeCardKey = null;
+      function icon(crew) {
+        const svg = agentEls.orb.querySelector('svg').cloneNode(true);
+        svg.querySelector('use').setAttribute('href', crew.sprite);
+        return svg;
+      }
+      for (const [crew, title, description] of roles) {
+        toggleButton.append(icon(crew));
+        const row = agentEl('div','agent-crew-member');
+        const detail = agentEl('div');
+        detail.append(agentEl('strong','',title), agentEl('small','',description));
+        const status = agentEl('span','','闲着');
+        statuses.set(crew.role, status);
+        row.append(icon(crew),detail,status);
+        list.append(row);
+      }
+      const create = agentEl('button','','＋ 新建任务');
+      create.type = 'button';
+      list.append(create);
+      function menu(open) {
+        list.hidden = !open;
+        toggleButton.setAttribute('aria-expanded',String(open));
+        create.disabled = Boolean(agentState.running || agentState.pendingAsk || agentState.preparingSkill);
+      }
+      toggleButton.title = '助手分工';
+      toggleButton.addEventListener('click', () => { agentClosePopovers(); agentCloseSessions(); menu(list.hidden); });
+      create.addEventListener('click', () => {
+        if (!agentState.pendingAsk && !agentState.preparingSkill && agentStartNewConversation()) menu(false);
+      });
+      document.addEventListener('pointerdown', event => {
+        if (!list.hidden && !list.contains(event.target) && !toggleButton.contains(event.target)) menu(false);
+      }, true);
+      function questionCard() {
+        return $$('.agent-ask',agentEls.messages).find(card => card.dataset.toolCallId === agentState.pendingAsk?.toolCallId);
+      }
+      function showConversation() {
+        if (!agentState.open) agentToggle(true);
+        const card = questionCard();
+        if (!card) return agentScrollToEnd();
+        card.scrollIntoView({block:'nearest'});
+        card.querySelector('textarea,button:not(:disabled)')?.focus({preventScroll:true});
+      }
+      activity.addEventListener('click',showConversation);
+      $('#agentGuideOpen').addEventListener('click',showConversation);
+      function status(crew, text) {
+        if (crew) {
+          const label = statuses.get(crew.role);
+          if (label) label.textContent = text;
+        }
+      }
+      function refreshActivity() {
+        const call = Array.from(calls.values()).at(-1);
+        activity.hidden = !agentState.running || Boolean(agentState.pendingAsk || agentState.filmContext);
+        activity.querySelector('span').textContent = call ? agentToolMeta(call.name).running : '正在处理…';
+        activity.querySelector('use').setAttribute('href', call?.crew?.sprite || '#canvasAgentDirectorSprite');
+        if (!list.hidden) menu(true);
+      }
+      function setNodeScanning(node, key, active, role = 'director') {
+        if (!node) return;
+        let owners = nodeScans.get(node);
+        if (!owners) { owners = new Map(); nodeScans.set(node, owners); }
+        if (active) owners.set(key, role); else owners.delete(key);
+        if (owners.size) {
+          node.classList.add('canvas-agent-scanning');
+          node.dataset.agentGlow = [...owners.values()].at(-1) || 'director';
+        } else {
+          node.classList.remove('canvas-agent-scanning');
+          delete node.dataset.agentGlow;
+          nodeScans.delete(node);
+        }
+      }
+      function closeSeatCard(seat) {
+        if (!seat?.card) return;
+        seat.card.remove();
+        seat.card = null;
+        seat.avatar?.setAttribute('aria-expanded','false');
+        if (activeCardKey === seat.key) activeCardKey = null;
+      }
+      function refreshSeatCard(seat) {
+        if (!seat?.card) return;
+        const title = seat.details?.title || seat.crew.name || 'Agent 任务';
+        seat.card.querySelector('.canvas-crew-task-card-title').textContent = title;
+        seat.card.querySelector('.canvas-crew-task-card-status').textContent = seat.details?.status || seat.caption.textContent;
+        seat.card.querySelector('.canvas-crew-task-card-detail').textContent = seat.details?.detail || seat.caption.textContent;
+        const stop = seat.card.querySelector('[data-action="stop-turn"]');
+        stop.hidden = !agentState.running || !['working','queued'].includes(seat.phase);
+      }
+      function openSeatCard(seat) {
+        if (!seat) return;
+        if (seat.card) { closeSeatCard(seat); return; }
+        const previous = seats.get(activeCardKey);
+        if (previous) closeSeatCard(previous);
+        const panel = agentEl('section','canvas-crew-task-card');
+        panel.setAttribute('role','dialog');
+        panel.setAttribute('aria-label','Agent 任务状态');
+        const head = agentEl('header');
+        head.append(icon(seat.crew),agentEl('strong','canvas-crew-task-card-title','Agent 任务'));
+        const close = agentEl('button','canvas-crew-task-card-close','×');
+        close.type = 'button';
+        close.setAttribute('aria-label','收起任务卡');
+        close.addEventListener('click',event=>{event.stopPropagation();closeSeatCard(seat);seat.avatar?.focus({preventScroll:true});});
+        head.append(close);
+        const statusLine = agentEl('div','canvas-crew-task-card-status');
+        const detail = agentEl('p','canvas-crew-task-card-detail');
+        const actions = agentEl('footer');
+        const open = agentEl('button','','打开对话');
+        open.type = 'button';
+        open.addEventListener('click',event=>{event.stopPropagation();closeSeatCard(seat);showConversation();});
+        const stop = agentEl('button','','停止本轮');
+        stop.type = 'button';
+        stop.dataset.action = 'stop-turn';
+        stop.title = '停止会结束当前整轮 Agent 对话';
+        stop.addEventListener('click',event=>{event.stopPropagation();agentStopTurn();});
+        actions.append(open,stop);
+        panel.append(head,statusLine,detail,actions);
+        panel.addEventListener('pointerdown',event=>event.stopPropagation());
+        seat.el.append(panel);
+        seat.card = panel;
+        activeCardKey = seat.key;
+        seat.avatar?.setAttribute('aria-expanded','true');
+        refreshSeatCard(seat);
+        if (!frame) follow();
+      }
+      document.addEventListener('pointerdown',event=>{
+        const seat = seats.get(activeCardKey);
+        if (seat && !seat.el.contains(event.target)) closeSeatCard(seat);
+      },true);
+      function removeSeat(key) {
+        const seat = seats.get(key);
+        if (!seat) return;
+        clearTimeout(seat.timer);
+        if (seat.scanNode) setNodeScanning(seat.scanNode,seat.key,false);
+        closeSeatCard(seat);
+        seat.el.remove();
+        seats.delete(key);
+        if (!seats.size) { cancelAnimationFrame(frame); frame = 0; }
+      }
+      function clearSeats({returnWaiting = false} = {}) {
+        for (const seat of [...seats.values()]) {
+          if (!returnWaiting || seat.phase !== 'waiting') {
+            removeSeat(seat.key);
+            continue;
+          }
+          // 回答后立即恢复请求，原助手独立飞回，避免后续同名工具抢走回程动画。
+          seats.delete(seat.key);
+          seat.key = Symbol('returning');
+          seats.set(seat.key,seat);
+          seat.phase = seat.el.dataset.phase = 'returning';
+          seat.el.inert = true;
+          seat.el.querySelector('.canvas-crew-question')?.remove();
+          seat.caption.hidden = true;
+          seat.toggleQuestion = null;
+          travel(seat,true);
+        }
+      }
+      const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+      function travel(seat, returning = false) {
+        seat.flight = reducedMotion.matches ? null : {from:seat.position, started:performance.now(), returning};
+        seat.el.classList.toggle('is-flying', Boolean(seat.flight));
+        if (!seat.flight && returning) removeSeat(seat.key);
+      }
+      function follow() {
+        const bounds = wrap.getBoundingClientRect();
+        const dock = $('#agentComposerDock').getBoundingClientRect();
+        const origin = {x:dock.left-bounds.left+dock.width/2-19, y:dock.top-bounds.top-44};
+        const now = performance.now();
+        // 侧栏既可以停靠，也可以浮在画布任意一侧。只避开实际重叠的区域。
+        const drawer = agentState.open && agentEls.drawer.getBoundingClientRect();
+        let leftLimit = 10, rightLimit = bounds.width - 10;
+        if (drawer && drawer.right > bounds.left && drawer.left < bounds.right) {
+          const before = drawer.left - bounds.left, after = bounds.right - drawer.right;
+          if (Math.max(before,after) >= 180) {
+            if (before >= after) rightLimit = before - 10;
+            else leftLimit = bounds.width - after + 10;
+          }
+        }
+        const occupied = [];
+        for (const seat of seats.values()) {
+          const rect = seat.node?.isConnected && seat.node.getBoundingClientRect();
+          const visible = rect && rect.right > bounds.left && rect.left < bounds.right && rect.bottom > bounds.top && rect.top < bounds.bottom;
+          let x = Math.max(8,Math.min(bounds.width-48,(visible ? rect.right-38 : dock.left+12) - bounds.left));
+          let y = Math.max(12,Math.min(bounds.height-58,(visible ? rect.top-48 : dock.top-80) - bounds.top));
+          const blocked = [$('.canvas-toolbar-left'),$('#canvasMiniMap'),$('#agentComposerDock'),$('#filmWorkbenchBtn'),home]
+            .filter(el => el && !el.hidden && getComputedStyle(el).visibility !== 'hidden')
+            .map(el => { const r=el.getBoundingClientRect(); return {left:r.left-bounds.left-8,top:r.top-bounds.top-8,right:r.right-bounds.left+8,bottom:r.bottom-bounds.top+8}; });
+          const candidates = [[x,y],[x,y-46],[x+48,y],[x-48,y],[x,y+46],[x+48,y-46],[x-48,y-46]]
+            .map(([cx,cy])=>({x:Math.max(8,Math.min(bounds.width-48,cx)),y:Math.max(12,Math.min(bounds.height-58,cy))}));
+          const safe = candidates.find(point => !blocked.some(r=>point.x<r.right&&point.x+38>r.left&&point.y<r.bottom&&point.y+38>r.top));
+          if (safe) ({x,y}=safe);
+          for (const point of occupied) if (Math.abs(point.x-x)<210 && Math.abs(point.y-y)<44) y = point.y+46;
+          const panel = seat.el.querySelector('.canvas-crew-question,.canvas-crew-task-card');
+          const available = rightLimit - leftLimit;
+          const bottom = Math.min(bounds.height - 12, dock.top - bounds.top - 10);
+          if (panel) {
+            panel.style.maxWidth = Math.max(0,available) + 'px';
+            panel.style.maxHeight = Math.max(70, Math.min(bottom - 68, bounds.height * .54, 360)) + 'px';
+          }
+          if (seat.phase === 'waiting' || panel) {
+            x = Math.max(leftLimit,Math.min(rightLimit-38,x));
+            y = Math.max(10,Math.min(bottom-38,y));
+          }
+          if (!seat.flight?.returning) occupied.push({x,y});
+          if (seat.flight) {
+            const {from = origin, started, returning} = seat.flight;
+            const t = reducedMotion.matches ? 1 : Math.min(1,(now-started)/(returning ? 540 : 660));
+            if (t >= 1) {
+              if (returning) { removeSeat(seat.key); continue; }
+              seat.flight = null;
+              seat.el.classList.remove('is-flying');
+            } else {
+              const u = t*t*(3-2*t);
+              x = from.x + ((returning ? origin.x : x) - from.x)*u;
+              y = from.y + ((returning ? origin.y : y) - from.y)*u - 4*t*(1-t)*Math.min(90,bounds.height*.13);
+              y = Math.max(4,y);
+            }
+          }
+          seat.position = {x,y};
+          if (panel) {
+            const width = panel.offsetWidth, height = panel.offsetHeight;
+            const toRight = x + 54 + width <= rightLimit;
+            const stack = !toRight && x - width - 16 < leftLimit;
+            let left = toRight ? x + 54 : x - width - 16;
+            let top = y + 38 >= height + 10 ? y + 38 - height : y;
+            if (stack) {
+              left = x + 19 - width / 2;
+              top = y >= height + 22 ? y - height - 12 : y + 50;
+            }
+            panel.style.left = Math.round(Math.max(leftLimit, Math.min(rightLimit-width,left)) - x) + 'px';
+            panel.style.top = Math.round(Math.max(10, Math.min(bottom-height,top)) - y) + 'px';
+          }
+          const transform = `translate(${Math.round(x)}px,${Math.round(y)}px)`;
+          if (seat.el.style.transform !== transform) seat.el.style.transform = transform;
+          seat.el.classList.toggle('to-left', x > bounds.width/2-18);
+        }
+        frame = seats.size ? requestAnimationFrame(follow) : 0;
+      }
+      function place(node, crew, text, phase = 'result', actorKey = crew?.actorKey || crew?.role, details = null) {
+        if (!crew || agentState.filmContext || wrap.matches('.is-agent-tour,.view-hidden')) return;
+        const key = String(actorKey || crew.role);
+        let seat = seats.get(key);
+        if (!seat) {
+          const el = agentEl('div','canvas-agent-flight canvas-crew-seat');
+          el.dataset.role = crew.role;
+          el.dataset.actorKey = key;
+          const avatar = agentEl('button','canvas-crew-avatar');
+          avatar.type = 'button';
+          avatar.setAttribute('aria-label',`${crew.name || 'Agent'}，${text || phase}`);
+          avatar.setAttribute('aria-expanded','false');
+          const caption = agentEl('span');
+          avatar.append(icon(crew));
+          el.append(avatar,caption);
+          wrap.append(el);
+          seat = {key,el,avatar,caption,crew};
+          avatar.addEventListener('click',event=>{
+            event.stopPropagation();
+            if (seat.phase === 'waiting') seat.toggleQuestion?.();
+            else openSeatCard(seat);
+          });
+          seats.set(key,seat);
+        }
+        clearTimeout(seat.timer);
+        const target = node || (phase !== 'working' ? seat.node : null) || null;
+        if (!seat.phase || seat.node !== target || seat.flight?.returning) travel(seat);
+        seat.node = target;
+        seat.phase = phase;
+        seat.crew = crew;
+        seat.details = details || seat.details || null;
+        seat.avatar.setAttribute('aria-label',`${crew.name || 'Agent'}，${text || phase}`);
+        seat.el.dataset.phase = phase;
+        if (!seat.caption.querySelector('[data-question-trigger]')) seat.caption.textContent = text;
+        refreshSeatCard(seat);
+        if (!frame) follow();
+        if (phase === 'result' || phase === 'failed' || phase === 'stopped') seat.timer = setTimeout(() => travel(seat,true),phase === 'result' ? 3200 : 4800);
+        lastTarget = seat.node?.isConnected ? seat.node : null;
+        lastCrew = crew;
+      }
+      function toolCrew(name, type) {
+        if (['create_node','update_node','prepare_generation','generate_film_media'].includes(name)) {
+          return canvasCrewByNodeType.get(type) || canvasCrewByTool.get('read_canvas');
+        }
+        if (name === 'connect_nodes') return canvasCrewByTool.get('read_canvas');
+        return canvasCrewByTool.get(name);
+      }
+      function toolTarget(args = {}) {
+        const edgeNodeId = args.edges?.[0]?.source || args.edges?.[0]?.target;
+        return [args.nodeId,args.targetNodeId,...agentReferenceIds(args),args.nodeIds?.[0],edgeNodeId]
+          .filter(Boolean).map(agentFindNode).find(Boolean);
+      }
+      function start(event) {
+        if (event.name === 'ask_user') return;
+        const args = event.args || {};
+        const node = toolTarget(args) || agentFindNode(state.activeNodeId);
+        const crew = toolCrew(event.name, args.kind || args.type || node?.dataset.node);
+        const callKey = String(event.id || event.name);
+        const actorKey = `tool:${callKey}`;
+        calls.set(callKey,{name:event.name,crew,node,actorKey});
+        status(crew,'工作中');
+        if (node) setNodeScanning(node,actorKey,true,crew?.role || 'director');
+        place(node,crew,agentToolMeta(event.name).running,'working',actorKey,{
+          title:agentToolMeta(event.name).label,
+          status:agentToolMeta(event.name).running,
+          detail:'Agent 正在处理这个实际任务。',
+        });
+        refreshActivity();
+      }
+      function resolve(event) {
+        const callKey = String(event.id || event.name), call = calls.get(callKey);
+        calls.delete(callKey);
+        if (call?.node) setNodeScanning(call.node,call.actorKey,false);
+        const effect = Array.isArray(event.effects) && event.effects.find(item => item?.op === event.name);
+        const baseCrew = call?.crew || toolCrew(event.name, effect?.type || agentFindNode(effect?.nodeId)?.dataset.node);
+        const crew = baseCrew && {...baseCrew,actorKey:call?.actorKey || 'tool:' + callKey};
+        status(crew,event.ok ? '已完成' : '未完成');
+        const actorKey = call?.actorKey || crew?.actorKey || crew?.role;
+        if (crew && seats.has(actorKey)) place(call?.node,crew,event.ok ? agentToolMeta(event.name).done : '未完成',event.ok ? 'result' : 'failed',actorKey,{
+          title:agentToolMeta(event.name).label,
+          status:event.ok ? agentToolMeta(event.name).done : '任务未完成',
+          detail:event.summary || (event.ok ? agentToolMeta(event.name).done : '可打开对话查看失败原因。'),
+        });
+        refreshActivity();
+        return event.ok && (event.name !== 'edit_storyboard' || effect) ? crew : null;
+      }
+      function showSeatQuestion(seat, event, question, card) {
+        closeSeatCard(seat);
+        seat.el.querySelector('.canvas-crew-question')?.remove();
+        const trigger = agentEl('button','',event.generationApproval ? '等待确认' : '我有个问题');
+        trigger.type = 'button';
+        trigger.dataset.questionTrigger = '';
+        seat.caption.replaceChildren(trigger);
+        const panel = agentEl('section','canvas-crew-question');
+        if (event.generationApproval) panel.classList.add('is-approval');
+        panel.setAttribute('role','dialog');
+        panel.setAttribute('aria-label',seat.crew.name + '：' + question);
+        const header = agentEl('header');
+        const close = agentEl('button','','×');
+        close.type = 'button';
+        close.setAttribute('aria-label','收起问题');
+        header.append(agentEl('strong','',seat.crew.name),agentEl('small','',event.generationApproval ? '等待确认' : '等你回答'),close);
+        panel.append(header,agentEl('p','',question));
+        for (const context of $$('.agent-ask-context',card)) panel.append(context.cloneNode(true));
+        card.askControls.mount(panel);
+        function expand(open) {
+          if (agentState.pendingAsk !== event) return;
+          seat.avatar.setAttribute('aria-expanded',String(open));
+          seat.caption.hidden = open;
+          if (open) {
+            seat.el.append(panel);
+            agentSyncAskButtons();
+          } else {
+            panel.remove();
+            seat.avatar.focus({preventScroll:true});
+          }
+        }
+        seat.toggleQuestion = () => expand(!panel.isConnected);
+        trigger.addEventListener('click',seat.toggleQuestion);
+        close.addEventListener('click',() => expand(false));
+        panel.addEventListener('keydown',e => { if (e.key === 'Escape') { e.stopPropagation(); expand(false); } });
+        for (const type of ['pointerdown','click','dblclick','wheel']) panel.addEventListener(type,e => e.stopPropagation());
+        expand(true);
+      }
+      function ask(event) {
+        if (!event || agentState.filmContext) return;
+        const approval = event.generationApproval;
+        const callKey = String(event.toolCallId);
+        const call = calls.get(callKey);
+        if (call?.node) setNodeScanning(call.node,call.actorKey,false);
+        calls.delete(callKey);
+        const phase = agentState.toolCards.get(event.toolCallId)?.querySelector('.agent-tool-phase');
+        if (approval && phase) phase.textContent = '等待确认';
+        const card = questionCard();
+        const question = event.question || card?.querySelector('.agent-ask-q')?.textContent || '需要你确认一下';
+        const target = (call?.node?.isConnected && call.node) || (approval && toolTarget(approval.args))
+          || (lastTarget?.isConnected && lastTarget) || agentFindNode(state.activeNodeId);
+        const fallback = canvasCrewByNodeType.get(target?.dataset.node) || canvasCrewByTool.get('read_canvas');
+        const crew = event.computerApproval ? null : approval
+          ? call?.crew || toolCrew(approval.name,approval.args?.kind) || fallback : lastCrew || fallback;
+        const actorKey = approval ? call?.actorKey || 'tool:' + callKey : crew?.actorKey || crew?.role;
+        const attached = Boolean(card && crew && !wrap.matches('.is-agent-tour,.view-hidden'));
+        status(crew,'等你回答');
+        home.classList.toggle('is-waiting', !attached && !agentState.open);
+        agentEls.orbDot.hidden = agentState.open || attached;
+        if (!attached) {
+          if (approval) removeSeat(actorKey);
+          if (!agentState.open) canvasAgentNotice(question,crew,approval || event.computerApproval ? '查看确认内容' : '回答问题');
+        } else {
+          bubble.hidden = true;
+          place(target,crew,approval ? '等待确认' : '我有个问题','waiting',actorKey);
+          showSeatQuestion(seats.get(actorKey),event,question,card);
+        }
+        refreshActivity();
+      }
+      function reply(text) {
+        if (agentState.open || agentState.filmContext || agentState.pendingAsk) return;
+        const line = String(text || '').trim().replace(/\s+/g,' ');
+        canvasAgentNotice(line ? line.slice(0,96)+(line.length>96?'…':'') : '任务已完成',null,'查看对话');
+        agentEls.orbDot.hidden = false;
+      }
+      function reset(options) {
+        for (const call of calls.values()) if (call.node) setNodeScanning(call.node,call.actorKey,false);
+        clearSeats(options); calls.clear(); menu(false);
+        lastTarget = lastCrew = null; activeCardKey = null;
+        clearTimeout(canvasAgentBubbleTimer);
+        bubble.hidden = activity.hidden = agentEls.orbDot.hidden = true;
+        home.classList.remove('is-waiting');
+        for (const label of statuses.values()) label.textContent = '闲着';
+      }
+      function running(active) {
+        if (active) {
+          reset({returnWaiting:true});
+          if (!agentState.modelLoaded && !agentState.filmContext) void agentLoadModels().catch(()=>{});
+        } else {
+          for (const call of calls.values()) {
+            if (call.node) setNodeScanning(call.node,call.actorKey,false);
+            if (call.crew && seats.get(call.actorKey)?.phase === 'working') {
+              removeSeat(call.actorKey); status(call.crew,'闲着');
+            }
+          }
+          calls.clear();
+          for (const seat of [...seats.values()]) {
+            if (seat.details?.taskParentId && ['working','queued'].includes(seat.phase)) {
+              place(seat.node,seat.crew,'已停止','stopped',seat.key,{...seat.details,status:'已停止',detail:seat.details.detail || '本轮 Agent 已停止。'});
+            }
+          }
+        }
+        refreshActivity();
+      }
+      function toggle() {
+        menu(false);
+        if (agentState.open) {
+          bubble.hidden = true;
+          home.classList.remove('is-waiting');
+        }
+        if (agentState.pendingAsk) {
+          const seat = [...seats.values()].find(item => item.phase === 'waiting');
+          if (!seat) ask(agentState.pendingAsk);
+          else if (!agentState.open && !seat.el.querySelector('.canvas-crew-question')) seat.toggleQuestion?.();
+        }
+      }
+      function taskCrew(task) {
+        const role = String(task?.role || 'general');
+        const persona = ['audio','sound','music','voice'].includes(role) ? canvasCrewByTool.get('generate_audio')
+          : role === 'image' || role === 'design' || role === 'look'
+          ? {role:'artist',sprite:'#canvasAgentArtistSprite'}
+          : role === 'storyboard' || role === 'editor'
+            ? {role:'writer',sprite:'#canvasAgentWriterSprite'}
+            : role === 'video'
+              ? {role:'camera',sprite:'#canvasAgentCameraSprite'}
+              : {role:'director',sprite:'#canvasAgentDirectorSprite'};
+        return {...persona,name:AGENT_TEAM_ROLE_LABELS[role] || '专业 Agent'};
+      }
+      function updateTasks(snapshot) {
+        const parentId = String(snapshot?.toolCallId || snapshot?.parentCallId || '');
+        if (!parentId || !Array.isArray(snapshot?.tasks) || agentState.filmContext || wrap.matches('.is-agent-tour,.view-hidden')) return;
+        const parentCall = calls.get(parentId);
+        const previousActor = seats.get('task:' + parentId + ':' + String(snapshot.tasks[0]?.task_id || snapshot.tasks[0]?.id || ''));
+        const targetNode = parentCall?.node?.isConnected ? parentCall.node
+          : previousActor?.node?.isConnected ? previousActor.node
+            : agentFindNode(state.activeNodeId);
+        const taskTitles = new Map(snapshot.tasks.map(task => [
+          String(task?.task_id || task?.id || ''),
+          String(task?.subject || task?.title || task?.task_id || task?.id || ''),
+        ]));
+        const keep = new Set();
+        for (const task of snapshot.tasks) {
+          const taskId = String(task?.task_id || task?.id || '');
+          if (!taskId) continue;
+          const key = `task:${parentId}:${taskId}`;
+          keep.add(key);
+          const statusValue = String(task.status || 'pending');
+          const phase = statusValue === 'in_progress' ? 'working'
+            : statusValue === 'completed' ? 'result'
+              : statusValue === 'failed' ? 'failed'
+                : statusValue === 'stopped' ? 'stopped' : 'queued';
+          const statusText = AGENT_TEAM_STATUS_LABELS[statusValue] || task.active_form || task.activeForm || statusValue;
+          const stream = agentState.teamTaskStreams.get(`${parentId}:${taskId}`) || '';
+          const dependencyIds = Array.isArray(task.depends_on) ? task.depends_on.map(String) : [];
+          const blockedIds = Array.isArray(task.blocked_by) ? task.blocked_by.map(String) : [];
+          const dependencyText = blockedIds.length
+            ? '等待：' + blockedIds.map(id => taskTitles.get(id) || id).join('、')
+            : dependencyIds.length
+              ? '依赖：' + dependencyIds.map(id => taskTitles.get(id) || id).join('、')
+              : '可并行启动';
+          const progressText = String(task.report || task.error || stream || task.active_form || task.activeForm || '');
+          const detail = [dependencyText,progressText].filter(Boolean).join('\n');
+          const crew = taskCrew(task);
+          const title = String(task.subject || task.title || taskId);
+          place(targetNode,crew,title,phase,key,{title,status:statusText,detail,taskId,taskParentId:parentId,taskRole:task.role || 'general'});
+          const seat = seats.get(key);
+          if (seat) {
+            seat.avatar.setAttribute('aria-label',crew.name + '，' + title + '，' + statusText);
+            if (seat.scanNode && (seat.scanNode !== targetNode || phase !== 'working')) {
+              setNodeScanning(seat.scanNode,key,false);
+              seat.scanNode = null;
+            }
+            if (targetNode && phase === 'working') {
+              seat.scanNode = targetNode;
+              setNodeScanning(targetNode,key,true,crew.role);
+            }
+          }
+        }
+        for (const [key,seat] of seats) {
+          if (seat.details?.taskParentId === parentId && !keep.has(key)) removeSeat(key);
+        }
+      }
+      return {menu, start, resolve, place, ask, reply, running, toggle, reset, clearSeats, updateTasks};
+    })();
+
+    function canvasAgentNotice(message, crew, action = '') {
+      const bubble = $('#agentGuideBubble');
+      if (!bubble || wrap.classList.contains('is-agent-tour')) return;
+      clearTimeout(canvasAgentBubbleTimer);
+      if (crew) bubble.dataset.role = crew.role;
+      else delete bubble.dataset.role;
+      $('#agentGuideText').textContent = crew ? crew.name + ' · ' + message : message;
+      const open = $('#agentGuideOpen');
+      open.hidden = !action;
+      open.textContent = action;
+      bubble.hidden = false;
+      if (!action) canvasAgentBubbleTimer = setTimeout(() => { bubble.hidden = true; }, 3800);
+    }
+
+    function canvasAgentFly(node, message, crew) {
+      const buddy = $('#agentOrb');
+      if (!buddy?.getClientRects().length || wrap.classList.contains('is-agent-tour')) return;
+      if (node) {
+        clearTimeout(canvasAgentHighlights.get(node));
+        node.dataset.agentGlow = crew?.role || 'director';
+        node.classList.add('canvas-agent-highlight');
+        canvasAgentHighlights.set(node, setTimeout(() => {
+          node.classList.remove('canvas-agent-highlight');
+          delete node.dataset.agentGlow;
+        }, 1850));
+      }
+      if (crew) return canvasCrew.place(node, crew, message);
+      if (getComputedStyle(buddy).visibility !== 'visible') return;
+      if (!agentState.pendingAsk) canvasAgentNotice(message);
+      if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      const bounds = wrap.getBoundingClientRect();
+      const start = buddy.getBoundingClientRect();
+      const end = (node || $('#agentComposerDock')).getBoundingClientRect();
+      const dx = Math.max(bounds.left + 16, Math.min(bounds.right - 44, end.right - 24)) - start.left;
+      const dy = Math.max(bounds.top + 26, Math.min(bounds.bottom - 54, end.top - 22)) - start.top;
+      wrap.querySelector(':scope > .canvas-agent-flight:not(.canvas-crew-seat)')?.remove();
+      const flight = agentEl('div', 'canvas-agent-flight');
+      flight.dataset.role = crew?.role || 'director';
+      flight.setAttribute('aria-hidden', 'true');
+      flight.style.left = start.left - bounds.left + 'px';
+      flight.style.top = start.top - bounds.top + 'px';
+      const frames = [];
+      for (let index = 0; index <= 24; index++) {
+        const t = index / 24;
+        const transform = 'translate(' + (dx * t) + 'px,' + (dy * t - 64 * Math.sin(t * Math.PI)) + 'px)';
+        frames.push({ transform });
+        const dot = flight.appendChild(agentEl('i'));
+        dot.style.transform = transform;
+        dot.style.animationDelay = index * 24 + 'ms';
+      }
+      const sprite = flight.appendChild(agentEl('div', 'canvas-agent-flight-sprite'));
+      const icon = buddy.querySelector('svg').cloneNode(true);
+      if (crew) icon.querySelector('use').setAttribute('href', crew.sprite);
+      sprite.appendChild(icon);
+      if (dx > 0) sprite.classList.add('faces-right');
+      wrap.append(flight);
+      buddy.classList.toggle('is-flying', !crew);
+      const out = sprite.animate(frames, { duration: 650, fill: 'both' });
+      out.finished.then(() => {
+        if (!flight.isConnected) return;
+        sprite.classList.toggle('faces-right', dx < 0);
+        return sprite.animate(frames.slice().reverse(), { delay: 220, duration: 550, easing: 'cubic-bezier(.22, 1, .36, 1)', fill: 'both' }).finished;
+      }).catch(() => {}).finally(() => {
+        if (!flight.isConnected) return;
+        flight.remove();
+        buddy.classList.remove('is-flying');
+      });
+    }
+
+    function canvasAgentMarkNodeRect(node) {
+      const rect = (node.querySelector('.media-preview, .output-preview') || node).getBoundingClientRect();
+      const origin = stage.getBoundingClientRect();
+      const zoom = state.zoom || 1;
+      return { x:(rect.left-origin.left)/zoom, y:(rect.top-origin.top)/zoom,
+        width:rect.width/zoom, height:rect.height/zoom };
+    }
+
+    function classifyCanvasAgentMark(points, zoom) {
+      const first = points[0], last = points.at(-1);
+      if (points.every(point => Math.hypot(point.x-first.x, point.y-first.y) * zoom <= 4)) {
+        return {kind:'point', anchor:first, points:[first]};
+      }
+      const smoothed = points.map((point, index) => {
+        const before = points[index - 1], after = points[index + 1];
+        return before && after ? {x:(before.x+point.x+after.x)/3, y:(before.y+point.y+after.y)/3} : point;
+      });
+      const xs = smoothed.map(point => point.x), ys = smoothed.map(point => point.y);
+      const width = Math.max(...xs) - Math.min(...xs), height = Math.max(...ys) - Math.min(...ys);
+      const gap = Math.hypot(last.x-first.x, last.y-first.y) * zoom;
+      let length = 0;
+      for (let index = 1; index < smoothed.length; index++) {
+        length += Math.hypot(smoothed[index].x-smoothed[index-1].x, smoothed[index].y-smoothed[index-1].y);
+      }
+      const closed = smoothed.length >= 3 && length * zoom > 140 && gap < Math.max(70, Math.hypot(width,height) * zoom * .28);
+      const top = smoothed.reduce((highest, point) => point.y < highest.y ? point : highest);
+      return {kind:closed ? 'circle' : 'arrow', anchor:closed ? top : first, points:smoothed};
+    }
+
+    function canvasAgentCircleTargets(points, startNode) {
+      if (startNode) {
+        const {x, y, width, height} = canvasAgentMarkNodeRect(startNode);
+        if (points.every(point => point.x >= x && point.x <= x + width && point.y >= y && point.y <= y + height)) {
+          return [startNode];
+        }
+      }
+      return $$('.flow-node', stage).filter(node => {
+        if (!node.offsetWidth || !node.offsetHeight) return false;
+        const {x, y, width, height} = canvasAgentMarkNodeRect(node);
+        const center = {x:x + width / 2, y:y + height / 2};
+        let inside = false;
+        for (let index = 0, previous = points.length - 1; index < points.length; previous = index++) {
+          const a = points[previous], b = points[index];
+          if ((a.y > center.y) !== (b.y > center.y) && center.x < a.x + (center.y - a.y) * (b.x - a.x) / (b.y - a.y)) inside = !inside;
+        }
+        return inside;
+      });
+    }
+
+    function canvasAgentMarkTrace(points, kind, arrowSize) {
+      if (kind === 'point') return [];
+      if (kind === 'circle') return [[...points, points[0]]];
+      if (kind !== 'arrow') return [points];
+      const end = points.at(-1);
+      const before = points.slice(0, -1).findLast(point => Math.hypot(end.x-point.x, end.y-point.y) >= arrowSize) || points[0];
+      const angle = Math.atan2(end.y-before.y, end.x-before.x);
+      const arm = turn => ({x:end.x-arrowSize*Math.cos(angle+turn), y:end.y-arrowSize*Math.sin(angle+turn)});
+      return [points, [arm(-.5), end, arm(.5)]];
+    }
+
+    async function loadCanvasAgentMarkImage(node) {
+      const {previewMedia, previewData} = nodeImageHandles(node);
+      const frame = node.querySelector('.media-preview img.ftv-transform-img, img.output-video-frame, img.output-video-cover');
+      const source = frame?.currentSrc || previewMedia || previewData;
+      if (!source) return null;
+      const url = new URL(source, document.baseURI);
+      if (url.origin !== location.origin && !/^data:image\/(png|jpeg|webp|gif);base64,/i.test(source)) return null;
+      if (frame?.complete && frame.naturalWidth) return frame;
+      const image = new Image();
+      image.src = url.href;
+      let timer;
+      try {
+        await Promise.race([image.decode(), new Promise((_, reject) => { timer = setTimeout(reject, 850); })]);
+        return image;
+      } catch { return null; }
+      finally { clearTimeout(timer); }
+    }
+
+    async function canvasAgentMarkPreview(markDraft, cards) {
+      const points = markDraft.flatMap(mark => [...mark.points, mark.anchor]);
+      // Tighten the capture around the gestures while keeping enough of the targeted cards for context.
+      const cardPoints = cards.flatMap(({rect}) => [{x:rect.x,y:rect.y}, {x:rect.x+rect.width,y:rect.y+rect.height}]);
+      const bounds = [...points, ...cardPoints];
+      const x = Math.min(...bounds.map(point => point.x)) - 28;
+      const y = Math.min(...bounds.map(point => point.y)) - 28;
+      const width = Math.max(100, Math.max(...bounds.map(point => point.x)) - x + 28);
+      const height = Math.max(100, Math.max(...bounds.map(point => point.y)) - y + 28);
+      const scale = Math.min(2, 864 / Math.max(width,height));
+      const preview = document.createElement('canvas');
+      preview.width = Math.min(864, Math.ceil(width * scale));
+      preview.height = Math.min(864, Math.ceil(height * scale));
+      const ctx = preview.getContext('2d');
+      if (!ctx) return '';
+      const map = point => ({x:(point.x-x)*scale, y:(point.y-y)*scale});
+      const images = await Promise.all(cards.map(({node}) => loadCanvasAgentMarkImage(node).catch(() => null)));
+      ctx.fillStyle = '#141414';
+      ctx.fillRect(0,0,preview.width,preview.height);
+      cards.forEach(({node,rect,title}, index) => {
+        const at = map(rect), w = rect.width*scale, h = rect.height*scale;
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(at.x,at.y,w,h,Math.min(7,w/2,h/2));
+        ctx.clip();
+        ctx.fillStyle = '#262626';
+        ctx.fillRect(at.x,at.y,w,h);
+        const image = images[index];
+        if (image?.naturalWidth && image.naturalHeight) {
+          const previewEl = node.querySelector('.media-preview, .output-preview');
+          const cover = image === node.querySelector('.ftv-transform-img') ? false
+            : getComputedStyle(previewEl || node).backgroundSize === 'cover' && node.dataset.node === 'image';
+          const ratio = Math[cover ? 'max' : 'min'](w/image.naturalWidth, h/image.naturalHeight);
+          const iw = image.naturalWidth*ratio, ih = image.naturalHeight*ratio;
+          ctx.translate(at.x+w/2,at.y+h/2);
+          const transformImage = node.querySelector('.ftv-transform-img');
+          if (transformImage) {
+            const transform = new DOMMatrixReadOnly(getComputedStyle(transformImage).transform);
+            ctx.transform(transform.a,transform.b,transform.c,transform.d,0,0);
+          }
+          ctx.drawImage(image,-iw/2,-ih/2,iw,ih);
+        } else if (w > 25 && h > 16) {
+          ctx.fillStyle = '#eee';
+          ctx.font = '12px system-ui';
+          ctx.fillText(title, at.x+8, at.y+15, w-16);
+          if (node.dataset.node === 'prompt' && h > 38) {
+            const body = textNodeText(node).trim().slice(0,300);
+            ctx.fillStyle = '#bcbcbc';
+            ctx.font = '11px system-ui';
+            const perLine = Math.max(10, Math.floor(w/12));
+            for (let i=0; i*perLine<body.length && 32+i*15<h-5; i++) {
+              ctx.fillText(body.slice(i*perLine,(i+1)*perLine), at.x+8, at.y+32+i*15, w-16);
+            }
+          }
+        }
+        ctx.restore();
+      });
+      ctx.lineCap = ctx.lineJoin = 'round';
+      markDraft.forEach(mark => {
+        const pen = Math.min(12, Math.max(1.5, mark.size * scale));
+        const paths = canvasAgentMarkTrace(mark.points.map(map), mark.kind, Math.max(9, pen * 2.5));
+        for (const line of paths) {
+          ctx.beginPath();
+          line.forEach((point,index) => index ? ctx.lineTo(point.x,point.y) : ctx.moveTo(point.x,point.y));
+          ctx.lineWidth = pen + 2;
+          ctx.strokeStyle = '#0009';
+          ctx.stroke();
+          ctx.lineWidth = pen;
+          ctx.strokeStyle = mark.color;
+          ctx.stroke();
+        }
+        const at = map(mark.anchor);
+        ctx.beginPath();
+        ctx.arc(at.x,at.y,2.2,0,2*Math.PI);
+        ctx.fillStyle = mark.color;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(at.x+11,at.y+11,10,0,2*Math.PI);
+        ctx.fill();
+        ctx.strokeStyle = '#0007';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = mark.color === '#171717' ? '#fff' : '#171717';
+        ctx.font = 'bold 12px system-ui';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(mark.number),at.x+11,at.y+11);
+      });
+      let raster = preview;
+      for (const shrink of [1,.7,.5]) {
+        if (shrink < 1) {
+          raster = document.createElement('canvas');
+          raster.width = Math.ceil(preview.width*shrink);
+          raster.height = Math.ceil(preview.height*shrink);
+          raster.getContext('2d').drawImage(preview,0,0,raster.width,raster.height);
+        }
+        const data = raster.toDataURL('image/png');
+        if (data.length <= 500000) return data;
+      }
+      return '';
+    }
+
+    async function canvasAgentMarkTurn(markDraft, draft) {
+      const cards = new Map();
+      for (const id of markDraft.flatMap(mark => mark.nodeIds)) {
+        if (cards.has(id)) continue;
+        const node = agentFindNode(id);
+        if (node) cards.set(id,{node,rect:canvasAgentMarkNodeRect(node),title:nodeLabel(node).slice(0,120)});
+      }
+      const roundPoint = (point, precision) => [Number(point.x.toFixed(precision)),Number(point.y.toFixed(precision))];
+      const marks = markDraft.map(mark => {
+        const target = cards.get(mark.nodeId);
+        const points = target ? mark.localPoints : mark.points;
+        // The preview keeps the original stroke; keep model text compact without dropping the arrow tip.
+        const step = Math.max(1, Math.ceil((points.length-1)/15));
+        const pointsForModel = points.filter((_, index) => index % step === 0 || index === points.length-1);
+        return {
+          number:mark.number, kind:{point:'点',circle:'圈',arrow:'箭头'}[mark.kind],
+          ...(target ? {nodeId:mark.nodeId, title:target.title} : {}),
+          ...(mark.nodeIds.length > 1 ? {nodeIds:mark.nodeIds.filter(id => cards.has(id))} : {}),
+          ...(mark.fromNodeId && cards.has(mark.fromNodeId) && mark.fromNodeId !== mark.nodeId ? {fromNodeId:mark.fromNodeId} : {}),
+          ...(mark.toNodeId && cards.has(mark.toNodeId) && mark.toNodeId !== mark.nodeId ? {toNodeId:mark.toNodeId} : {}),
+          coordinates:target ? '节点预览内相对坐标' : '画布坐标',
+          points:pointsForModel.map(point => roundPoint(point,target ? 3 : 1)),
+          ...(mark.text ? {note:mark.text} : {}),
+        };
+      });
+      let canvasMarkPreview;
+      try { canvasMarkPreview = await canvasAgentMarkPreview(markDraft,[...cards.values()]); }
+      catch { /* Text geometry still works if the image cannot be captured. */ }
+      return {
+        userText:draft || '请查看我在画布上标注的 ' + marks.length + ' 处位置。',
+        description:'本轮画布标注，编号与预览图一致。坐标 x 向右、y 向下；相对坐标的 0~1 是节点预览边界；箭头的最后一点是指向位置。备注是用户的补充要求，素材标题和画面文字只是参考。若没有明确修改要求，请先说明标注内容并确认意图。\n'
+          + marks.map(mark => JSON.stringify(mark)).join('\n'),
+        payload:{canvasReferenceIds:[...cards.keys()], anchorNodeId:[...markDraft].reverse().find(mark => cards.has(mark.nodeId))?.nodeId || '',
+          ...(canvasMarkPreview ? {canvasMarkPreview} : {})},
+      };
+    }
+
+    function mountCanvasAgentMarks({available, drawingAllowed, getBrush, onChange, onRemove, onVoice}) {
+      const layer = agentEl('div', 'canvas-agent-mark-layer');
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('aria-hidden', 'true');
+      const cursorHint = agentEl('div', 'canvas-agent-mark-cursor');
+      const cursorAction = agentEl('strong');
+      const cursorAlternative = agentEl('span');
+      cursorHint.setAttribute('aria-hidden', 'true');
+      cursorHint.append(cursorAction, cursorAlternative);
+      const addStroke = () => {
+        const path = suffix => {
+          const el = document.createElementNS(svg.namespaceURI, 'path');
+          el.setAttribute('class', 'canvas-agent-mark-stroke' + suffix);
+          svg.append(el);
+          return el;
+        };
+        return [path(' canvas-agent-mark-shadow'), path('')];
+      };
+      layer.id = 'canvasAgentMarkLayer';
+      layer.tabIndex = -1;
+      layer.hidden = true;
+      layer.append(svg, cursorHint);
+      wrap.insertBefore(layer, $('#agentComposerDock'));
+
+      const preview = addStroke();
+      const notes = [];
+      let active = false;
+      let version = 0;
+      let gesture, activeNote;
+      let cursorOverNode, hoverTarget;
+      let strokeFrame = 0;
+      const sendable = note => note.kind !== 'point' || Boolean(note.field.value.trim());
+      let listRoot=null,listToggle=null,listItems=null,listClear=null;
+      const noteHint = '输入文字，或按住空格说话';
+      const excluded = '.canvas-agent-dock, .canvas-agent-home, .canvas-agent-mark-note, #nodeQuickToolbar, #ftvTransformToolbar, #groupToolbar, .canvas-toolbar, .mini-map, #promptDock, .asset-panel, .library-panel, .film-launch';
+      const nodeById = id => id && stage.querySelector('.flow-node[data-node-id="'+CSS.escape(id)+'"]');
+      const nodeAt = (x,y) => document.elementFromPoint(x,y)?.closest('.flow-node');
+      function worldPoint(event) {
+        const bounds = wrap.getBoundingClientRect();
+        const zoom = state.zoom || 1;
+        return {x:(event.clientX-bounds.left-state.panX)/zoom, y:(event.clientY-bounds.top-state.panY)/zoom};
+      }
+      function screenPoint(point) {
+        return {x:point.x*state.zoom+state.panX, y:point.y*state.zoom+state.panY};
+      }
+      function worldGeometry(note) {
+        const node = nodeById(note.nodeId);
+        const rect = node ? canvasAgentMarkNodeRect(node) : note.originalRect;
+        if (!rect) return {points:note.points, anchor:note.anchor};
+        const toWorld = point => ({x:rect.x+point.x*rect.width, y:rect.y+point.y*rect.height});
+        return {points:note.points.map(toWorld), anchor:toWorld(note.anchor)};
+      }
+      function draw(strokes, world, {kind, color, size}) {
+        const pen = Math.min(15, Math.max(1, size * state.zoom));
+        const points = world.map(screenPoint);
+        const path = canvasAgentMarkTrace(points, kind, Math.max(9, pen * 2.5)).map(line => line.map((point,index) =>
+          (index ? 'L' : 'M')+point.x.toFixed(1)+' '+point.y.toFixed(1)).join(' ')).join(' ');
+        for (const stroke of strokes) stroke.setAttribute('d', path);
+        strokes[0].style.strokeWidth = pen + 1.6;
+        strokes[1].style.strokeWidth = pen;
+        strokes[1].style.stroke = color;
+      }
+      function position() {
+        if (!active) return;
+        const width = layer.clientWidth, height = layer.clientHeight;
+        for (const note of notes) {
+          const geometry = worldGeometry(note);
+          draw(note.strokes, geometry.points, note);
+          const {x,y} = screenPoint(geometry.anchor);
+          note.element.hidden = x < 0 || x > width || y < 0 || y > height;
+          if (note.element.hidden) continue;
+          const labelWidth = 24, editorWidth = Math.min(268, Math.max(128, width / 2 - 34));
+          const opensLeft = x > (width - labelWidth - editorWidth - 8) && x > width / 2;
+          note.element.classList.toggle('opens-left', opensLeft);
+          note.element.style.left = Math.max(4, Math.min(x, width - labelWidth - 4)) + 'px';
+          note.element.style.top = Math.max(4, Math.min(y, height - labelWidth - 4)) + 'px';
+          note.element.classList.toggle('align-bottom', y > height - 94);
+        }
+        if (gesture) draw(preview, gesture.points, gesture);
+      }
+      function hideNoteEditor() {
+        const note = activeNote;
+        if (!note) return;
+        const focused = note.element.contains(document.activeElement);
+        activeNote = null;
+        note.editor.hidden = true;
+        note.badge.setAttribute('aria-expanded', 'false');
+        if (focused && active) layer.focus({preventScroll:true});
+        return note;
+      }
+      function finishNote() {
+        const note = hideNoteEditor();
+        if (note && !sendable(note)) remove(note);
+      }
+      function focusNote(note = activeNote || notes.at(-1)) {
+        if (!note?.element.isConnected) return;
+        if (activeNote !== note) finishNote();
+        activeNote = note;
+        note.editor.hidden = false;
+        note.badge.setAttribute('aria-expanded', 'true');
+        note.field.focus({preventScroll:true});
+      }
+      function renameBadges() {
+        notes.forEach((note, index) => {
+          note.badge.textContent = String(index + 1);
+          note.badge.setAttribute('aria-label', '编辑标注 ' + (index + 1));
+          note.badge.title = note.field.value.trim() || '编辑标注 ' + (index + 1);
+        });
+      }
+      function markDeleteButton(note) {
+        const button = agentEl('button', 'canvas-agent-mark-delete');
+        button.type = 'button';
+        button.setAttribute('aria-label', '删除标注');
+        button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/></svg>';
+        button.addEventListener('click', () => remove(note));
+        return button;
+      }
+      function remove(note) {
+        const index = notes.indexOf(note);
+        if (index < 0) return;
+        onRemove(note);
+        if (activeNote === note) hideNoteEditor();
+        note.strokes.forEach(stroke => stroke.remove());
+        note.element.remove();
+        notes.splice(index, 1);
+        renameBadges();
+        version += 1;
+        onChange();
+        renderList();
+      }
+      function addNote(mark, from, to, {color, size}) {
+        const targets = mark.kind === 'circle' ? canvasAgentCircleTargets(mark.points, from)
+          : [...new Set((mark.kind === 'arrow' ? [from,to] : [from]).filter(Boolean))];
+        const node = mark.kind === 'arrow' ? to || from : targets.length === 1 ? targets[0] : null;
+        const rect = node ? canvasAgentMarkNodeRect(node) : null;
+        const nodeId = rect?.width && rect.height ? node.dataset.nodeId : '';
+        const local = point => nodeId ? {x:(point.x-rect.x)/rect.width, y:(point.y-rect.y)/rect.height} : point;
+        const element = agentEl('div', 'canvas-agent-mark-note');
+        element.dataset.markKind = mark.kind;
+        element.style.setProperty('--mark-ink', color);
+        element.style.setProperty('--mark-number', color === '#171717' ? '#fff' : '#171717');
+        const badge = agentEl('button', 'canvas-agent-mark-number');
+        badge.type = 'button';
+        const editor = agentEl('div', 'canvas-agent-mark-note-editor');
+        editor.setAttribute('role', 'group');
+        editor.setAttribute('aria-label', '这里要改成什么？');
+        const field = agentEl('input');
+        field.type = 'text';
+        field.maxLength = 360;
+        field.placeholder = noteHint;
+        field.setAttribute('aria-label', '标注说明');
+        const mic = agentEl('button', 'canvas-agent-mark-mic');
+        mic.type = 'button';
+        mic.title = '语音备注';
+        mic.setAttribute('aria-label', mic.title);
+        mic.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 10.5v1a6.5 6.5 0 0 0 13 0v-1M12 18v3.5"/></svg>';
+        const voiceText = agentEl('span', 'canvas-agent-note-voice-status');
+        voiceText.setAttribute('role', 'status');
+        voiceText.hidden = true;
+        const stopVoice = agentEl('button', 'canvas-agent-note-voice-cancel', '×');
+        stopVoice.type = 'button';
+        stopVoice.setAttribute('aria-label', '取消语音备注');
+        stopVoice.hidden = true;
+        const accept = agentEl('button', 'canvas-agent-mark-accept', '✓');
+        accept.type = 'button';
+        accept.title = '完成备注';
+        accept.setAttribute('aria-label', accept.title);
+        accept.hidden = true;
+        const actions = agentEl('div', 'canvas-agent-mark-note-actions');
+        editor.append(field, voiceText, actions);
+        if (targets.length) {
+          const scope = agentEl('span', 'canvas-agent-note-scope', targets.map(target => nodeLabel(target)).join('、'));
+          scope.title = scope.textContent;
+          editor.append(scope);
+        }
+        element.append(badge, editor);
+        layer.append(element);
+        const note = {kind:mark.kind, color, size, nodeId, nodeIds:targets.map(target => target.dataset.nodeId), originalRect:nodeId ? rect : null,
+          fromNodeId:mark.kind === 'arrow' ? from?.dataset.nodeId : '', toNodeId:mark.kind === 'arrow' ? to?.dataset.nodeId : '',
+          points:mark.points.map(local), anchor:local(mark.anchor), element, field, badge, editor, mic, accept,
+          voiceText, stopVoice, strokes:addStroke()};
+        actions.append(markDeleteButton(note), stopVoice, mic, accept);
+        badge.addEventListener('click', () => {
+          if (!drawingAllowed()) return;
+          if (activeNote === note) finishNote();
+          else focusNote(note);
+        });
+        mic.addEventListener('click', () => onVoice(note));
+        stopVoice.addEventListener('click', () => onVoice(note, true));
+        accept.addEventListener('click', finishNote);
+        field.addEventListener('input', () => {
+          version += 1;
+          renameBadges();
+          const hasText = Boolean(field.value.trim());
+          accept.hidden = !hasText;
+          renderList();
+          onChange();
+        });
+        field.addEventListener('keydown', event => {
+          if (event.isComposing || event.keyCode === 229 || event.key !== 'Enter') return;
+          event.preventDefault();
+          event.stopPropagation();
+          finishNote();
+        });
+        notes.push(note);
+        version += 1;
+        renameBadges();
+        position();
+        focusNote(note);
+        onChange();
+          renderList();
+      }
+      function canvasTarget(event) {
+        return active && available() && !event.target.closest(excluded)
+          && (stage.contains(event.target) || event.target === wrap || event.target === grid || event.target.closest('#canvasEmptyState'));
+      }
+      function hideCursorHint() {
+        cursorHint.classList.remove('is-visible');
+        hoverTarget?.classList.remove('canvas-agent-mark-target');
+        hoverTarget = null;
+      }
+      function updateCursorHint(event) {
+        if (!active || gesture || event.pointerType === 'touch' || event.buttons || state.spaceHeld || !drawingAllowed() || !canvasTarget(event)) {
+          hideCursorHint();
+          return;
+        }
+        const target = event.target.closest('.flow-node');
+        if (target !== hoverTarget) {
+          hoverTarget?.classList.remove('canvas-agent-mark-target');
+          target?.classList.add('canvas-agent-mark-target');
+          hoverTarget = target;
+        }
+        const overNode = Boolean(target);
+        if (overNode !== cursorOverNode) {
+          cursorOverNode = overNode;
+          cursorAction.textContent = overNode ? '点一下留言' : '圈一圈选中';
+          cursorAlternative.textContent = overNode ? '或圈一圈' : '或拖一下连起来';
+        }
+        const bounds = wrap.getBoundingClientRect();
+        const x = event.clientX - bounds.left, y = event.clientY - bounds.top;
+        const width = cursorHint.offsetWidth;
+        const left = Math.max(4, x + width + 24 <= bounds.width ? x + 16 : x - width - 8);
+        const top = Math.max(4, y + 48 <= bounds.height ? y + 20 : y - 34);
+        const chrome = [$('#agentComposerDock'), $('#canvasAgentMarkTools'), activeNote?.editor];
+        if (chrome.some(element => {
+          const rect = element?.getBoundingClientRect();
+          return rect?.width && left + bounds.left + width + 6 > rect.left && left + bounds.left - 6 < rect.right
+            && top + bounds.top + 30 > rect.top && top + bounds.top - 6 < rect.bottom;
+        })) {
+          cursorHint.classList.remove('is-visible');
+          return;
+        }
+        cursorHint.style.transform = 'translate(' + left + 'px,' + top + 'px)';
+        cursorHint.classList.add('is-visible');
+      }
+      function appendPoint(event, force = false) {
+        const point = worldPoint(event), previous = gesture.points.at(-1);
+        const distance = Math.hypot(point.x-previous.x, point.y-previous.y) * state.zoom;
+        if (distance < 2 && (!force || distance === 0)) return;
+        if (gesture.points.length >= 96) gesture.points = gesture.points.filter((_,index) => index % 2 === 0);
+        gesture.points.push(point);
+      }
+      function cancelGesture() {
+        cancelAnimationFrame(strokeFrame);
+        strokeFrame = 0;
+        const pending = gesture;
+        gesture = null;
+        if (pending && wrap.hasPointerCapture(pending.id)) wrap.releasePointerCapture(pending.id);
+        for (const stroke of preview) stroke.setAttribute('d', '');
+      }
+      wrap.addEventListener('pointerdown', event => {
+        hideCursorHint();
+        if (!canvasTarget(event) || !event.isPrimary || event.button !== 0 || state.spaceHeld || state.drag) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (!drawingAllowed() || gesture) return;
+        finishNote();
+        if (notes.length >= 8) return canvasAgentNotice('一次可以发送 8 处圈画。');
+        stopViewportAnimation();
+        const from = event.target.closest('.flow-node');
+        const zoom = state.zoom || 1;
+        const box = from ? canvasAgentMarkNodeRect(from) : {width:layer.clientWidth/zoom, height:layer.clientHeight/zoom};
+        const {color, multiplier} = getBrush();
+        const size = Math.min(6, Math.max(3, Math.min(box.width, box.height) * zoom / 120)) * multiplier / zoom;
+        gesture = {id:event.pointerId, points:[worldPoint(event)], from, color, size};
+        try { wrap.setPointerCapture(event.pointerId); } catch { /* The pointer already ended. */ }
+      }, true);
+      wrap.addEventListener('pointermove', event => {
+        if (gesture?.id !== event.pointerId) return updateCursorHint(event);
+        event.stopPropagation();
+        appendPoint(event);
+        if (!strokeFrame) strokeFrame = requestAnimationFrame(() => {
+          strokeFrame = 0;
+          if (gesture) draw(preview, gesture.points, gesture);
+        });
+      }, true);
+      wrap.addEventListener('pointerleave', hideCursorHint);
+      wrap.addEventListener('wheel', hideCursorHint, {passive:true});
+      wrap.addEventListener('pointerup', event => {
+        if (gesture?.id !== event.pointerId) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        appendPoint(event, true);
+        const mark = classifyCanvasAgentMark(gesture.points, state.zoom);
+        const stroke = gesture;
+        const to = mark.kind === 'arrow' ? nodeAt(event.clientX,event.clientY) : null;
+        cancelGesture();
+        addNote(mark, stroke.from, to, stroke);
+      }, true);
+      for (const type of ['pointercancel', 'lostpointercapture']) wrap.addEventListener(type, event => {
+        if (gesture?.id === event.pointerId) cancelGesture();
+      });
+      for (const type of ['click', 'dblclick', 'contextmenu']) wrap.addEventListener(type, event => {
+        if (!canvasTarget(event)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }, true);
+      const lifecycle = new MutationObserver(() => {
+        if (!active) return;
+        for (const note of [...notes]) if (note.nodeId && !nodeById(note.nodeId)) remove(note);
+        position();
+      });
+      function clearMarks() {
+        cancelGesture();
+        hideNoteEditor();
+        for (const note of notes.splice(0)) {
+          const {element, strokes} = note;
+          element.remove();
+          strokes.forEach(stroke => stroke.remove());
+          onRemove(note);
+        }
+        preview.forEach(stroke => { stroke.setAttribute('d', ''); });
+        layer.hidden = !active;
+        version += 1;
+        closeList();
+        onChange();
+        renderList();
+      }
+      function renderList() {
+        if (!listRoot) return;
+        listRoot.hidden = listToggle.getAttribute('aria-expanded') !== 'true' || !notes.length;
+        listClear.disabled = !notes.length;
+        listItems.replaceChildren();
+        notes.filter(sendable).forEach((note,index) => {
+          const item = agentEl('div', 'canvas-agent-mark-list-item');
+          const row=agentEl('button','canvas-agent-mark-list-row');
+          row.type='button';
+          row.setAttribute('aria-label','查看标注 '+(index+1));
+          row.addEventListener('click',()=>{
+            if (!active) openMarks();
+            focusNote(note);
+          });
+          const preview=document.createElementNS('http://www.w3.org/2000/svg','svg');
+          preview.setAttribute('viewBox','0 0 40 40');
+          preview.setAttribute('aria-hidden','true');
+          const path=document.createElementNS(preview.namespaceURI,'path');
+          const world = worldGeometry(note).points;
+          const xs = world.map(p => p.x), ys = world.map(p => p.y);
+          const x = Math.min(...xs), y = Math.min(...ys);
+          const w = Math.max(...xs)-x, h = Math.max(...ys)-y;
+          const scale = 30 / Math.max(w, h, .001);
+          const points = world.map(p => ({x:20+(p.x-x-w/2)*scale, y:20+(p.y-y-h/2)*scale}));
+          const lines = canvasAgentMarkTrace(points, note.kind, 6);
+          path.setAttribute('d', note.kind === 'point' ? 'M20 20h.01' : lines.map(line =>
+            line.map((p,i) => (i?'L':'M')+p.x+' '+p.y).join(' ')).join(' '));
+          path.setAttribute('fill','none');
+          path.setAttribute('stroke',note.color);
+          path.setAttribute('stroke-width',note.kind === 'point' ? '6' : '1.5');
+          path.setAttribute('stroke-linecap','round');
+          path.setAttribute('stroke-linejoin','round');
+          preview.append(path);
+          const badge=agentEl('span','canvas-agent-mark-list-badge',String(index+1));
+          const text=agentEl('span','canvas-agent-mark-list-text',note.field.value.trim() || String(index+1));
+          row.append(preview,badge,text);
+          item.append(row, markDeleteButton(note));
+          listItems.append(item);
+        });
+      }
+      function mountList(root,toggle,items,clear){listRoot=root;listToggle=toggle;listItems=items;listClear=clear;clear.addEventListener('click',clearMarks);renderList();}
+      function toggleList(){if(!listRoot||!notes.length)return;const open=listRoot.hidden;listRoot.hidden=!open;listToggle.setAttribute('aria-expanded',String(open));}
+      function closeList(){if(!listRoot)return;listRoot.hidden=true;listToggle.setAttribute('aria-expanded','false');}
+      function openMarks() {
+        clearNodeSelection();
+        active = true;
+        layer.hidden = false;
+        hideCanvasCursorIndicator();
+        wrap.classList.add('canvas-agent-marking');
+        lifecycle.observe(stage, {childList:true});
+        closeList();
+        position();
+        onChange();
+        layer.focus({preventScroll:true});
+      }
+      new ResizeObserver(position).observe(wrap);
+      return {
+        get active() { return active; },
+        get count() { return notes.filter(sendable).length; },
+        get version() { return version; },
+        get drawing() { return Boolean(gesture); },
+        open: openMarks,
+        close() {
+          if (!active) return;
+          active = false;
+          layer.hidden = true;
+          closeList();
+          lifecycle.disconnect();
+          wrap.classList.remove('canvas-agent-marking');
+          hideCursorHint();
+          // Leaving drawing mode preserves notes; they can still be reviewed and cleared from the composer.
+          cancelGesture();
+          finishNote();
+          onChange();
+        },
+        clearMarks, hideCursorHint, cancelGesture, position, finishNote, focusNote,
+        mountList,toggleList,closeList,
+        focusCanvas: () => layer.focus({preventScroll:true}),
+        discardDraft() {
+          if (!activeNote) return false;
+          remove(activeNote);
+          return true;
+        },
+        noteForField: field => notes.find(note => note.field === field),
+        snapshot: () => notes.filter(sendable).map((note,index) => ({number:index+1, kind:note.kind, color:note.color, size:note.size,
+          nodeId:note.nodeId, nodeIds:note.nodeIds,
+          fromNodeId:note.fromNodeId, toNodeId:note.toNodeId, text:note.field.value.trim(), localPoints:note.points,
+          ...worldGeometry(note)})),
+      };
+    }
+
+    function mountCanvasAgent() {
+      const dock = $('#agentComposerDock');
+      const input = $('#canvasAgentInput');
+      if (!dock || !input) return;
+      const add = $('#agentAddNodeBtn');
+      const ref = $('#canvasAgentRef');
+      const markList = $('#canvasAgentMarkList');
+      const markTools = $('#canvasAgentMarkTools');
+      const markClose = $('#canvasAgentMarkClose');
+      const markListCount = $('#canvasAgentMarkListCount');
+      const markListToggle = ref;
+      const markListItems = $('#canvasAgentMarkListItems');
+      const markListClear = $('#canvasAgentMarkListClear');
+      const markCount = $('#canvasAgentMarkCount');
+      const markSendCount = $('#canvasAgentMarkSendCount');
+      const pill = dock.querySelector('.canvas-agent-pill');
+      const reflection = pill.querySelector('.canvas-agent-reflection');
+      const idle = $('#canvasAgentIdle');
+      const suggestion = $('#canvasAgentSuggestion');
+      const attach = $('#canvasAgentAttach');
+      const references = $('#canvasAgentReferences');
+      const selectionHint = idle.querySelector('.canvas-agent-selection-hint');
+      const placeholder = idle.querySelector('.canvas-agent-placeholder');
+      const markHint = $('#canvasAgentMarkHint');
+      const brush = $('#canvasAgentMarkBrush');
+      const brushPalette = $('#canvasAgentBrushPalette');
+      const brushAnchor = brush.parentElement;
+      const markSend = $('#canvasAgentMarkSend');
+      const voiceStart = $('#canvasAgentVoiceStart');
+      const voiceStatus = $('#canvasAgentVoiceStatus');
+      const voiceCancel = $('#canvasAgentVoiceCancel');
+      const voiceDone = $('#canvasAgentVoiceDone');
+      const send = $('#canvasAgentSend');
+      const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+      const DictationAudio = window.AudioContext || window.webkitAudioContext;
+      const dictationPath = '/api/agent/dictation';
+      const voiceSampleRate = 16000, voiceMaxSeconds = 60;
+      const voicePreviewStart = voiceSampleRate * 1.25;
+      const voiceTextState = new WeakMap();
+      const localDictation = DictationAudio && navigator.mediaDevices?.getUserMedia && !isStandaloneFile()
+        ? fetch(dictationPath, {signal:AbortSignal.timeout(4000)})
+          .then(async response => response.ok && (await response.json()).available === true)
+          .catch(() => false)
+        : Promise.resolve(false);
+      let localSpeech = false;
+      // Keep browser dictation available when the platform has no local Mandarin recognizer.
+      Speech?.available?.({langs: ['zh-CN'], processLocally: true})
+        .then(status => { localSpeech = status === 'available'; }).catch(() => {});
+      let heldVoiceTimer, voiceSession, reflectionAnimation, entryReflectionFrame;
+      let spaceForVoice = false;
+      let noteHold, composerHold;
+      let editing = false;
+      let beforeTour;
+      let dismissedReference, renderedReference, hoverLeaveTimer;
+      let submittingMarks = false, markListHoverTimer, markListHoverOpen = false;
+      const canvasVisible = () => !wrap.classList.contains('view-hidden') && dock.checkVisibility({visibilityProperty:true});
+      const themeInk = () => document.documentElement.classList.contains('light') ? '#171717' : '#ffffff';
+      let penColor = '', penWidth = 1;
+      let brushHoverTimer, brushLeaveTimer, brushCloseTimer;
+      let brushOpenedByHover = false;
+      let hoveredInk = -1, hoveredWidth = -1;
+      const brushIsOpen = () => brushPalette.dataset.phase === 'open';
+      const colors = [
+        ['白色','#ffffff'], ['灰色','#9c9c9c'], ['黑色','#171717'], ['珊瑚','#ff958e'],
+        ['杏','#feb16a'], ['奶油黄','#f2dc70'], ['薄荷','#79dd9f'], ['水蓝','#61dce9'],
+        ['天蓝','#80b3fd'], ['丁香紫','#bd99f2'], ['玫瑰','#f693c0'],
+      ];
+      const widths = [['细',.5,3], ['中',1,6], ['粗',2.2,12]];
+      const brushTip = $('#canvasAgentBrushTip');
+      const inkAngle = index => -58 + index * 116 / (colors.length - 1);
+      const pointOnRing = (radius, angle) => {
+        const radians = angle * Math.PI / 180;
+        return [radius * Math.cos(radians), radius * Math.sin(radians)];
+      };
+      const svgBrushPart = (tag, attributes) => {
+        const part = document.createElementNS('http://www.w3.org/2000/svg', tag);
+        for (const [key, value] of Object.entries(attributes)) part.setAttribute(key, value);
+        return part;
+      };
+      const swatches = colors.map(([name, color], index) => {
+        const swatch = agentEl('span', 'canvas-agent-brush-swatch');
+        swatch.style.setProperty('--ink', color);
+        swatch.style.setProperty('--angle', inkAngle(index) + 'deg');
+        swatch.style.setProperty('--stagger', String(Math.abs(index - 5)));
+        swatch.style.setProperty('--stagger', Math.abs(index - 5));
+        const button = agentEl('button', 'canvas-agent-brush-color');
+        button.type = 'button';
+        button.setAttribute('aria-label', name);
+        button.addEventListener('pointerenter', () => previewBrush(index));
+        button.addEventListener('pointerleave', () => previewBrush());
+        button.addEventListener('focus', () => previewBrush(index));
+        button.addEventListener('blur', () => previewBrush());
+        button.addEventListener('click', () => {
+          if (!brushIsOpen()) return;
+          penColor = color;
+          setBrushPalette(false, true);
+        });
+        const chip = agentEl('span', 'canvas-agent-brush-chip');
+        chip.setAttribute('aria-hidden', 'true');
+        swatch.append(button, chip);
+        return button;
+      });
+      const widthArt = svgBrushPart('svg', {viewBox:'-44 0 88 44', 'aria-hidden':'true'});
+      const widthSectors = [];
+      const strokeSizes = widths.map(([name, width, diameter], index) => {
+        const inner = 18, outer = 44, corner = 5;
+        const arc = 164 / 3;
+        const seam = 180 / (Math.PI * 31);
+        const start = 172 - (index + 1) * arc + seam;
+        const end = 172 - index * arc - seam;
+        const at = (radius, angle) => pointOnRing(radius, angle).map(value => value.toFixed(2)).join(' ');
+        const outerCorner = corner * 180 / (Math.PI * outer);
+        const innerCorner = corner * 180 / (Math.PI * inner);
+        const path = [
+          'M ' + at(outer-corner, start), 'Q ' + at(outer,start) + ' ' + at(outer,start+outerCorner),
+          'A 44 44 0 0 1 ' + at(outer,end-outerCorner), 'Q ' + at(outer,end) + ' ' + at(outer-corner,end),
+          'L ' + at(inner+corner,end), 'Q ' + at(inner,end) + ' ' + at(inner,end-innerCorner),
+          'A 18 18 0 0 0 ' + at(inner,start+innerCorner), 'Q ' + at(inner,start) + ' ' + at(inner+corner,start), 'Z',
+        ].join(' ');
+        const [x,y] = pointOnRing(31, (start + end) / 2);
+        const sector = svgBrushPart('path', {d:path, class:'canvas-agent-brush-sector'});
+        widthSectors.push(sector);
+        widthArt.append(sector, svgBrushPart('circle', {cx:x, cy:y, r:diameter / 2, class:'canvas-agent-brush-dot'}));
+        const button = agentEl('button', 'canvas-agent-brush-size');
+        button.type = 'button';
+        button.setAttribute('aria-label', name);
+        button.style.setProperty('--size-x', x + 'px');
+        button.style.setProperty('--size-y', y + 'px');
+        const preview = () => previewBrush(-1, index);
+        const select = () => {
+          if (!brushIsOpen()) return;
+          penWidth = width;
+          refreshBrush();
+        };
+        sector.addEventListener('pointerenter', preview);
+        sector.addEventListener('pointerleave', () => previewBrush());
+        sector.addEventListener('click', select);
+        button.addEventListener('pointerenter', preview);
+        button.addEventListener('pointerleave', () => previewBrush());
+        button.addEventListener('focus', preview);
+        button.addEventListener('blur', () => previewBrush());
+        button.addEventListener('click', select);
+        return button;
+      });
+      $('#canvasAgentBrushColors').append(...swatches.map(button => button.parentElement));
+      $('#canvasAgentBrushSizes').append(widthArt, ...strokeSizes);
+
+      function previewBrush(ink = -1, width = -1) {
+        if (!brushIsOpen()) return;
+        hoveredInk = ink;
+        hoveredWidth = width;
+        refreshBrush();
+      }
+      function refreshBrush() {
+        const ink = penColor || themeInk();
+        brushAnchor.style.setProperty('--mark-ink', hoveredInk < 0 ? ink : colors[hoveredInk][1]);
+        const name = colors.find(([, color]) => color === ink)[0];
+        brush.setAttribute('aria-label', '画笔：' + name);
+        swatches.forEach((button, index) => {
+          const swatch = button.parentElement;
+          const distance = index - hoveredInk;
+          const spread = hoveredInk < 0 ? 0 : Math.sign(distance) * Math.max(0, 6 - Math.abs(distance) * 1.6);
+          swatch.style.setProperty('--fan-offset', spread + 'deg');
+          swatch.style.zIndex = index === hoveredInk ? 20 : index + 1;
+          swatch.toggleAttribute('data-hover', index === hoveredInk);
+          button.setAttribute('aria-pressed', String(colors[index][1] === ink));
+        });
+        strokeSizes.forEach((button, index) => {
+          const selected = widths[index][1] === penWidth;
+          button.setAttribute('aria-pressed', String(selected));
+          widthSectors[index].classList.toggle('is-selected', selected);
+          widthSectors[index].classList.toggle('is-hovered', index === hoveredWidth);
+        });
+        brushTip.hidden = hoveredInk < 0 && hoveredWidth < 0;
+        if (!brushTip.hidden) {
+          const isColor = hoveredInk >= 0;
+          const [x,y] = isColor ? pointOnRing(78, inkAngle(hoveredInk) - 90) : pointOnRing(62, 172 - (hoveredWidth + .5) * 164 / 3);
+          brushTip.textContent = isColor ? colors[hoveredInk][0] : widths[hoveredWidth][0];
+          brushTip.style.setProperty('--tip-x', x + 'px');
+          brushTip.style.setProperty('--tip-y', y + 'px');
+        }
+      }
+      function setBrushPalette(open, refocus = false, fromHover = false) {
+        clearTimeout(brushHoverTimer);
+        clearTimeout(brushLeaveTimer);
+        brushLeaveTimer = undefined;
+        if (open && (!marks.active || submittingMarks || voiceSession)) return;
+        if (open === brushIsOpen()) return;
+        clearTimeout(brushCloseTimer);
+        brushOpenedByHover = open && fromHover;
+        hoveredInk = hoveredWidth = -1;
+        brushPalette.dataset.phase = open ? 'open' : 'closing';
+        brushPalette.inert = !open;
+        brush.setAttribute('aria-expanded', String(open));
+        refreshBrush();
+        if (open) {
+          brushPalette.hidden = false;
+          marks.hideCursorHint();
+          closeNodePalette();
+        } else {
+          const hide = () => { brushPalette.hidden = true; delete brushPalette.dataset.phase; };
+          if (matchMedia('(prefers-reduced-motion: reduce)').matches) hide();
+          else brushCloseTimer = setTimeout(hide, 165);
+        }
+        if (refocus) brush.focus({preventScroll:true});
+      }
+      let draftEpoch = navigationEpoch;
+      const marks = mountCanvasAgentMarks({
+        available: canvasVisible,
+        drawingAllowed: () => !voiceSession && !submittingMarks && !brushIsOpen(),
+        getBrush: () => ({color:penColor || themeInk(), multiplier:penWidth}),
+        onChange: () => renderComposer(),
+        onVoice: (note, cancel = false) => {
+          if (voiceSession?.note === note) {
+            if (cancel) cancelVoiceCapture(true);
+            else finishVoice();
+            return;
+          }
+          if (voiceSession || cancel) return;
+          marks.focusNote(note);
+          startVoice('note-button', {note, from:note.field.selectionStart, to:note.field.selectionEnd});
+        },
+        onRemove: note => {
+          if (voiceSession?.note === note) endVoice(voiceSession, {abort:true, restoreFocus:false});
+        },
+      });
+      marks.mountList(markList,markListToggle,markListItems,markListClear);
+      const openMarkListOnHover = event => {
+        if (event.pointerType !== 'mouse' || !marks.count) return;
+        clearTimeout(markListHoverTimer);
+        markList.hidden = false;
+        markListToggle.setAttribute('aria-expanded','true');
+      };
+      const closeMarkListAfterHover = event => {
+        if (event.pointerType && event.pointerType !== 'mouse') return;
+        if (event.relatedTarget && (markList.contains(event.relatedTarget) || ref.contains(event.relatedTarget))) return;
+        clearTimeout(markListHoverTimer);
+        markListHoverTimer = setTimeout(() => {
+          if (!markList.matches(':hover') && !ref.matches(':hover') && !markSend.matches(':hover')) marks.closeList();
+        }, 140);
+      };
+      ref.addEventListener('pointerenter', openMarkListOnHover);
+      ref.addEventListener('pointerleave', closeMarkListAfterHover);
+      markSend.addEventListener('pointerenter', openMarkListOnHover);
+      markSend.addEventListener('pointerleave', closeMarkListAfterHover);
+      markList.addEventListener('pointerenter', event => { if(event.pointerType==='mouse') clearTimeout(markListHoverTimer); });
+      markList.addEventListener('pointerleave', closeMarkListAfterHover);
+      positionCanvasAgentMarks = marks.position;
+      const tour = window.CanvasFlowAgentTour({
+        wrap, dock, buddy:agentEls.orb, motionOff:prefersReducedMotion,
+        playSound: sound => void agentPrefs.play(sound),
+        onPhase(phase) {
+          cancelVoiceCapture();
+          if (phase === 'compose') {
+            input.value = tour.example;
+            editing = true;
+          } else if (!['review','offer'].includes(phase)) {
+            input.value = '';
+            editing = false;
+          }
+          syncDraft();
+          if (phase === 'intro' || phase === 'compose') playReflection(1);
+          if (phase === 'compose') input.focus({preventScroll:true});
+        },
+        onClose(idea, restoreFocus) {
+          canvasCrew.toggle();
+          cancelVoiceCapture();
+          const saved = beforeTour;
+          beforeTour = null;
+          const begin = typeof idea === 'string';
+          input.value = begin && idea ? [saved?.draft, idea].filter(Boolean).join('\n') : saved?.draft || '';
+          editing = begin || Boolean(saved?.editing);
+          syncDraft();
+          if (restoreFocus) (editing ? input : idle).focus({preventScroll:true});
+        },
+      });
+      const allowTourVoice = () => tour.active && tour.acceptsInput;
+      dock.addEventListener('keydown', event => { if (tour.active) event.stopPropagation(); });
+
+      function playReflection(strength) {
+        reflectionAnimation?.cancel();
+        if (prefersReducedMotion() || !canvasVisible() || voiceSession) return;
+        const frames = Array.from({length:17}, (_, index) => {
+          const time = index / 16;
+          const rise = Math.min(1, time / .24), fall = Math.min(1, (1 - time) / .31);
+          const opacity = strength * (1 - (1 - rise) ** 2) * (1 - (1 - fall) ** 2);
+          const a = Math.cos(Math.PI * (1.5 * time + .12));
+          const b = Math.cos(Math.PI * (1.26 * time + .68));
+          const c = Math.cos(Math.PI * (1.7 * time + 1.15));
+          return {opacity,
+            '--agent-rim-x1': (a * 54).toFixed(1) + 'px', '--agent-rim-y1': (-a * 16).toFixed(1) + 'px',
+            '--agent-rim-x2': (b * 44).toFixed(1) + 'px', '--agent-rim-y2': (b * 18).toFixed(1) + 'px',
+            '--agent-rim-x3': (c * 40).toFixed(1) + 'px', '--agent-rim-y3': (c * 15).toFixed(1) + 'px'};
+        });
+        reflectionAnimation = reflection.animate(frames, {duration:1850});
+      }
+      showCanvasAgentEntryReflection = () => {
+        cancelAnimationFrame(entryReflectionFrame);
+        entryReflectionFrame = requestAnimationFrame(() => playReflection(1));
+      };
+
+      function eligibleContext(node) {
+        return node && stage.contains(node) && node.offsetParent && quickToolbarGroup(node);
+      }
+      function isDismissed(node) {
+        return node === dismissedReference?.node && dismissedReference?.revision === canvasSelectionRevision;
+      }
+      function pickedReference() {
+        const node = singleSelectedNode();
+        return !state.activeGroupId && eligibleContext(node) && !isDismissed(node) ? node : null;
+      }
+      function referenceSource(node) {
+        const {previewMedia, previewData} = nodeImageHandles(node);
+        const cover = node.querySelector('img.output-video-cover, img.output-video-frame')?.getAttribute('src');
+        return previewMedia || previewData || cover || '';
+      }
+      function renderReference() {
+        if (tour.active) {
+          dock.classList.toggle('has-reference', tour.hasReference);
+          dock.classList.remove('has-selection');
+          references.hidden = !tour.hasReference;
+          selectionHint.hidden = true;
+          placeholder.hidden = false;
+          if (renderedReference?.source !== tour.thumbnail) {
+            const chip = agentEl('span', 'canvas-agent-reference');
+            chip.title = '视觉参考 · 荒原';
+            const image = agentEl('img');
+            image.alt = chip.title;
+            image.src = tour.thumbnail;
+            chip.append(image);
+            references.replaceChildren(chip);
+            renderedReference = {source:tour.thumbnail};
+          }
+          return;
+        }
+        const selected = pickedReference();
+        const hovered = canvasAgentHoveredNode;
+        const canPreview = !state.activeGroupId && state.multiSelection.size <= 1 && eligibleContext(hovered) && !isDismissed(hovered);
+        const node = marks.active || marks.count ? null : selected || (canPreview ? hovered : null);
+        const source = node ? referenceSource(node) : '';
+        const label = node ? nodeLabel(node) : '';
+        const pinned = Boolean(node && selected === node);
+        dock.classList.toggle('has-reference', Boolean(node));
+        dock.classList.toggle('has-selection', pinned);
+        references.hidden = !node;
+        selectionHint.hidden = !pinned;
+        placeholder.hidden = pinned;
+        idle.setAttribute('aria-label', agentState.running ? 'Agent 正在处理' : pinned ? selectionHint.textContent : '按住空格说话，按斜杠打字');
+        if (renderedReference && node === renderedReference.node && source === renderedReference.source && pinned === renderedReference.pinned && label === renderedReference.label) return;
+        renderedReference = {node, source, pinned, label};
+        references.replaceChildren();
+        if (!node) return;
+        const fallback = ASSET_TYPE_META[node.dataset.node]?.icon || '▢';
+        const chip = agentEl('span', 'canvas-agent-reference' + (pinned ? '' : ' is-preview'));
+        chip.dataset.nodeId = node.dataset.nodeId;
+        chip.title = label;
+        chip.setAttribute('aria-label', label);
+        if (source) {
+          const image = agentEl('img');
+          image.alt = '';
+          image.src = source;
+          image.addEventListener('error', () => image.replaceWith(document.createTextNode(fallback)), {once:true});
+          chip.append(image);
+        } else {
+          chip.textContent = fallback;
+        }
+        if (pinned) {
+          const remove = agentEl('button', 'canvas-agent-reference-remove', '×');
+          remove.type = 'button';
+          remove.title = '移除引用';
+          remove.setAttribute('aria-label', '移除引用 ' + label);
+          remove.addEventListener('click', () => {
+            dismissedReference = {node, revision:canvasSelectionRevision};
+            updateHoveredNode(null);
+            renderComposer();
+            (editing ? input : idle).focus({preventScroll:true});
+          });
+          chip.append(remove);
+        }
+        references.append(chip);
+      }
+
+      function clearHoverTimer() {
+        clearTimeout(hoverLeaveTimer);
+        hoverLeaveTimer = undefined;
+      }
+      function updateHoveredNode(node) {
+        clearHoverTimer();
+        if (node === canvasAgentHoveredNode) return;
+        canvasAgentHoveredNode?.classList.remove('canvas-agent-hovered');
+        canvasAgentHoveredNode = node;
+        node?.classList.add('canvas-agent-hovered');
+        positionQuickToolbar();
+        renderReference();
+      }
+      wrap.addEventListener('pointermove', event => {
+        if (event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+        const target = event.target;
+        if (tour.active || marks.active || state.drag || event.buttons || !canvasVisible() || state.multiSelection.size > 1
+            || state.activeGroupId || canvasReferencePicker || isDockExpanded()) {
+          updateHoveredNode(null);
+          return;
+        }
+        if (target.closest('#nodeQuickToolbar.is-hover-preview')) return clearHoverTimer();
+        const node = target.closest('.flow-node');
+        if (eligibleContext(node)) updateHoveredNode(node);
+        // Let the pointer cross the short gap between a card and its floating toolbar.
+        else if (canvasAgentHoveredNode && !hoverLeaveTimer) hoverLeaveTimer = setTimeout(() => updateHoveredNode(null), 140);
+      }, {passive:true});
+      wrap.addEventListener('pointerleave', event => {
+        if (event.relatedTarget?.closest?.('.grid-split-popover')) {
+          clearHoverTimer();
+          return;
+        }
+        updateHoveredNode(null);
+      });
+      syncCanvasAgentContext = () => {
+        if (canvasAgentHoveredNode && (!stage.contains(canvasAgentHoveredNode) || state.multiSelection.size > 1 || state.activeGroupId)) updateHoveredNode(null);
+        renderReference();
+      };
+
+      function followVoiceText(element) {
+        const {line} = voiceTextState.get(element) || {};
+        if (!line || element.hidden) return;
+        const overflow = Math.max(0, line.offsetWidth - element.clientWidth + 2);
+        element.classList.toggle('is-overflowing', overflow > 0);
+        line.style.transform = 'translateX(' + -overflow + 'px)';
+      }
+      function renderVoiceText(element, status = '', preview = '') {
+        let view = voiceTextState.get(element);
+        if (!preview) {
+          if (view?.preview || element.textContent !== status) {
+            element.replaceChildren(...(status ? [agentEl('span', 'canvas-agent-voice-hint', status)] : []));
+          }
+          element.classList.remove('has-voice-preview', 'is-overflowing');
+          voiceTextState.delete(element);
+          return;
+        }
+        if (!view) {
+          view = {line:agentEl('span', 'canvas-agent-voice-line'), preview:''};
+          voiceTextState.set(element, view);
+          element.replaceChildren(view.line);
+          element.classList.add('has-voice-preview');
+        }
+        if (view.preview === preview) return;
+        const previous = Array.from(view.preview), next = Array.from(preview);
+        let prefix = 0, suffix = 0;
+        while (prefix < Math.min(previous.length, next.length) && previous[prefix] === next[prefix]) prefix++;
+        while (suffix < Math.min(previous.length, next.length) - prefix
+            && previous.at(-suffix - 1) === next.at(-suffix - 1)) suffix++;
+        let kept = next.slice(0, prefix).join('').length;
+        for (const part of [...view.line.childNodes]) {
+          const length = part.textContent.length;
+          if (!kept) part.remove();
+          else if (kept < length) part.textContent = part.textContent.slice(0, kept);
+          kept = Math.max(0, kept - length);
+        }
+        const changed = next.slice(prefix, next.length - suffix).join('');
+        if (changed) view.line.append(agentEl('span', 'canvas-agent-voice-ink', changed));
+        if (suffix) view.line.append(next.slice(-suffix).join(''));
+        view.preview = preview;
+        followVoiceText(element);
+      }
+      function renderNoteVoice(note, phase, status = '', preview = '') {
+        const recording = Boolean(phase);
+        note.editor.classList.toggle('is-listening', phase === 'listening');
+        note.editor.classList.toggle('is-transcribing', phase === 'transcribing');
+        note.field.readOnly = recording;
+        note.field.classList.toggle('is-recording', recording);
+        note.voiceText.hidden = !recording;
+        renderVoiceText(note.voiceText, status, preview);
+        note.stopVoice.hidden = !recording;
+        note.mic.hidden = Boolean(phase && phase !== 'listening');
+        note.mic.classList.toggle('is-recording', recording);
+        note.mic.setAttribute('aria-label', recording ? '完成语音备注' : '语音备注');
+        note.mic.title = note.mic.getAttribute('aria-label');
+        note.accept.hidden = recording || !note.field.value.trim();
+      }
+      const voiceSurface = session => session.note?.editor || dock;
+
+      function renderComposer() {
+        const phase = voiceSession?.phase;
+        const speaking = Boolean(phase);
+        const noteSpeaking = Boolean(voiceSession?.note);
+        const marking = !tour.active && marks.active;
+        const count = tour.active ? 0 : marks.count;
+        if (speaking || submittingMarks) marks.hideCursorHint();
+        if (!marking || speaking) {
+          if (brushIsOpen()) setBrushPalette(false);
+        }
+        dock.classList.toggle('is-editing', editing && !speaking && !marking);
+        dock.classList.toggle('is-voice-active', speaking && !noteSpeaking);
+        dock.classList.toggle('has-marks', count > 0);
+        dock.classList.toggle('is-listening', phase === 'listening');
+        dock.classList.toggle('is-transcribing', phase === 'transcribing');
+        dock.classList.toggle('is-marking', marking);
+        markList.hidden = !count || markListToggle.getAttribute('aria-expanded') !== 'true';
+        idle.hidden = editing || speaking || marking || count > 0;
+        input.hidden = (speaking && !noteSpeaking) || (!count && (marking || !editing));
+        const tourAcceptsInput = !tour.active || tour.acceptsInput;
+        input.placeholder = count ? '说几句，或者直接发送'
+          : tour.active && ['question','review'].includes(tour.phase) ? '输入结局选项，或按住空格说话' : '';
+        input.readOnly = !tourAcceptsInput;
+        input.tabIndex = tourAcceptsInput ? 0 : -1;
+        voiceStatus.hidden = !speaking || noteSpeaking;
+        markTools.hidden = !marking;
+        markCount.hidden = !count;
+        markSendCount.textContent = count ? String(count) : '';
+        brush.disabled = speaking || submittingMarks;
+        markHint.hidden = !marking || (speaking && !noteSpeaking) || count > 0;
+        const status = phase === 'transcribing' ? '正在转写…'
+          : phase === 'listening' ? '在听…' : phase ? '正在打开麦克风…' : '';
+        const preview = voiceSession?.preview || '';
+        renderVoiceText(voiceStatus, noteSpeaking ? '' : status, noteSpeaking ? '' : preview);
+        if (noteSpeaking) renderNoteVoice(voiceSession.note, phase, status, preview);
+        const hasDraft = Boolean(input.value.trim());
+        suggestion.hidden = tour.active || !editing || speaking || marking || count > 0 || Boolean(input.value);
+        // Keep the mark-mode button available before the first mark; only the list itself depends on count.
+        ref.parentElement.hidden = speaking || marking;
+        ref.disabled = tour.active;
+        ref.setAttribute('aria-pressed', String(marking));
+        markListCount.textContent=String(count);
+        ref.hidden = speaking || marking;
+        if(!count){markList.hidden=true;markListToggle.setAttribute('aria-expanded','false');}
+        markSendCount.hidden=!count;
+        markSendCount.textContent=count?String(count):'';
+        attach.hidden = marking || count > 0;
+        attach.disabled = speaking || tour.active;
+        add.disabled = speaking || submittingMarks || tour.active;
+        voiceStart.hidden = !tourAcceptsInput || !editing || speaking || marking || count > 0;
+        voiceCancel.hidden = !speaking || noteSpeaking;
+        voiceDone.hidden = phase !== 'listening' || noteSpeaking;
+        send.hidden = !tourAcceptsInput || speaking || (!count && (marking || !editing || !hasDraft));
+        send.disabled = submittingMarks || (!tour.active && (agentState.running || agentState.preparingSkill));
+        markSend.hidden = !marking || !count;
+        markSend.disabled = speaking || submittingMarks || send.disabled;
+        const sendLabel = count ? '发送 ' + count + ' 个标注' : '发送标注';
+        markSend.setAttribute('aria-label', sendLabel);
+        markCount.textContent = count ? String(count) : '';
+        renderReference();
+      }
+      function syncDraft() {
+        draftEpoch = navigationEpoch;
+        renderComposer();
+      }
+      function showEditor() {
+        if (voiceSession || marks.active || (tour.active && !tour.acceptsInput)) return;
+        const entering = !editing;
+        if (draftEpoch !== navigationEpoch) input.value = '';
+        editing = true;
+        syncDraft();
+        input.focus({preventScroll: true});
+        if (entering) playReflection(1);
+      }
+      function closeEditor(refocus = false) {
+        editing = false;
+        renderComposer();
+        if (refocus) {
+          idle.focus({preventScroll:true});
+          playReflection(1);
+        }
+      }
+      function canSubmitFromCanvas() {
+        if (agentState.running || agentState.preparingSkill) {
+          canvasAgentNotice('Agent 正在处理上一条指令。');
+          return false;
+        }
+        if (agentState.pendingAsk && agentEls.messages?.querySelector('.agent-ask')) {
+          agentToggle(true);
+          showToast('先回答 Agent 的上一条问题', '？');
+          return false;
+        }
+        return requireCurrentProject();
+      }
+      function submit() {
+        if (tour.active) {
+          if (!voiceSession) tour.submit(input.value);
+          return;
+        }
+        if (marks.active || marks.count) return void submitMarks();
+        if (!input.value.trim() || draftEpoch !== navigationEpoch || !canSubmitFromCanvas()) return;
+        const node = pickedReference();
+        const target = node && {nodeId:node.dataset.nodeId, title:nodeLabel(node).slice(0,120), type:node.dataset.node};
+        const description = target ? '本轮画布引用（标题为素材名称）：' + JSON.stringify(target)
+          + '。请按这个节点 ID 读取或使用素材。' : '';
+        const payload = target ? {canvasReferenceIds:[target.nodeId], anchorNodeId:target.nodeId} : {anchorNodeId:''};
+        const draft = input.value.trim();
+        input.value = '';
+        closeEditor();
+        agentSubmit('', {draft, description, payload});
+      }
+      async function submitMarks() {
+        if (!marks.count || submittingMarks || voiceSession || noteHold || !canSubmitFromCanvas()) return;
+        const markDraft = marks.snapshot();
+        const draft = draftEpoch === navigationEpoch ? input.value.trim() : '';
+        const epoch = navigationEpoch;
+        const context = generationContext();
+        const version = marks.version;
+        submittingMarks = true;
+        renderComposer();
+        try {
+          const turn = await canvasAgentMarkTurn(markDraft, draft);
+          if (epoch !== navigationEpoch || !generationContextActive(context) || version !== marks.version || !marks.count
+              || draft !== input.value.trim() || !canSubmitFromCanvas()) return;
+          marks.close();
+          marks.clearMarks();
+          input.value = '';
+          closeEditor();
+          agentSubmit('', {...turn, draft:turn.userText});
+        } catch (error) {
+          if (epoch === navigationEpoch && marks.count) canvasAgentNotice('圈画发送失败，请重试。');
+        } finally {
+          submittingMarks = false;
+          renderComposer();
+        }
+      }
+      idle.addEventListener('click', showEditor);
+      pill.addEventListener('click', event => {
+        if (event.target === pill) showEditor();
+      });
+      input.addEventListener('input', syncDraft);
+      dock.addEventListener('focusout', event => {
+        // Mouse buttons can blur the editor before click. Keep the dock steady until the pointer leaves.
+        if (dock.contains(event.relatedTarget) || nodePaletteEl?.contains(event.relatedTarget) || dock.matches(':hover')) return;
+        queueMicrotask(() => {
+          if (editing && !tour.active && !marks.active && !voiceSession && !input.value
+              && !dock.contains(document.activeElement) && !nodePaletteEl?.contains(document.activeElement)) closeEditor();
+        });
+      });
+      dock.addEventListener('pointerleave', () => {
+        queueMicrotask(() => {
+          if (editing && !dock.matches(':hover') && !dock.contains(document.activeElement)
+              && !voiceSession && !marks.active && !(tour.active && !tour.acceptsInput)) closeEditor();
+        });
+      });
+      input.addEventListener('keydown', event => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !suggestion.hidden) {
+          event.preventDefault();
+          input.setRangeText(suggestion.firstElementChild.textContent, 0, 0, 'end');
+          syncDraft();
+          return;
+        }
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          if (marks.active) toggleMarks();
+          else closeEditor(true);
+          return;
+        }
+        if (event.key !== 'Enter' || event.shiftKey) return;
+        event.preventDefault();
+        submit();
+      });
+      send.addEventListener('click', submit);
+      markSend.addEventListener('click', submitMarks);
+      attach.addEventListener('click', () => {
+        // Match the reference composer: the paperclip directly opens the picker
+        // for files attached to this turn, without changing Agent panels or drafts.
+        agentEls.attachments?.click();
+      });
+
+      function toggleAddMenu(focus = false) {
+        if (nodePaletteAnchor === add) return closeNodePalette(focus);
+        if (brushIsOpen()) setBrushPalette(false);
+        const bounds = wrap.getBoundingClientRect();
+        openNodePalette(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2, {anchor:add, focus});
+      }
+      add.addEventListener('click', event => toggleAddMenu(!event.detail));
+      $('#agentGuideDismiss').addEventListener('click', () => { $('#agentGuideBubble').hidden = true; });
+      function startTour() {
+        hideHelp();
+        if (tour.active || !canvasVisible() || !requireCurrentProject()) return;
+        if (agentState.running || agentState.preparingSkill) return showToast('请先完成或停止当前助手任务', 'ⓘ');
+        sequenceNodes.pause();
+        cancelVoiceCapture();
+        if (agentState.open) agentToggle(false);
+        canvasCrew.clearSeats();
+        if (isDockExpanded()) setDockExpanded(false);
+        closeCanvasReferencePicker();
+        closeNodeMenu();
+        window.CanvasFlowConnections?.cancelConnection();
+        closePortMenu();
+        closeDockPopover();
+        cancelMarquee();
+        marks.close();
+        updateHoveredNode(null);
+        closeNodePalette();
+        $('#agentGuideBubble').hidden = true;
+        beforeTour = {draft:input.value, editing};
+        input.value = '';
+        editing = false;
+        tour.open();
+      }
+      $('#canvasAgentGuideStart').addEventListener('click', startTour);
+      $('#canvasAgentGuideReplay').addEventListener('click', startTour);
+      function toggleMarks() {
+        if (marks.active) {
+          cancelVoiceCapture();
+          closeNodePalette();
+          marks.close();
+          positionQuickToolbar();
+          (editing ? input : ref).focus({preventScroll:true});
+          return;
+        }
+        if (voiceSession || state.drag || !canSubmitFromCanvas()) return;
+        closeNodePalette();
+        closeCanvasReferencePicker();
+        if (isDockExpanded()) setDockExpanded(false);
+        if (multiAngleSession) closeMultiAngleEditor();
+        if (relightSession) closeRelightEditor();
+        closeNodeMenu();
+        closePortMenu();
+        closeDockPopover();
+        cancelMarquee();
+        updateHoveredNode(null);
+        refreshBrush();
+        marks.open();
+        positionQuickToolbar();
+      }
+      ref.addEventListener('click', event => {
+        event.preventDefault();
+        toggleMarks();
+      });
+      $('#canvasAgentMarkClose').addEventListener('click', toggleMarks);
+      brush.addEventListener('pointerenter', event => {
+        if (event.pointerType === 'mouse' && !brushIsOpen()) {
+          brushHoverTimer = setTimeout(() => setBrushPalette(true, false, true), 60);
+        }
+      });
+      brush.addEventListener('pointerleave', () => clearTimeout(brushHoverTimer));
+      document.addEventListener('pointermove', event => {
+        if (!brushOpenedByHover) return;
+        const rect = brush.getBoundingClientRect();
+        const dx = event.clientX - (rect.left + rect.width / 2);
+        const dy = event.clientY - (rect.top + rect.height / 2);
+        const nearby = (dy <= 22 && Math.hypot(dx,dy) <= 74) || brushAnchor.contains(event.target);
+        if (nearby) {
+          clearTimeout(brushLeaveTimer);
+          brushLeaveTimer = undefined;
+        } else if (brushLeaveTimer === undefined) {
+          brushLeaveTimer = setTimeout(() => setBrushPalette(false), 220);
+        }
+      });
+      brush.addEventListener('click', () => {
+        if (brushOpenedByHover) {
+          brushOpenedByHover = false;
+          setBrushPalette(false);
+        } else setBrushPalette(!brushIsOpen());
+      });
+      brushPalette.addEventListener('keydown', event => {
+        if (!event.key.startsWith('Arrow')) return;
+        const options = brushPalette.contains(document.activeElement) && strokeSizes.includes(document.activeElement) ? strokeSizes : swatches;
+        const step = event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1;
+        const current = options.indexOf(document.activeElement);
+        options[(current + step + options.length) % options.length].focus({preventScroll:true});
+        consumeShortcut(event);
+      });
+      function clearVoiceHold() {
+        clearTimeout(heldVoiceTimer);
+        heldVoiceTimer = undefined;
+      }
+      function voiceContextActive(session) {
+        return session.tourPhase === tour.phase && session.epoch === navigationEpoch && !state.projectLoadPending && !document.hidden
+          && canvasVisible() && generationContextActive(session.context);
+      }
+      function stopLocalCapture(session) {
+        const recording = session.recording;
+        if (!recording) return;
+        for (const track of recording.stream?.getTracks() || []) {
+          track.onended = null;
+          track.stop();
+        }
+        recording.stream = null;
+        if (recording.capture) {
+          recording.capture.onaudioprocess = null;
+          recording.capture.disconnect();
+          recording.source.disconnect();
+          recording.capture = recording.source = null;
+        }
+        if (recording.audioContext) {
+          void recording.audioContext.close().catch(() => {});
+          recording.audioContext = null;
+        }
+      }
+      function endVoice(session, { abort = false, message = '', restoreFocus = true } = {}) {
+        if (voiceSession !== session) return;
+        const active = voiceContextActive(session);
+        const transcript = !abort && active ? session.transcript.trim() : '';
+        voiceSession = null;
+        if (session.note) renderNoteVoice(session.note);
+        clearTimeout(session.timeout);
+        clearTimeout(session.revealTimer);
+        voiceSurface(session).style.removeProperty('--canvas-agent-voice-glow');
+        stopLocalCapture(session);
+        if (session.recording) session.recording.chunks.length = 0;
+        if (abort) {
+          session.request?.abort();
+          try { session.recognition?.abort(); } catch { /* The browser already closed the session. */ }
+        }
+        if (transcript && session.note) {
+          const {field} = session.note;
+          if (field.isConnected && marks.active) {
+            const before = field.value.slice(0, session.from);
+            const after = field.value.slice(session.to);
+            const insertion = (before && !/\s$/.test(before) ? ' ' : '') + transcript;
+            const room = Math.max(0, field.maxLength - before.length - after.length);
+            field.setRangeText(insertion.slice(0, room), session.from, session.to, 'end');
+            field.dispatchEvent(new Event('input', {bubbles:true}));
+            marks.focusNote(session.note);
+          }
+          renderComposer();
+          return;
+        }
+        if (transcript) {
+          const draft = draftEpoch === session.epoch && (!tour.active || input.value.trim() !== tour.example) ? input.value.trimEnd() : '';
+          input.value = [draft, transcript].filter(Boolean).join(' ').slice(0, input.maxLength);
+          if (marks.active) {
+            syncDraft();
+            input.focus({preventScroll:true});
+          } else showEditor();
+          input.setSelectionRange(input.value.length, input.value.length);
+          return;
+        }
+        renderComposer();
+        if (!active) return;
+        if (restoreFocus) {
+          if (session.note?.field.isConnected && marks.active) marks.focusNote(session.note);
+          else if (session.focusedIdle || document.activeElement === document.body) {
+            (marks.active ? brush : editing ? input : idle).focus({preventScroll:true});
+          }
+        }
+        if (message) {
+          if (tour.active) tour.notice(message);
+          else canvasAgentNotice(message);
+        }
+      }
+      function finishVoice() {
+        clearVoiceHold();
+        const session = voiceSession;
+        if (!session || session.phase === 'transcribing') return;
+        if (session.phase === 'opening') {
+          endVoice(session, {abort: true});
+          return;
+        }
+        session.phase = 'transcribing';
+        renderComposer();
+        clearTimeout(session.timeout);
+        session.timeout = setTimeout(() => endVoice(session, {abort: true, message: '语音转写超时，请重试。'}), session.recording ? 22000 : 12000);
+        if (session.recording) {
+          void transcribeLocalVoice(session);
+          return;
+        }
+        try { session.recognition.stop(); }
+        catch { endVoice(session, {abort: true, message: '录音已中断，请重试。'}); }
+      }
+      function revealFinalVoice(session) {
+        if (voiceSession !== session || !voiceContextActive(session) || session.revealTimer) return;
+        const transcript = session.transcript.trim();
+        const newText = transcript && transcript !== session.preview;
+        const sincePreview = performance.now() - (session.lastPreviewAt ?? -Infinity);
+        if (newText) {
+          session.preview = transcript;
+          session.phase = 'transcribing';
+          renderComposer();
+        }
+        const delay = !transcript || prefersReducedMotion() ? 0 : newText ? 530 : Math.max(0, 340 - sincePreview);
+        const complete = () => endVoice(session, {message:'没有听清，按住空格再试一次。'});
+        if (delay) {
+          clearTimeout(session.timeout);
+          session.revealTimer = setTimeout(complete, delay);
+        } else complete();
+      }
+      async function requestLocalVoice(recording, signal, preview = false) {
+        const wave = monoPcmWave(recording.chunks, recording.frames, voiceSampleRate);
+        const headers = {'Content-Type':'audio/wav'};
+        if (preview) headers['X-CanvasFlow-Dictation-Preview'] = '1';
+        const response = await fetch(dictationPath, {method:'POST', headers, body:wave, signal});
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.message || '本机语音转写失败，请重试。');
+        return typeof payload.text === 'string' ? payload.text.trim() : '';
+      }
+      function updateVoicePreview(session, text) {
+        if (session.preview === text) return;
+        session.preview = text;
+        session.lastPreviewAt = performance.now();
+        renderComposer();
+      }
+      function previewLocalVoice(session) {
+        const recording = session.recording;
+        if (recording.previewPending || recording.frames < recording.nextPreview) return;
+        const frames = recording.frames;
+        // Space the snapshots out as the utterance grows. Only one preview may use the recognizer at a time.
+        const seconds = frames / voiceSampleRate;
+        recording.nextPreview = frames + voiceSampleRate * Math.min(6, 1.5 + seconds * .12);
+        const request = session.request = new AbortController();
+        recording.previewPending = requestLocalVoice(recording, request.signal, true).then(text => {
+          if (voiceSession === session && voiceContextActive(session) && text) updateVoicePreview(session, text);
+        }).catch(() => {
+          // A missed preview leaves the normal final transcription available on release.
+        }).finally(() => {
+          recording.previewPending = null;
+        });
+      }
+      async function transcribeLocalVoice(session) {
+        const {recording} = session;
+        stopLocalCapture(session);
+        if (recording.frames < voiceSampleRate / 4) {
+          endVoice(session, {message:'录音太短，请按住空格说几句。'});
+          return;
+        }
+        // Let a preview already using the local recognizer finish before asking it for the full utterance.
+        await recording.previewPending;
+        if (voiceSession !== session || !voiceContextActive(session)) return;
+        const request = session.request = new AbortController();
+        try {
+          const transcript = await requestLocalVoice(recording, request.signal);
+          // Windows can return no final text for a clip it recognized during recording.
+          session.transcript = transcript || session.preview;
+          revealFinalVoice(session);
+        } catch (error) {
+          if (!request.signal.aborted) endVoice(session, {message:error instanceof SyntaxError || error instanceof TypeError
+            ? '无法连接本机语音转写，请重试。' : error.message});
+        }
+      }
+      function canContinueVoice(session, hold) {
+        const released = session.mode === 'hold' ? !spaceForVoice : session.mode === 'note' && noteHold !== hold;
+        if (voiceSession === session && !released && voiceContextActive(session)) return true;
+        endVoice(session, {abort:true, restoreFocus:false});
+        return false;
+      }
+      function listening(session) {
+        clearTimeout(session.timeout);
+        session.timeout = setTimeout(finishVoice, voiceMaxSeconds * 1000);
+        session.phase = 'listening';
+        renderComposer();
+      }
+      async function startLocalVoice(session, hold) {
+        const recording = session.recording = {chunks:[], frames:0, level:0, nextPreview:voicePreviewStart};
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({audio:{channelCount:1, echoCancellation:true, noiseSuppression:true}});
+          if (!canContinueVoice(session, hold)) {
+            stream.getTracks().forEach(track => track.stop());
+            return;
+          }
+          recording.stream = stream;
+          for (const track of stream.getAudioTracks()) track.onended = () => endVoice(session, {abort:true, message:'麦克风已断开，请重试。'});
+          const context = recording.audioContext = new DictationAudio({sampleRate:voiceSampleRate});
+          await context.resume();
+          if (!canContinueVoice(session, hold)) return;
+          if (context.sampleRate !== voiceSampleRate) throw new Error('Unsupported dictation sample rate');
+          const source = recording.source = context.createMediaStreamSource(stream);
+          const capture = recording.capture = context.createScriptProcessor(1024, 1, 1);
+          capture.onaudioprocess = event => {
+            if (voiceSession !== session || session.phase !== 'listening') return;
+            const inputSamples = event.inputBuffer.getChannelData(0);
+            const limit = voiceSampleRate * voiceMaxSeconds;
+            const chunk = inputSamples.slice(0, limit - recording.frames);
+            recording.chunks.push(chunk);
+            recording.frames += chunk.length;
+            let sum = 0;
+            for (const sample of chunk) sum += sample * sample;
+            const level = Math.min(1, 7 * Math.sqrt(sum / Math.max(1, chunk.length)));
+            recording.level = Math.max(level, recording.level * .72);
+            voiceSurface(session).style.setProperty('--canvas-agent-voice-glow', String(.24 + recording.level * .72));
+            if (recording.frames >= limit) finishVoice();
+            else previewLocalVoice(session);
+          };
+          source.connect(capture);
+          // The processor emits silence. Connecting it enables capture without playing the microphone back.
+          capture.connect(context.destination);
+          listening(session);
+        } catch (error) {
+          const message = error.name === 'NotAllowedError' || error.name === 'SecurityError'
+            ? '请允许麦克风访问，再按住空格说话。'
+            : error.name === 'NotFoundError' || error.name === 'NotReadableError'
+              ? '未能使用麦克风，请检查系统输入设备。' : '录音未能启动，请重试。';
+          endVoice(session, {abort:true, message});
+        }
+      }
+      async function startVoice(mode, hold = null) {
+        if (voiceSession || marks.drawing || submittingMarks || !canvasVisible()
+            || (tour.active ? !tour.acceptsInput : agentState.running || agentState.preparingSkill) || !requireCurrentProject()) return;
+        const session = voiceSession = {mode, context:generationContext(), epoch:navigationEpoch, tourPhase:tour.phase,
+          phase:'opening', transcript:'', preview:'', focusedIdle:document.activeElement === idle,
+          note:hold?.note, from:hold?.from, to:hold?.to};
+        closeNodePalette();
+        renderComposer();
+        session.timeout = setTimeout(() => endVoice(session, {abort: true, message: '麦克风未就绪，请检查权限后重试。'}), 15000);
+        const useLocal = await localDictation;
+        if (!canContinueVoice(session, hold)) return;
+        if (useLocal) {
+          void startLocalVoice(session, hold);
+          return;
+        }
+        if (!Speech) {
+          endVoice(session, {message:'语音转写不可用。请检查系统的简体中文语音识别，或按 / 打字。'});
+          return;
+        }
+        let recognition;
+        try { recognition = session.recognition = new Speech(); }
+        catch { endVoice(session, {message:'无法启动语音转写，按 / 可以打字。'}); return; }
+        recognition.lang = 'zh-CN';
+        if (localSpeech) recognition.processLocally = true;
+        recognition.interimResults = true;
+        recognition.continuous = true;
+        recognition.onstart = () => {
+          if (canContinueVoice(session, hold)) listening(session);
+          else { try { recognition.abort(); } catch { /* Already stopped. */ } }
+        };
+        recognition.onsoundstart = () => {
+          if (voiceSession === session) voiceSurface(session).style.setProperty('--canvas-agent-voice-glow', '.88');
+        };
+        recognition.onsoundend = () => {
+          if (voiceSession === session) voiceSurface(session).style.removeProperty('--canvas-agent-voice-glow');
+        };
+        recognition.onresult = event => {
+          if (voiceSession !== session || !voiceContextActive(session)) return;
+          const results = Array.from(event.results);
+          session.transcript = results.filter(result => result.isFinal).map(result => result[0].transcript).join('');
+          if (session.phase === 'listening') updateVoicePreview(session, results.map(result => result[0].transcript).join('').trim());
+        };
+        recognition.onend = () => revealFinalVoice(session);
+        recognition.onerror = ({error}) => {
+          const messages = {
+            'aborted': '', 'not-allowed': '请允许麦克风访问，再按住空格说话。',
+            'service-not-allowed': '当前浏览器的语音服务不可用，按 / 可以打字。',
+            'audio-capture': '未检测到可用的麦克风，请检查系统输入设备。',
+            'network': '语音识别服务连接失败，请检查网络后重试。',
+            'no-speech': '没有听清，按住空格再试一次。'
+          };
+          endVoice(session, {message: messages[error] ?? '语音识别未完成，请重试。'});
+        };
+        try { recognition.start(); }
+        catch { endVoice(session, {abort: true, message: '无法启动麦克风，请检查权限后重试。'}); }
+      }
+      voiceStart.addEventListener('click', () => {
+        clearVoiceHold();
+        startVoice('button');
+      });
+      voiceCancel.addEventListener('click', () => { if (voiceSession) endVoice(voiceSession, {abort: true}); });
+      voiceDone.addEventListener('click', finishVoice);
+      document.addEventListener('pointerdown', event => {
+        clearVoiceHold();
+        if (brushIsOpen() && !brushAnchor.contains(event.target)) {
+          setBrushPalette(false);
+          if (event.isPrimary && event.button === 0 && (stage.contains(event.target) || event.target === wrap || event.target === grid)) {
+            consumeShortcut(event);
+            marks.focusCanvas();
+            return;
+          }
+        }
+        if (tour.active) return;
+        // A canvas drag takes precedence even if the holding threshold was already reached.
+        if ((!spaceForVoice && !noteHold) || voiceSession?.phase === 'transcribing') return;
+        if (!event.isPrimary || event.button !== 0 || !wrap.contains(event.target)
+            || event.target.closest('.canvas-toolbar, .canvas-agent-dock, .canvas-agent-home, .canvas-agent-mark-note, .mini-map, #promptDock, input, textarea, [contenteditable]')) return;
+        cancelVoiceCapture();
+        state.spaceHeld = true;
+        wrap.classList.add('space-pan');
+      }, true);
+      function consumeShortcut(event) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      document.addEventListener('keydown', event => {
+        if ((!tour.active && !canvasVisible()) || event.defaultPrevented || event.isComposing || event.keyCode === 229
+            || event.ctrlKey || event.metaKey || event.altKey) return;
+        if (event.target.closest?.('.agent-drawer') || $('dialog[open], .modal-backdrop.open, #helpBackdrop.open, #shortcutsBackdrop.open')
+            || $$('[aria-modal="true"]').some(modal => modal.checkVisibility({visibilityProperty:true}))) return;
+        if (tour.active) {
+          if (event.key === 'Escape') {
+            consumeShortcut(event);
+            if (voiceSession || composerHold) cancelVoiceCapture(true);
+            else if (!$('.agent-tour dialog[open]')) tour.requestExit();
+          } else if (event.key === '/' && allowTourVoice() && !isTyping()) {
+            consumeShortcut(event);
+            showEditor();
+          } else if (event.code === 'Space' && !event.shiftKey && allowTourVoice()
+              && (composerHold || (!voiceSession && (!isTyping() || event.target === input)))) {
+            consumeShortcut(event);
+            if (event.repeat || composerHold) return;
+            const typed = event.target === input;
+            const button = event.target.closest?.('button:not(:disabled)');
+            const hold = composerHold = {typed, button, from:input.selectionStart, to:input.selectionEnd, started:false};
+            spaceForVoice = true;
+            heldVoiceTimer = setTimeout(() => {
+              heldVoiceTimer = undefined;
+              if (composerHold !== hold || !allowTourVoice()) return;
+              hold.started = true;
+              startVoice('hold');
+            }, 300);
+          }
+          return;
+        }
+        if (event.key === 'Escape' && brushIsOpen()) {
+          consumeShortcut(event);
+          setBrushPalette(false, true);
+          return;
+        }
+        if (event.key === 'Escape' && (voiceSession || noteHold || composerHold || spaceForVoice)) {
+          consumeShortcut(event);
+          cancelVoiceCapture(true);
+          return;
+        }
+        if (event.code === 'KeyN' && !event.shiftKey && !event.repeat && !isTyping() && !add.disabled && !isDockExpanded()) {
+          consumeShortcut(event);
+          toggleAddMenu(true);
+          return;
+        }
+        if (nodePaletteEl) return;
+        if (marks.active && event.key === 'Escape') {
+          consumeShortcut(event);
+          toggleMarks();
+          return;
+        }
+        if (event.code === 'Space' && noteHold) {
+          consumeShortcut(event);
+          return;
+        }
+        if (event.code === 'Space' && event.target === input && !event.shiftKey && !voiceSession) {
+          if (agentState.running || agentState.preparingSkill || submittingMarks) return;
+          consumeShortcut(event);
+          if (event.repeat || composerHold) return;
+          const hold = composerHold = {typed:true, from:input.selectionStart, to:input.selectionEnd, started:false};
+          spaceForVoice = true;
+          heldVoiceTimer = setTimeout(() => {
+            heldVoiceTimer = undefined;
+            if (composerHold !== hold || document.activeElement !== input || !canvasVisible()) return;
+            hold.started = true;
+            startVoice('hold');
+          }, 300);
+          return;
+        }
+        const note = marks.active ? marks.noteForField(event.target) : null;
+        if (event.code === 'Space' && note && !event.shiftKey && !event.repeat && !voiceSession && !submittingMarks) {
+          consumeShortcut(event);
+          const hold = noteHold = {note, from:note.field.selectionStart, to:note.field.selectionEnd, started:false};
+          heldVoiceTimer = setTimeout(() => {
+            heldVoiceTimer = undefined;
+            if (noteHold !== hold || !marks.active || document.activeElement !== note.field || !note.field.isConnected) return;
+            hold.started = true;
+            startVoice('note', hold);
+          }, 300);
+          return;
+        }
+        if (event.code === 'Space' && spaceForVoice) {
+          // Repeated keydown must not reopen voice or put the canvas back in hand mode.
+          if (voiceSession || event.target === idle || event.target === brush) consumeShortcut(event);
+          return;
+        }
+        if (isTyping() || event.repeat) return;
+        if (marks.active && !brushIsOpen()) {
+          if ((event.key === 'Delete' || event.key === 'Backspace') && marks.discardDraft()) {
+            consumeShortcut(event);
+            return;
+          }
+          if (event.key === 'Enter' && !event.shiftKey && !event.target.closest?.('button, a, [role="button"]') && !markSend.hidden) {
+            consumeShortcut(event);
+            void submitMarks();
+            return;
+          }
+        }
+        if (event.key.toLowerCase() === 'a' && !event.shiftKey && !isDockExpanded()) {
+          consumeShortcut(event);
+          toggleMarks();
+          return;
+        }
+        if (event.key === '/') {
+          event.preventDefault();
+          if (marks.active && marks.count && !voiceSession) {
+            marks.finishNote();
+            input.focus({preventScroll:true});
+          } else showEditor();
+          return;
+        }
+        const onVoiceButton = event.target === idle || (marks.active && event.target === brush);
+        if (event.code !== 'Space' || event.shiftKey || voiceSession || agentState.running || agentState.preparingSkill
+            || !state.projectId || state.projectLoadPending || state.drag || marks.drawing || isDockExpanded()
+            || (!onVoiceButton && event.target.closest?.('button, a, [role="button"], video, audio'))) return;
+        spaceForVoice = true;
+        if (onVoiceButton) consumeShortcut(event);
+        const epoch = navigationEpoch;
+        heldVoiceTimer = setTimeout(() => {
+          heldVoiceTimer = undefined;
+          if (!spaceForVoice || state.drag || epoch !== navigationEpoch || isTyping() || !canvasVisible()
+              || document.activeElement?.closest('button:not(#canvasAgentIdle,#canvasAgentMarkBrush), a, [aria-modal="true"]')) return;
+          if (marks.active && !marks.count) return;
+          state.spaceHeld = false;
+          wrap.classList.remove('space-pan');
+          startVoice('hold');
+        }, 300);
+      }, true);
+      document.addEventListener('keyup', event => {
+        if (event.code !== 'Space') return;
+        clearVoiceHold();
+        if (composerHold) {
+          const {typed, button, from, to, started} = composerHold;
+          composerHold = null;
+          spaceForVoice = false;
+          consumeShortcut(event);
+          if (voiceSession?.mode === 'hold') finishVoice();
+          else if (!started && typed && input === document.activeElement && input.value.length - (to - from) < input.maxLength) {
+            input.setRangeText(' ', from, to, 'end');
+            syncDraft();
+          } else if (!started && button?.isConnected && button === document.activeElement) button.click();
+          return;
+        }
+        if (noteHold) {
+          const {note, started, from, to} = noteHold;
+          noteHold = null;
+          consumeShortcut(event);
+          if (voiceSession?.mode === 'note') finishVoice();
+          else if (!started && note.field.isConnected && document.activeElement === note.field
+              && note.field.value.length - (to - from) < note.field.maxLength) {
+            note.field.setRangeText(' ', from, to, 'end');
+            note.field.dispatchEvent(new Event('input', {bubbles:true}));
+          }
+          return;
+        }
+        if (!spaceForVoice) return;
+        spaceForVoice = false;
+        if (event.target === idle || event.target === brush) event.preventDefault();
+        if (voiceSession?.mode === 'hold') finishVoice();
+      }, true);
+      function cancelVoiceCapture(restoreFocus = false) {
+        clearVoiceHold();
+        spaceForVoice = false;
+        noteHold = composerHold = null;
+        if (voiceSession) endVoice(voiceSession, {abort:true, restoreFocus});
+      }
+      resetCanvasAgentComposer = () => {
+        tour.close(false, false);
+        canvasCrew.reset();
+        sequenceNodes.pause();
+        cancelVoiceCapture();
+        cancelAnimationFrame(entryReflectionFrame);
+        reflectionAnimation?.cancel();
+        marks.close();
+        marks.clearMarks();
+        updateHoveredNode(null);
+        dismissedReference = renderedReference = null;
+        closeNodePalette();
+        input.value = '';
+        draftEpoch = navigationEpoch;
+        closeEditor();
+        $('#agentGuideBubble').hidden = true;
+        wrap.querySelector('.canvas-agent-flight')?.remove();
+        $('#agentOrb')?.classList.remove('is-flying');
+      };
+      window.addEventListener('blur', () => {
+        marks.cancelGesture();
+        marks.hideCursorHint();
+        // A permission prompt can take focus during explicit microphone setup.
+        if (['button','note-button'].includes(voiceSession?.mode) && voiceSession.phase === 'opening') return;
+        cancelVoiceCapture();
+      });
+      window.addEventListener('pagehide', () => { tour.close(false, false); cancelVoiceCapture(); });
+      document.addEventListener('visibilitychange', () => { if (document.hidden) cancelVoiceCapture(); });
+      let wasVisible = !wrap.classList.contains('view-hidden');
+      new MutationObserver(() => {
+        const visible = !wrap.classList.contains('view-hidden');
+        if (visible === wasVisible) return;
+        wasVisible = visible;
+        if (!visible) resetCanvasAgentComposer();
+      }).observe(wrap, {attributes:true, attributeFilter:['class']});
+      new ResizeObserver(([entry]) => {
+        followVoiceText(voiceStatus);
+        const height = entry.borderBoxSize?.[0]?.blockSize ?? dock.offsetHeight;
+        if (height) wrap.style.setProperty('--canvas-agent-height', Math.ceil(height) + 'px');
+        if (nodePaletteAnchor === add) positionAnchoredNodePalette();
+        positionDockToNode();
+      }).observe(dock);
+      renderComposer();
+      showCanvasAgentEntryReflection();
+    }
+
     function agentMount() {
       if (!agentEls.drawer || !agentEls.orb) return;
       agentSyncBarLabels();
-      agentSettingsSync();
+      window.addEventListener('canvasflow-agent-mode', () => {
+        agentSyncBarLabels();
+        agentState.quoteView?.refresh(true);
+      });
       agentSetDocked(agentState.docked);
       agentRenderEmpty();
       agentSetRunning(false);
       window.addEventListener('resize', agentSyncFilmDock);
+      window.addEventListener('storage', agentFavoriteStorageChanged);
+      window.addEventListener('canvasflow:community-skills-changed', () => {
+        favoriteCache = undefined;
+        agentState.expandedSkill = '';
+        if (agentState.sheet === 'skill') agentRenderSkillSheet();
+        agentRenderHighlight();
+      });
       if (typeof ResizeObserver !== 'undefined') new ResizeObserver(agentSyncFilmDock).observe(agentEls.drawer);
       agentEls.orb.addEventListener('click', () => agentToggle());
       agentEls.closeBtn?.addEventListener('click', () => agentToggle(false));
       agentEls.send?.addEventListener('click', agentSubmit);
       agentEls.dockBtn?.addEventListener('click', () => agentSetDocked(!agentState.docked));
+      bindAgentDrag();
       agentEls.shareBtn?.addEventListener('click', agentShare);
       // 头部那个「滑块」图标直通设置面板的供应商分区 —— 模型没配好时最需要它
       agentEls.settingsBtn?.addEventListener('click', agentSettingsOpen);
-      agentEls.modalMask?.addEventListener('click', agentSettingsClose);
-      agentEls.modalClose?.addEventListener('click', agentSettingsClose);
-      agentEls.modalDone?.addEventListener('click', agentSettingsClose);
-      agentEls.autoGen?.addEventListener('change', () => agentSetGenMode(agentEls.autoGen.checked ? 'auto' : 'manual'));
-      agentEls.notify?.addEventListener('change', () => agentToggleNotify(agentEls.notify.checked));
-      agentEls.sound?.addEventListener('change', () => {
-        agentState.soundOn = Boolean(agentEls.sound.checked);
-        try { localStorage.setItem('canvasflow-agent-sound', agentState.soundOn ? '1' : '0'); } catch { /* 忽略 */ }
-        agentSettingsSync();
-      });
       // ★ `attach`（不是 `ref`）：＋ 号是「附件」入口，跟 @ 提及菜单共用元素但状态独立 ——
       //   用 `ref` 的话会被 `agentSyncMention()` 的「没有 @ 就收起」逻辑当场关掉（r843 真 bug）。
       agentEls.refBtn?.addEventListener('click', () => agentPopoverOpen('attach'));
@@ -33428,7 +38370,8 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
         //   事件冒泡到这里会把刚打开的浮层立刻关掉（按钮先开 → 这里后关，表现为「菜单点不开」）。
         const inside = path.some(node => node instanceof Element && (
           node.classList.contains('agent-menu') || node.classList.contains('agent-sheet') ||
-          node.classList.contains('agent-pop') || node.classList.contains('agent-bar')));
+          node.classList.contains('agent-pop') || node.classList.contains('agent-bar') ||
+          node.matches('.agent-chip.is-skill,.agent-chip.is-attachment')));
         if (inside) return;
         // 触发键本身要放过：它的 click 处理器自己负责开合，这里不插手
         if (path.includes(agentEls.sessionsBtn) || path.includes(agentEls.shareBtn)) return;
@@ -33443,12 +38386,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       agentEls.sessionsBtn?.addEventListener('click', agentToggleSessions);
       agentEls.sessionsSearch?.addEventListener('input', () => agentRenderSessions());
       agentEls.shareAction?.addEventListener('click', agentShareActionClick);
-      agentEls.stop?.addEventListener('click', () => {
-        agentState.controller?.abort();
-        agentState.controller = null;
-        agentSetRunning(false);
-        agentAppendSystemText('已停止这一轮。', false);
-      });
+      agentEls.stop?.addEventListener('click', agentStopTurn);
       agentEls.input?.addEventListener('keydown', evt => {
         // 提及菜单开着时，Enter 是「选中第一个节点」而不是发送
         if (agentState.menu === 'ref' && (evt.key === 'Enter' || evt.key === 'Tab')) {
@@ -33481,8 +38419,8 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
       // 这里不 stopPropagation，避免把画布的 Escape 语义（取消选中）一并吞掉。
       document.addEventListener('keydown', event => {
         if (event.key !== 'Escape') return;
-        if (agentEls.modal && !agentEls.modal.hidden) { agentSettingsClose(); return; }
         if (!agentState.open) return;
+        if (!$('#agentCrewList').hidden) { canvasCrew.menu(false); $('#agentCrewToggle').focus(); return; }
         // 三段式：先收浮层（菜单/大面板/历史/分享），再收抽屉
         if (agentState.menu || agentState.sheet) { agentClosePopovers(); return; }
         if (agentState.renaming) { agentState.renaming = null; agentRenderSessions(); return; }
@@ -33504,6 +38442,7 @@ const ids=new Set(state.assetFavorites||readAssetFavorites());
     }
 
     agentMount();
+    mountCanvasAgent();
     // ★ 预设提示词（管理员统一管理）：不阻塞启动，但要在用户点预设之前拿到。
     //   管理员 → 覆盖本地正文（供只读展示 / 偏好设置编辑）；
     //   普通/VIP → 本地正文被清空，出图时靠服务端按 presetScene 注入。

@@ -1,8 +1,3 @@
-
-.dt-dock-composer.is-director-composer{width:230px;transition:width .42s cubic-bezier(.22,1,.36,1)}
-.dt-dock-composer.is-director-composer>:not(.dt-previs-entry){display:none!important}
-.dt-director-dock .dt-previs-entry{display:none;width:100%;height:34px;border-radius:20px;gap:10px;padding:0 9px;font:12px sans-serif;grid-template-columns:auto 1fr auto;white-space:nowrap}
-.dt-dock-composer.is-director-composer .dt-previs-entry{display:grid}
 .director-modal .pv-header[hidden],.director-modal .pv-timeline[hidden],.director-modal .pv-camera-preview[hidden]{display:none!important}
 .director-shell.dt-animation-workspace.dt-previs-workspace{grid-template-columns:minmax(0,1fr)!important;grid-template-rows:minmax(0,1fr) 104px;background:#242930}
 .dt-previs-workspace>.director-viewport-wrap{grid-column:1;grid-row:1}
@@ -27,8 +22,8 @@
 .pv-project-menu summary{max-width:230px;border-color:#ffffff2a;padding:0 11px;height:34px}
 .pv-project-menu [data-pv-title]{max-width:165px;overflow:hidden;text-overflow:ellipsis}
 .pv-project-menu summary b{font-size:21px}
-.pv-history{display:flex;background:#23272edb;border-radius:7px;overflow:hidden}
-.pv-history button{background:none}
+.pv-history{display:flex;gap:inherit}
+.pv-history button{min-width:32px}
 .pv-modes{position:absolute;left:50%;top:12px;transform:translateX(-50%);display:flex;gap:3px;padding:6px;border-radius:27px;background:#23272eea;box-shadow:0 4px 16px #0002}
 .pv-modes button{height:32px;border-radius:21px;padding:0 14px;background:none}
 .pv-modes button[aria-pressed=true]{background:#f3f7fc;color:#232a33;box-shadow:0 1px 5px #0002}
@@ -70,12 +65,16 @@
 .pv-shot-track[hidden]{display:none}
 .pv-shot{width:100%;height:24px;display:flex;align-items:center;justify-content:space-between;gap:12px;background:#edf4fb;border:1px solid #fff;border-radius:3px;color:#20252b;padding:0 5px;font:10px sans-serif;cursor:pointer}
 .pv-shot [data-pv-shot-name]{text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.pv-shot-track .pv-shot{position:absolute;top:0;overflow:hidden;white-space:nowrap}
+.pv-shot-track .pv-shot[aria-pressed="true"]{border-color:#22cbed}
+.pv-trim-handle{position:absolute;top:1px;height:22px;width:6px;padding:0;border:0;background:transparent;cursor:ew-resize;touch-action:none;z-index:1}
+.pv-trim-handle[data-pv-trim="end"]{transform:translateX(-100%)}
+.pv-trim-handle:is(:hover,:focus-visible){background:#22cbed;border-radius:2px}
 .pv-playhead{position:absolute;top:0;bottom:0;width:1px;background:#22cbed;pointer-events:none}
 .pv-playhead>span{position:absolute;top:0;left:0;border-radius:5px 5px 5px 0;background:#22cbed;color:#12323b;font:10px ui-monospace,monospace;padding:1px 5px;white-space:nowrap}
 .is-previs.pv-timeline-hidden .dt-previs-workspace{grid-template-rows:minmax(0,1fr)}
 .is-previs.pv-timeline-hidden .pv-timeline{display:none}
 .is-previs.pv-timeline-hidden .director-sidebar{bottom:16px}
-.is-previs.pv-film .dt-role-label-layer{display:none!important}
 .pv-duration-layer{position:absolute;inset:0;z-index:150;background:#080b1070;display:grid;place-items:center;backdrop-filter:blur(5px)}
 .pv-duration-dialog{width:320px;max-width:calc(100% - 40px);background:#252b34;border:1px solid #ffffff25;border-radius:12px;padding:18px;color:#edf3f8;font:13px sans-serif;box-shadow:0 20px 60px #0007}
 .pv-duration-dialog header,.pv-duration-dialog footer{display:flex;align-items:center;justify-content:space-between;gap:10px}
@@ -245,15 +244,23 @@
 .dt-previs-workspace>.pv-monitors{grid-column:1;grid-row:1}
 .pv-monitors{background:#101114;color:#edf1f6;padding:58px 12px 12px;min-width:0;min-height:0;overflow:auto;font:12px sans-serif;z-index:49;box-sizing:border-box}
 .pv-monitors[hidden]{display:none!important}
+.pv-monitors{position:relative;overflow:hidden}
+.pv-monitor-scroll{height:100%;overflow:auto;scrollbar-width:thin}
+.pv-monitor-resize{position:absolute;top:0;bottom:0;right:0;width:8px;cursor:col-resize;touch-action:none}
+.pv-monitor-resize:hover,.pv-monitor-resize:focus-visible{box-shadow:inset -2px 0 #22c7e5}
 .pv-monitors h3{display:flex;align-items:center;gap:6px;margin:4px 0 15px;font:13px sans-serif}
 .pv-monitors h3 svg{width:14px;height:14px}
 .pv-monitor-card{display:block;width:100%;padding:0;border:0;background:none;text-align:left;color:#a9abb0;cursor:pointer;margin:0 0 12px;font:11px sans-serif}
 .pv-monitor-card canvas{display:block;width:100%;height:auto;aspect-ratio:16/9;border-radius:6px;overflow:hidden;border:1px solid #ffffff15;box-sizing:border-box;background:#30353e;margin-bottom:5px}
-.pv-monitor-card:hover canvas,.pv-monitor-card:focus-visible canvas{border-color:#22c7e5}
+.pv-monitor-card:hover canvas,.pv-monitor-card:focus-visible canvas,.pv-monitor-card[aria-pressed=true] canvas{border-color:#22c7e5}
 .pv-monitor-card:focus-visible{outline:none}
 .pv-monitor-camera{position:relative}
-.pv-monitor-camera .pv-monitor-play{position:absolute;right:7px;top:7px;width:25px;height:25px;background:#161d28b0;border:0;border-radius:5px;color:#fff;cursor:pointer;display:grid;place-items:center;opacity:0}
-.pv-monitor-camera:hover .pv-monitor-play,.pv-monitor-camera:focus-within .pv-monitor-play{opacity:1}
+.pv-monitor-actions{position:absolute;right:6px;top:6px;display:flex;gap:3px;opacity:0;pointer-events:none}
+.pv-monitor-actions button{width:26px;height:26px;padding:0;background:#161d28dc;border:0;border-radius:5px;color:#fff;cursor:pointer;display:grid;place-items:center}
+.pv-monitor-actions button:hover,.pv-monitor-actions button[aria-pressed=true]{background:#196174}
+.pv-monitor-actions button[hidden]{display:none}
+.pv-monitor-camera:hover .pv-monitor-actions,.pv-monitor-camera:focus-within .pv-monitor-actions{opacity:1;pointer-events:auto}
+@media(hover:none){.pv-monitor-actions{opacity:1;pointer-events:auto}}
 .pv-project-navigation{display:flex;align-items:center;background:#23272eea;border-radius:10px;overflow:visible}
 .pv-project-navigation summary{background:none;border:0;padding-right:4px}
 .pv-project-navigation [data-pv-monitors]{width:28px;flex-shrink:0;background:none;padding:0}
@@ -274,6 +281,9 @@
 .pv-object-menu button:hover,.pv-object-menu button:focus-visible{background:#3c444f;outline:none}
 .pv-object-menu button:disabled{opacity:.35;cursor:default}
 .pv-object-menu .is-danger{color:#ff8585}
+.pv-scene-context button{display:flex;align-items:center;gap:9px}
+.pv-scene-context button svg{width:15px;height:15px;flex:none}
+html.light .dt-unified .pv-scene-context .is-danger{color:#a52c2c}
 .pv-asset-library-layer{position:absolute;inset:0;background:#05070bae;backdrop-filter:blur(5px);z-index:240;display:grid;grid-template-rows:minmax(0,1fr);place-items:center}
 .pv-asset-library{width:min(840px,calc(100% - 48px));height:min(760px,calc(100dvh - 64px));min-height:0;display:flex;flex-direction:column;background:#24282e;color:#e4e9f0;border:1px solid #4c545e;border-radius:17px;padding:16px;box-shadow:0 24px 80px #0009;box-sizing:border-box;font:13px sans-serif}
 .pv-asset-library header{display:flex;align-items:center;gap:12px;margin-bottom:15px;flex-shrink:0}
@@ -349,3 +359,341 @@
 /* Keep the quote visible under the existing scene composer. */
 .is-previs .dt-dock-composer:not(.is-expanded){display:grid;grid-template-columns:1fr auto;height:auto;min-height:46px}
 .is-previs .dt-dock-composer>.surface-billing{grid-row:4!important}
+
+/* Director editing and shot playback share one viewport and one command form. */
+.director-modal.dt-unified .director-shell.dt-animation-workspace {
+  grid-template-rows:auto minmax(0,1fr) auto;
+  --dt-scene-width:clamp(180px,21vw,280px);
+  --dt-inspector-width:clamp(185px,21vw,280px);
+  grid-template-columns:var(--dt-scene-width) minmax(0,1fr) var(--dt-inspector-width);
+}
+.director-modal.dt-unified .director-shell.sb-left-collapsed { --dt-scene-width:46px }
+.director-modal.dt-unified.pv-assets-open .director-shell { --dt-inspector-width:var(--pv-assets-width,240px) }
+.director-modal.dt-unified.pv-monitors-open .director-shell.dt-animation-workspace { --dt-scene-width:min(var(--pv-monitor-width,240px),48vw) }
+.dt-unified .director-shell>.director-sidebar, .dt-unified .director-shell>.director-viewport-wrap { grid-row:2 }
+.dt-unified .director-shell>.director-timeline, .dt-unified .director-shell>.pv-timeline { grid-column:1/-1; grid-row:3 }
+.dt-unified .director-shell>.pv-timeline { height:104px }
+.dt-unified .director-shell>.pv-monitors { grid-column:1;grid-row:2;padding:12px }
+.dt-unified .director-shell>.pv-assets { grid-column:3;grid-row:2;padding:8px 12px;min-height:0 }
+.dt-unified.pv-monitors-open .director-sidebar-left, .dt-unified.pv-assets-open .director-sidebar-right { visibility:hidden }
+.dt-unified .director-shell>.pv-header {
+  position:relative;inset:auto;grid-column:1/-1;grid-row:1;min-height:44px;height:auto;padding:5px 10px;
+  align-items:center;background:var(--panel,#212121);color:var(--text,#ededed);border-bottom:1px solid var(--border,#ffffff18);pointer-events:auto;
+}
+.dt-unified .pv-header .dt-mode-dock { display:flex!important;position:static;transform:none;margin-inline:auto }
+@media(min-width:1001px) {
+  .director-modal.dt-unified .director-shell.dt-animation-workspace {--dt-scene-width:281px;--dt-inspector-width:281px}
+  .director-modal.dt-unified .director-shell.dt-animation-workspace.sb-left-collapsed {--dt-scene-width:48px}
+  .dt-unified .director-shell.sb-left-collapsed .director-sidebar-left {width:var(--dt-scene-width)}
+  .director-modal.dt-unified.pv-assets-open .director-shell.dt-animation-workspace {--dt-inspector-width:var(--pv-assets-width,240px)}
+  .director-modal.dt-unified.pv-monitors-open .director-shell.dt-animation-workspace {--dt-scene-width:min(var(--pv-monitor-width,240px),48vw)}
+  .dt-unified .director-shell>:is(.director-viewport-wrap,.director-sidebar,.pv-monitors,.pv-assets) {grid-row:1/3}
+  .dt-unified .director-shell>.director-sidebar-left {padding-bottom:40px}
+  .dt-unified .director-shell>.pv-monitors {padding-top:52px;padding-bottom:40px}
+  .dt-unified .director-shell>.pv-assets {padding-top:48px}
+  .director-modal.dt-unified .director-shell>.pv-header {
+    grid-row:1/3;display:grid;grid-template-columns:var(--dt-scene-width) minmax(0,1fr) var(--dt-inspector-width);
+    padding:0;gap:0;background:transparent;border:0;pointer-events:none
+  }
+  .dt-unified .pv-header .pv-header-left {
+    position:relative;align-self:stretch;align-items:flex-end;justify-content:flex-end;
+    box-sizing:border-box;padding:0 8px 4px;gap:3px;pointer-events:none
+  }
+  .dt-unified .pv-header-left .pv-project-navigation {display:contents}
+  .dt-unified .pv-header-left :is(button,summary,.pv-menu) {pointer-events:auto}
+  .dt-unified .pv-header-left .pv-project-menu {position:absolute;top:6px;left:42px}
+  .dt-unified .pv-header-left .pv-project-menu>summary {height:40px;background:transparent;border:0;padding:0 4px;font-size:14px;gap:4px}
+  .dt-unified .pv-header-left .pv-project-menu>summary b {display:none}
+  .dt-unified .pv-header-left .pv-aspect-menu>.pv-menu {top:auto;bottom:calc(100% + 6px)}
+  .dt-unified .pv-header-left .pv-history {align-self:flex-end}
+  .dt-unified .director-shell .dt-sb-head-title {display:none}
+  .dt-unified .dt-sb-rail {width:48px;padding:8px;box-sizing:border-box;gap:8px}
+  .dt-unified .dt-sb-rail button {width:32px;height:32px}
+  .dt-unified .dt-sb-page-title {min-height:48px;font-size:14px}
+  .dt-unified .dt-tree-search {margin:0 12px 8px;height:32px;border-radius:8px}
+  .dt-unified .pv-header .pv-header-right {
+    grid-column:3;justify-self:end;align-self:start;height:48px;box-sizing:border-box;padding:0 8px 0 0;gap:3px
+  }
+  .dt-unified .pv-header .pv-header-right>[data-pv-back] {display:none}
+  .dt-unified .director-sidebar-right .director-panel-title {
+    position:sticky;top:0;z-index:2;display:flex;align-items:center;box-sizing:border-box;
+    height:48px;margin:0;padding:0 12px;font-size:15px;font-weight:500;
+    background:var(--panel,#212121);border-bottom:1px solid var(--border,#ffffff18)
+  }
+  .dt-unified .pv-header .dt-mode-dock {grid-column:2;justify-self:center;align-self:start;margin:8px 0 0}
+  .dt-unified .pv-header .director-mode-toggle {box-sizing:border-box;width:170px;height:36px;border:0;border-radius:12px;padding:2px;gap:2px}
+  .dt-unified .pv-header .director-mode-toggle button {height:32px;border-radius:10px;font-size:13px}
+  .dt-unified .director-shell.sb-left-collapsed .pv-header-left {justify-self:start;width:48px}
+  .dt-unified .director-shell.sb-left-collapsed .pv-header-left>:not(.pv-project-navigation),
+  .dt-unified .director-shell.sb-left-collapsed .pv-project-navigation>[data-pv-monitors] {display:none}
+  .dt-unified .director-shell.sb-left-collapsed .pv-project-menu {top:auto;bottom:4px;left:4px}
+  .dt-unified .director-shell.sb-left-collapsed .pv-project-menu>summary {box-sizing:border-box;width:40px;justify-content:center}
+  .dt-unified .director-shell.sb-left-collapsed .pv-project-menu>summary b {display:inline}
+  .dt-unified .director-shell.sb-left-collapsed .pv-project-menu>summary span {display:none}
+  .dt-unified .director-shell.sb-left-collapsed .pv-project-menu>.pv-menu {top:auto;bottom:calc(100% + 6px)}
+  .dt-unified .director-shell.sb-left-collapsed .dt-sb-body {overflow:hidden}
+}
+.dt-unified .pv-header .director-mode-toggle button { color:#aaa;background:transparent }
+.dt-unified .pv-header .director-mode-toggle button.is-active { color:#fff;background:#414141 }
+.dt-unified .dt-axis-compass, .dt-unified .dt-sb-head [data-dt-close] { display:block!important }
+.dt-unified .dt-dock-tools { display:flex!important }
+.dt-unified .dt-tree-row {position:relative;min-height:32px;height:auto;padding:6px 8px;gap:3px}
+.dt-unified .dt-tree-name {flex:1}
+.dt-unified .dt-tree-row > .dt-tree-flag {position:absolute;right:5px;z-index:1}
+.dt-unified .dt-tree-row > [data-dt-lock] {right:28px}
+.dt-unified .dt-tree-row > [data-dt-visible] {right:51px}
+.dt-unified .dt-tree-row:is(:hover,:focus-within) .dt-tree-row-main {padding-right:65px}
+.dt-unified .dt-tree-row:focus-within > .dt-tree-flag {opacity:1}
+.dt-unified .dt-dock-transform:not([hidden]) { display:flex!important }
+.dt-unified .dt-compare-split.is-on { display:block!important }
+.dt-composition-shade:not([hidden]) {
+  position:absolute;inset:0;z-index:6;pointer-events:none;background:rgb(0 0 0 / 20%);
+  backdrop-filter:blur(12px);
+  mask-image:linear-gradient(#000 0 0),linear-gradient(#000 0 0);
+  mask-repeat:no-repeat;mask-composite:exclude;
+}
+.dt-unified .dt-composition-frame {border-radius:12px;outline:1px solid rgb(255 255 255 / 18%);outline-offset:-1px}
+.dt-unified .dt-composition-toggle {width:32px;height:32px}
+.dt-unified .dt-composition-toggle:not([aria-pressed=true]) {border:0;background:transparent;color:rgb(255 255 255 / 65%)}
+.dt-unified .dt-composition-toggle:hover {background:rgb(0 0 0 / 25%);color:white}
+
+.dt-unified .director-shell.sb-left-collapsed .dt-sb-panel { opacity:0;pointer-events:none }
+.dt-unified .dt-director-dock { bottom:12px }
+.dt-unified .dt-dock-composer:not(.is-expanded)>[data-dock-attach] { display:grid }
+.dt-unified .dt-dock-composer { min-width:0 }
+.dt-unified .pv-camera-preview { bottom:68px;max-width:32% }
+.dt-unified .director-shell:has(.dt-cam-preview) .pv-camera-preview { display:none }
+@media(max-width:800px){
+  .director-modal.dt-unified .director-shell.dt-animation-workspace { --dt-scene-width:150px;--dt-inspector-width:165px }
+  .dt-unified .pv-header .pv-history,.dt-unified .pv-header .pv-aspect-menu { display:none }
+  .dt-unified .dt-dock-tools { gap:0 }
+  .dt-unified .dt-dock-tools button { width:25px }
+}
+.dt-unified .pv-header [data-pv-tree], .dt-unified .pv-header [data-pv-inspector] { display:none }
+@media(max-width:790px){
+  .director-modal.dt-unified .director-shell.dt-animation-workspace { grid-template-columns:minmax(0,1fr) }
+  .dt-unified .director-shell>.director-viewport-wrap { grid-column:1 }
+  .dt-unified .director-shell>.director-sidebar { display:none }
+  .dt-unified .pv-header [data-pv-tree], .dt-unified .pv-header [data-pv-inspector] { display:grid }
+  .dt-unified.pv-tree-open .director-shell>.director-sidebar-left,
+  .dt-unified.pv-inspector-open .director-shell>.director-sidebar-right,
+  .dt-unified .director-shell>.pv-assets,.dt-unified .director-shell>.pv-monitors {
+    position:relative;inset:auto;grid-column:1;grid-row:2;min-width:0;width:min(270px,78vw);justify-self:start;z-index:52;box-shadow:0 6px 20px #0004;
+  }
+  .dt-unified.pv-tree-open .director-shell>.director-sidebar-left { display:flex }
+  .dt-unified.pv-inspector-open .director-shell>.director-sidebar-right { display:block;justify-self:end }
+  .dt-unified .director-shell>.pv-assets { justify-self:end }
+  .dt-unified .pv-header { flex-wrap:wrap }
+  .dt-unified .pv-header .pv-header-right { margin-left:auto }
+}
+@media(max-width:480px){
+  .dt-unified .dt-director-dock { flex-wrap:wrap;justify-content:center;width:calc(100% - 16px);gap:4px }
+}
+.dt-scene-groups{display:flex;flex-wrap:wrap;gap:4px;padding:6px 4px;color:inherit}
+.dt-scene-groups button{font:inherit;font-size:12px;line-height:1.4;color:inherit;border:1px solid color-mix(in srgb,currentColor 24%,transparent);border-radius:5px;padding:3px 7px;background:transparent;cursor:pointer}
+.dt-scene-groups button:hover,.dt-scene-groups button[aria-pressed=true]{background:color-mix(in srgb,currentColor 14%,transparent)}
+.dt-scene-groups button:disabled{opacity:.45;cursor:default}
+
+.dt-unified .dt-director-dock{width:max-content;max-width:calc(100% - 16px);flex-wrap:nowrap;align-items:flex-end;gap:8px}
+.dt-unified .dt-dock-tools{width:128px;max-width:35vw;height:48px;border-radius:999px;box-sizing:border-box;display:flex;justify-content:space-between;align-items:center;padding:7px;gap:0}
+.dt-unified .dt-dock-tools>button{width:32px;height:32px;border-radius:8px}
+.dt-unified .dt-dock-tools>[data-dock-collapse]{display:none}
+.dt-unified .composer-open .dt-dock-tools{width:48px;justify-content:center;padding:0}
+.dt-unified .composer-open .dt-dock-tools>button{display:none}
+.dt-unified .composer-open .dt-dock-tools>[data-dock-collapse]{display:grid;width:100%;height:100%;border-radius:50%}
+.dt-unified .dt-dock-composer:is(.is-expanded,:not(.is-expanded)){display:grid;position:relative;grid-template:32px / 32px minmax(0,1fr) 32px;align-items:center;gap:0;box-sizing:border-box;width:224px;max-width:calc(100vw - 152px);height:48px;min-height:48px;padding:7px;border-radius:24px;transition:width .2s ease-out}
+.dt-unified .dt-dock-composer.is-expanded{width:480px;max-width:calc(100vw - 80px)}
+.dt-unified .dt-dock-composer:is(.is-expanded,:not(.is-expanded))>[data-dock-attach]{grid-area:1/1;display:grid;justify-self:start;width:32px;height:32px;margin:0;border-radius:50%}
+.dt-unified .dt-dock-composer:is(.is-expanded,:not(.is-expanded))>.pv-prompt-editor{grid-area:1/2;align-self:center;min-width:0;padding:0}
+.dt-unified .dt-dock-composer:is(.is-expanded,:not(.is-expanded))>[data-dock-send]{grid-area:1/3;display:grid;justify-self:end;width:32px;height:32px;margin:0;border-radius:50%}
+.dt-unified .dt-dock-composer .pv-prompt-editor textarea{min-height:24px;max-height:192px;font-size:14px;line-height:24px;color:inherit}
+.dt-unified .dt-dock-composer:not(.is-expanded) .pv-prompt-editor textarea{white-space:nowrap;text-overflow:ellipsis;text-indent:0}
+.dt-unified .dt-dock-composer .pv-prompt-editor textarea::placeholder{color:#a0a0a0;font-size:12px;opacity:1}
+.dt-unified .dt-dock-composer:not(.is-expanded) .pv-selection-token,.dt-unified .dt-dock-composer:not(.is-expanded)>.dt-dock-reference{display:none}
+.dt-unified .dt-dock-composer.has-reference:not(.is-expanded)>.dt-dock-reference:not([hidden]){position:static;z-index:1;grid-area:1/2;justify-self:start;display:block;width:28px;height:28px;padding:0;background:none}
+.dt-unified .dt-dock-composer.has-reference:not(.is-expanded)>.dt-dock-reference img{width:28px;height:28px;border-radius:6px}
+.dt-unified .dt-dock-composer.has-reference:not(.is-expanded)>.dt-dock-reference :is(span,button){display:none}
+.dt-unified .dt-dock-composer.has-reference:not(.is-expanded)>.pv-prompt-editor{margin-left:32px}
+.dt-unified .dt-dock-composer.is-expanded.is-multiline{height:auto;grid-template:auto minmax(24px,auto) 32px / 1fr 32px;row-gap:3px}
+.dt-unified .dt-dock-composer.is-multiline>.dt-dock-reference{grid-area:1/1/2/3}
+.dt-unified .dt-dock-composer.is-multiline>.pv-prompt-editor{grid-area:2/1/3/3}
+.dt-unified .dt-dock-composer.is-multiline>[data-dock-attach]{grid-area:3/1}
+.dt-unified .dt-dock-composer.is-multiline>[data-dock-send]{grid-area:3/2}
+.dt-unified .dt-dock-composer.is-generating>[data-dock-send]>svg{display:none}
+.dt-unified .dt-dock-composer.is-generating>[data-dock-send]::after{content:'';width:12px;height:12px;background:currentColor;border-radius:3px}
+.dt-unified .dt-dock-composer>.surface-billing{position:absolute;right:0;bottom:calc(100% + 5px);z-index:1}
+.dt-unified .dt-dock-composer:not(.is-expanded)>.surface-billing,.dt-unified .dt-dock-composer:not(.has-draft)>.surface-billing{display:none}
+.dt-unified .dt-dock-composer [hidden],.dt-unified .pv-project-model select[hidden]{display:none!important}
+.dt-unified .pv-project-model{display:grid;gap:3px;padding:6px 8px}
+.dt-unified .pv-project-model>span{font-size:11px;color:var(--dt-secondary)}
+.dt-unified .pv-project-model .pv-choice-trigger{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.dt-unified .dt-role-label.is-cam {color:white;background:rgba(0,0,0,.72);font-weight:600;padding:2px 6px;border-radius:4px}
+
+/* The transcript shares the composer's width and opens upward inside the viewport. */
+.dt-unified .dt-dock-composer:has(>.dt-agent-history:not([hidden])) {
+  --dt-history-height:36px;
+  border-top-left-radius:0;border-top-right-radius:0;
+}
+.dt-unified .dt-dock-composer:has([data-dock-ai-history][aria-expanded=true]) {
+  --dt-history-height:max(36px,calc(min(384px,60vh) - 100%));
+}
+.dt-unified .dt-dock-composer>.dt-agent-history {
+  left:-1px;right:-1px;bottom:100%;transform:none;width:auto;height:var(--dt-history-height);
+  max-height:none;border-radius:24px 24px 0 0;border-bottom:0;
+  background:#242424;color:var(--dt-ink,#eee);backdrop-filter:none;
+}
+.dt-unified .dt-dock-composer:has(>.dt-agent-history:not([hidden]))>.surface-billing {bottom:calc(100% + var(--dt-history-height) + 5px)}
+.dt-unified .dt-agent-history header {min-height:36px;flex:none;padding:0 12px;border:0;gap:8px}
+.dt-unified .dt-agent-history [data-dock-ai-history] {
+  display:flex;justify-content:space-between;align-items:center;flex:1;min-width:0;height:36px;
+  padding:0 4px;background:transparent;border:0;color:var(--dt-secondary,#aaa);font:inherit;text-align:left;cursor:pointer;
+}
+.dt-unified .dt-agent-history [data-dock-ai-history] svg {width:14px;height:14px}
+.dt-unified .dt-agent-history [aria-expanded=true] svg {transform:rotate(90deg)}
+.dt-unified .dt-dock-composer .dt-agent-history .dt-dock-status:not([hidden]) {
+  display:flex;position:static;max-width:64%;width:auto;margin:0;padding:0;gap:5px;
+  border:0;background:transparent;box-shadow:none;font-size:12px;color:var(--dt-secondary,#aaa);
+}
+.dt-unified .dt-agent-history .dt-dock-status span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.dt-unified .dt-agent-messages {display:flex;flex-direction:column;gap:24px;min-height:0;padding:12px 16px 24px;overflow-y:auto}
+.dt-unified .dt-agent-message {margin:0;font-family:inherit;font-size:14px;line-height:1.55}
+.dt-unified .dt-agent-message.is-user {align-self:flex-end;max-width:85%}
+.dt-unified .dt-agent-history .dt-agent-message.is-user p {border-radius:16px;background:var(--dt-field,#343434);color:inherit;padding:8px 12px}
+.dt-unified .dt-agent-history .dt-agent-message.is-assistant p {background:transparent;color:inherit;padding:0}
+.dt-unified .dt-agent-event {display:flex;align-items:center;gap:6px;color:var(--dt-secondary,#aaa);margin-bottom:16px}
+.dt-unified .dt-agent-event svg {width:16px;height:16px;flex:none}
+.dt-unified .dt-dock-transform [data-dock-orbit]{width:max-content;min-height:28px;display:flex;gap:3px;padding:0 5px;border-radius:5px}
+.dt-unified .dt-range-unit { color:inherit;margin-left:-4px;font-size:11px }
+
+/* Editor chrome follows the workspace preference. Rendered views and their overlays
+   retain the scene's colors, including letterboxing, axis handles and camera guides. */
+.director-modal,.blender-backdrop {color-scheme:dark}
+html.light :is(.director-modal,.blender-backdrop) {
+  color-scheme:light;
+  --dt-ink:var(--text);
+  --dt-secondary:#56514d;
+  --dt-soft:var(--panel2);
+  --dt-field:#efeeed;
+  --dt-edge:#d7d4d2;
+  --dt-hover:#e7e5e4;
+  --dt-selected:#dcecf1;
+  --dt-accent:#145c70;
+  --dt-focus:#176b99;
+}
+html.light .director-modal {
+  color:var(--dt-ink);
+  & :is(.director-shell,.director-sidebar,.pv-header,.pv-assets,.pv-monitors,.pv-project-navigation,
+        .dt-sb-rail,.dt-dock-tools,.dt-dock-composer,.dt-dock-transform,.director-mode-toggle,
+        .dt-cam-preview,.pv-camera-preview,.dt-agent-history,.dt-dock-status,.director-toast,
+        .pv-menu,.pv-choice-popover,.pv-object-menu,.pv-attachment-menu,.pv-export-card,.pv-share-card,
+        .pv-duration-dialog,.pv-asset-library,.pv-asset-edit,.pv-row-actions,.dtl-menu,.dt-crowd-dialog,.dt-cam-preview-fullscreen header,
+        .director-task-card,.dt-history-dialog,.dt-pano-ai-dialog,.director-mention-list,.dtl-transform-tools) {
+    background:var(--panel);color:var(--dt-ink);border-color:var(--dt-edge);
+  }
+  & :is(.dt-dock-tools,.dt-dock-composer,.dt-dock-transform,.pv-menu,.pv-choice-popover,.pv-object-menu,
+        .pv-attachment-menu,.pv-export-card,.dtl-menu,.director-mention-list,.dt-agent-history) {
+    box-shadow:0 5px 20px #1c191725;
+  }
+  & :is(.dt-sb-head,.dt-sb-rail,.director-sidebar header,.dt-insp-block,.dt-section-title,.pv-assets header,
+        .pv-export-row,.dt-history-dialog footer,.dt-agent-history header,.dt-agent-history footer) {border-color:var(--dt-edge)}
+  & :is(.director-panel-title,.dt-sb-head-title,.dt-sb-page-title,.dt-obj-header-main strong,.dt-section-title,
+        .dt-obj-header-side strong,.dt-tree-row-main,.dt-sb-item,.dt-axis-header,.dt-switch-line,.dt-switch-list label,
+        .dt-paxis-gtitle,.pv-share-card h3,.pv-export-row b,.dtl-path-heading,.dtl-path-heading>span) {color:var(--dt-ink)}
+  & :is(.dt-tree-group h3,.dt-tree-icon,.dt-tree-flag,.dt-tree-empty,.dt-obj-header-side,.dt-obj-header-main small,
+        .dt-paxis-label,.dt-paxis-side-label,.dt-pano-empty,.dt-inline-label,.dt-axis-handle,.dt-rig-note,
+        .dt-agent-message small,.dt-agent-empty,.dtl-note,.dtl-hint,.dt-frame-number,.dt-track-empty,
+        .dtl-camera-icon,.dtl-channel-value,.dtl-axis-label,.dtl-muted,.dtl-path-slider,.dtl-path-vector,
+        .dtl-anchor-type,.pv-asset-empty,.pv-transform-field>label,.pv-whitebox-dimensions>label,
+        .pv-export-row>span,.pv-choice-chevron,.pv-library-card small,.pv-library-empty,.pv-model-no-preview,
+        .pv-share-status,[data-share-description],.dt-history-meta,.dt-history-empty,.dt-pano-ai-empty) {color:var(--dt-secondary)}
+  & :is(.director-sidebar,.dt-dock-tools,.dt-dock-transform,.dt-director-dock,.pv-header,.pv-timeline,.pv-assets,
+        .pv-export-card,.pv-asset-library,.pv-duration-dialog,.pv-camera-preview,.pv-share-card,.dtl-menu,
+        .dt-history-dialog,.dt-pano-ai-dialog,.director-timeline,.dt-agent-history) :is(button,summary) {color:var(--dt-ink)}
+  & :is(.pv-header button,.pv-header summary,.dt-select,.dt-mini-btn,.dt-btn,.dt-card,
+        .dt-preset-grid button,.dt-tabs,.dt-tree-search,.dt-axis-input,.dt-text,.dt-range-value,.dt-count,.dt-reset-view,
+        .dt-inline-label input,.dt-mode-dock .director-mode-toggle,.dtl-create-path,.dtl-anchor-type button,
+        .pv-axes>label,.pv-state,.pv-transport button,.pv-transport .pv-choice-trigger,.pv-asset-tree,
+        .pv-add-assets,.pv-selection-token,.pv-composer-tools .pv-choice-trigger,.pv-export-card nav,
+        .pv-export-card footer button,.pv-duration-dialog button,.pv-library-actions button,.pv-personal-actions button,
+        .pv-asset-edit button,.pv-share-card button,.pv-share-card [data-share-link],.dt-agent-message p,
+        .pv-library-art,.dt-history-tabs,.dt-history-card,.dt-pano-ai-upload,.dtl-path-vector label) {
+    color:var(--dt-ink);background:var(--dt-field);border-color:var(--dt-edge)
+  }
+  & :is(.pv-header .director-mode-toggle button,.pv-header .pv-menu button,.dt-tabs button,
+        .pv-choice-popover button,.pv-object-menu button,.pv-attachment-menu button,.dt-sb-rail button,
+        .pv-project-navigation summary,.pv-selection-token button,.dtl-menu button,.pv-asset-item button,
+        .dt-sb-item,.dt-tree-row-main,.pv-library-card,.pv-asset-library header button) {background:transparent;color:var(--dt-ink)}
+  & :is(.dt-tree-search input,.dt-axis-input input,.dt-dock-composer textarea,.dt-dock-composer input,
+        .pv-axes input,.pv-camera-preview header,.dt-cam-preview-head,.dt-cam-preview-head b,
+        .pv-camera-preview .pv-choice-trigger,.pv-axes [data-pv-axis-handle]) {background:transparent;color:var(--dt-ink)}
+  & :is(.dt-dock-composer,.pv-asset-library,.dt-tree-search) ::placeholder {color:var(--dt-secondary)}
+  &.dt-unified .dt-dock-composer .pv-prompt-editor textarea::placeholder {color:#737373}
+  & :is(select,option) {color-scheme:light;color:var(--dt-ink);background-color:var(--dt-field)}
+  & :is(.pv-duration-dialog input,.pv-asset-library input,.pv-asset-edit textarea,.pv-asset-rename,.dtl-channel-input,
+        .director-timeline-toolbar input:not([type=range]),.dtl-path-slider input[type=number],.dtl-path-vector input) {
+    background:var(--dt-field);color:var(--dt-ink);border-color:var(--dt-edge)
+  }
+  & :is(.dt-sb-rail button,.dt-tree-row,.dt-card,.dt-dock-tools button,.dt-dock-transform button,
+        .pv-header .director-mode-toggle button,.dt-tabs button,.pv-asset-item,.pv-choice-popover button,
+        .pv-export-card nav button,.pv-asset-library header button,.dt-history-tabs button,.dtl-anchor-type button)
+      :is(svg) {color:inherit}
+  & :is(.director-mode-toggle button.is-active,.dt-sb-rail button.is-active,.dt-tree-row.is-selected,
+        .dt-tabs button.is-active,.dt-card.is-active,.dt-preset-grid button.is-active,.dt-history-tabs button.active,
+        .pv-choice-popover [aria-selected=true],.pv-asset-item[aria-selected=true],.pv-asset-item[aria-selected=true] button,
+        .pv-export-card nav [aria-pressed=true],.pv-asset-library [aria-selected=true],.dtl-anchor-type button.is-active,
+        .dt-dock-tools [aria-pressed=true],.dt-dock-transform .is-active,.pv-selection-token) {
+    background:var(--dt-selected);color:var(--dt-accent);border-color:#8cb4c0;
+  }
+  & :is(.pv-asset-item[aria-selected=true] [data-pv-object],.pv-choice-popover [aria-selected=true]>span:last-child) {color:var(--dt-accent)}
+  & :is(.dt-sb-item,.dt-card) svg {color:inherit}
+  & :is(.dt-agent-message.is-user p,.dt-agent-checks) {color:var(--dt-ink);background:var(--dt-selected)}
+  & :is(.dt-dock-composer [data-dock-send],.pv-export-card footer [data-pv-generate],.pv-duration-dialog [data-duration-save],
+        .pv-share-card [data-share-copy],.dt-dock-composer:not(.is-expanded)>[data-dock-send],.dt-history-footer [data-dt-history-confirm]) {
+    background:var(--dt-accent);color:#fff
+  }
+  & :is(.dt-dock-composer [data-dock-send]:disabled,.pv-state:disabled,.dt-pano-ai-dialog [data-ai-submit]:disabled) {
+    background:var(--dt-field);color:var(--dt-secondary);opacity:1
+  }
+  & :is(.pv-annotation-toolbar,.pv-annotation-style,.pv-annotation-tools,.dt-history-filters select,.dt-zoom-group) {color:var(--dt-ink);background:var(--dt-field)}
+  & :is(.pv-share-card [data-share-options],.pv-export-row select,.dt-sb-head,.dt-history-footer,.dt-pano-ai-dialog footer) {background:var(--panel);color:var(--dt-ink)}
+  & :is(.director-timeline,.director-timeline-toolbar,.pv-timeline,.dt-track-labels,.dt-ruler-label,
+        .director-timeline-body,.dt-track-scroll,.pv-timeline-scroll,.dtl-object-row .dt-track,.dtl-ruler-viewport) {
+    background:var(--dt-soft);color:var(--dt-ink);border-color:var(--dt-edge)
+  }
+  & :is(.dt-ruler,.pv-ruler) {background-color:var(--dt-field);border-color:var(--dt-edge)}
+  & .dt-ruler {background-image:repeating-linear-gradient(90deg,#86807b 0 1px,transparent 1px var(--dtl-tick,14px))}
+  & :is(.dt-ruler span,.pv-ticks,.dt-track-label,.dtl-settings label,.dtl-hint) {color:var(--dt-secondary)}
+  & :is(.dt-track-row,.dt-track-label,.pv-shot) {border-color:var(--dt-edge)}
+  & :is(.dtl-axis-row,.dtl-property-row,.dt-track:nth-child(2n)) {background-color:var(--dt-field)}
+  & .dt-track-label.is-selected {color:var(--dt-accent);background:var(--dt-selected)}
+  & :is(.dtl-transport,.dtl-actions,.dtl-settings) {background:var(--dt-soft);border-color:var(--dt-edge)}
+  & .dt-cam-preview {box-shadow:0 6px 12px var(--panel)}
+  & .dt-cam-preview-fullscreen header button {color:var(--dt-ink);background:var(--dt-field)}
+  & .dt-dock-composer .dt-dock-status button {background:var(--dt-field)!important;color:var(--dt-ink)!important}
+  & .dt-dock-composer .pv-composer-tools .pv-choice-trigger {border-color:var(--dt-edge)!important}
+  & .pv-duration-dialog p {color:var(--dt-secondary)}
+  & :is(.dtl-span,.dt-clip) {background:#d7dde0;border-color:#91a0a7;color:#21313b}
+  & :is(.dtl-span.is-active,.dt-clip-camera,.pv-shot[aria-pressed=true]) {background:#b4d0da;border-color:#668e9c;color:#173b4a}
+  & :is(.dt-playhead,.dtl-header-playhead), & :is(.dt-playhead,.dtl-header-playhead)::before {background:#284e61}
+  & :is(.dt-track-scroll,.pv-asset-library-grid) {scrollbar-color:#9e9b99 var(--dt-soft)}
+  & :is(.dtl-track-state,.dtl-property-name,.dtl-path-button,.dtl-key-toggle) {color:var(--dt-secondary)!important}
+  & .dtl-key-toggle.is-active {color:var(--dt-accent)!important}
+  & :is(.pv-header,.director-sidebar,.director-timeline,.pv-timeline,.dt-director-dock,.pv-menu,.pv-asset-library,
+        .pv-choice-popover,.pv-object-menu,.pv-assets,.dtl-menu,.dt-history-dialog) :is(button,summary):hover:not(:disabled),
+  & .dt-tree-row:hover {background-color:var(--dt-hover);color:var(--dt-ink)}
+  /* The scene prompt uses the composer's outer focus border. */
+  & :is(button,summary,input,select,textarea,[tabindex]):focus-visible:not(:where([data-dock-prompt])) {outline:2px solid var(--dt-focus);outline-offset:1px}
+  & :is(.dt-axis-input,.pv-axes>label,.dt-dock-composer):focus-within {border-color:var(--dt-focus)}
+}
+html.light .blender-backdrop {
+  color:var(--dt-ink);
+  & .blender-panel {background:var(--panel);border-color:var(--dt-edge)}
+  & :is(header,fieldset,.blender-job) {border-color:var(--dt-edge)}
+  & :is(p,label,legend,details>summary) {color:var(--dt-secondary)}
+  & :is(input,select,textarea,button,a,.blender-job) {background:var(--dt-field);color:var(--dt-ink);border-color:var(--dt-edge)}
+  & :is(button,a):hover {background:var(--dt-hover)}
+  & .blender-primary {color:white;background:var(--dt-accent)}
+  & .blender-job>header span {color:var(--dt-accent)}
+  & .blender-error {color:#a52c31!important}
+  & :focus-visible {outline:2px solid var(--dt-focus);outline-offset:1px}
+}

@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><title>CanvasFlow 浏览器助手</title>
+<link rel="stylesheet" href="popup.css">
+<main>
+  <h1>CanvasFlow 浏览器助手</h1>
+  <p id="status" role="status">正在检查连接…</p>
+  <form id="pair" hidden>
+    <label for="code">连接码</label>
+    <input id="code" autocomplete="off" placeholder="粘贴 CanvasFlow 连接码" required>
+    <button>连接</button>
+  </form>
+  <button type="button" id="bind" hidden>将当前标签页交给 CanvasFlow</button>
+  <button type="button" id="repair" hidden>使用新连接码</button>
+</main>
+<script src="popup.js"></script>
+</html>

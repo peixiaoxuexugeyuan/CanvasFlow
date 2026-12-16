@@ -50,9 +50,9 @@
         const time = item.start.toFixed(2) + '–' + item.end.toFixed(2) + ' 秒';
         const title = group.title + ' ' + (i + 1);
         const col = i % 3, row = Math.floor(i / 3) * 2;
-        if (item.imageUrl) place('image', title + ' · 画面', {previewMedia:item.imageUrl, previewName:title}, col, row);
+        if (item.imageUrl) place('image', title + ' · 画面', {previewMedia:item.imageUrl, previewName:title, filmGuideClosed:true}, col, row);
         if (item.videoUrl) place('model', title + ' · 片段', {videoUrl:item.videoUrl, trimStart:item.start, trimEnd:item.end,
-          generated:true, jobStatus:'completed'}, col, row);
+          generated:true, jobStatus:'completed', filmGuideClosed:true}, col, row);
         const hasMedia = Boolean(item.imageUrl || item.videoUrl || group.audioUrl);
         place('prompt', title, {copy:time + '\n' + item.text}, col, row + Number(hasMedia));
       });
@@ -92,10 +92,21 @@
       button.type = 'button'; button.textContent = label; button.dataset.dimension = key;
       find('.cf-shot-dimensions').append(button);
     }
-    function refresh() {
+    let pendingDisconnect = false;
+    function refresh(checkDisconnect = false) {
       const prefs = read(node);
       const run = prefs.breakdownRequest;
-      source = host.source(node);
+      const nextSource = host.source(node);
+      // Restoring another tab's saved result clears and reattaches edges synchronously.
+      // Only invalidate the running task if its source is still missing after that update.
+      if (!nextSource && sourceKey && (running || retained) && !checkDisconnect) {
+        if (!pendingDisconnect) {
+          pendingDisconnect = true;
+          queueMicrotask(() => { pendingDisconnect = false; refresh(true); });
+        }
+        return;
+      }
+      source = nextSource;
       const key = source ? JSON.stringify([source.id, source.url, source.trim]) : '';
       if (sourceKey !== key) {
         sourceKey = key; retained = null;
@@ -139,7 +150,7 @@
       try {
         const response = await host.models();
         if (version !== modelVersion) return;
-        catalog = response?.models?.videoUnderstanding || [];
+        catalog = response?.models?.shotBreakdown || response?.models?.videoUnderstanding || [];
         modelsLoaded = true;
         modelError = '';
       } catch {

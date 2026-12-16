@@ -10,7 +10,30 @@ function create(project,spec,uid,camera=[0,1.6,10]){const p=params(spec.rows,spe
  const members=layout(p,camera).map((t,i)=>({id:uid('char'),kind:'character',name:nextName(),bodyType:'sam',rigVersion:2,parentId:group.id,visible:true,locked:false,color:COLORS[(n+i)%COLORS.length],transform:t,poseName:'站立',poseControls:standControls()}));return{group,members};}
 function descendants(project,id){const ids=new Set([id]);let changed=true;while(changed){changed=false;for(const o of project.objects)if(o.parentId&&ids.has(o.parentId)&&!ids.has(o.id)){ids.add(o.id);changed=true;}}return ids;}
 function inherited(project,id,property){const seen=new Set();let o=project.objects.find(x=>x.id===id);while(o&&!seen.has(o.id)){seen.add(o.id);if(property==='visible'?o.visible===false:o.locked===true)return property==='visible'?false:true;o=project.objects.find(x=>x.id===o.parentId);}return property==='visible'?true:false;}
+function dissolvedGroups(project,removedIds) {
+ return (project.sceneGroups||[]).filter(group=>group.memberIds.filter(id=>!removedIds.has(id)).length<2);
+}
+function pruneSceneGroups(project) {
+ if (!Array.isArray(project.sceneGroups)) return;
+ const valid = new Set(project.objects.filter(o => ['character','geometry','camera','empty'].includes(o.kind)).map(o => o.id));
+ const original = new Set(project.sceneGroups.map(g=>g?.id));
+ project.sceneGroups = project.sceneGroups.flatMap(group => {
+  if (!group?.id || !Array.isArray(group.memberIds)) return [];
+  const memberIds = [...new Set(group.memberIds.filter(id => valid.has(id)))];
+  return memberIds.length >= 2 ? [{...group, memberIds}] : [];
+ });
+ if (project.objectAnimationTracks) {
+  const remaining=new Set(project.sceneGroups.map(g=>g.id));
+  project.objectAnimationTracks=project.objectAnimationTracks.filter(t=>!original.has(t.objectId)||remaining.has(t.objectId));
+  for (const t of project.objectAnimationTracks) {
+   if (remaining.has(t.objectId) && t.memberOffsets) {
+    for (const id of Object.keys(t.memberOffsets)) if (!valid.has(id)) delete t.memberOffsets[id];
+   }
+  }
+ }
+}
 function migrate(project,scales){
+ pruneSceneGroups(project);
  project.characterTracks||=[];project.objectAnimationTracks||=[];
  for(const old of [...project.objects]){
   if(old.kind==='character'&&old.crowd==='3x3'){
@@ -25,5 +48,5 @@ function migrate(project,scales){
  for(const o of project.objects)if(o.kind==='character'&&o.rigVersion!==2){const factor=o.local?1:(scales[o.bodyType]||1);o.transform.scale=o.transform.scale.map(v=>v*factor);const track=project.objectAnimationTracks.find(t=>t.objectId===o.id);for(const ch of ['scale.x','scale.y','scale.z'])for(const k of track?.channels?.[ch]||[])k.value*=factor;for(const k of track?.keys||[])if(k.scale)k.scale=k.scale.map(v=>v*factor);o.rigVersion=2;}
  return project;
 }
-return{COLORS,params,layout,letter,create,descendants,inherited,migrate};
+return{COLORS,params,layout,letter,create,descendants,inherited,dissolvedGroups,pruneSceneGroups,migrate};
 });

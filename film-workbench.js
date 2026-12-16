@@ -6,6 +6,7 @@
   let external = '', externalJob = '', selectedClip = null,layoutTimer,denyPending;
   let externalAttachments=[], externalState={},externalActivity;
   let materialTimer,materialSyncing=false,lastMaterialWarning='';
+  let queuedSequence;
   async function syncMaterialsQuietly(){
     if(materialSyncing||panel?.hidden||document.hidden||visibleProject!==editorProject||!editorProject)return;
     const run=epoch;materialSyncing=true;
@@ -51,6 +52,7 @@
     const wasOpen = !panel.hidden;
     showCanvas(false);
     editorOrigin = editorProject = visibleProject = '';
+    queuedSequence = null;
     selectedClip = null;
     externalAttachments=[];externalState={};externalActivity?.remove();externalActivity=null;
     panel.hidden = true;
@@ -128,7 +130,10 @@
         showCanvas(false);
         status.hidden = false;
         status.textContent = '编辑器切换了成片，请点击 ↻ 返回当前画布关联的成片，再继续使用剪辑助手。';
-      } else if (visibleProject === editorProject) status.hidden = true;
+      } else if (visibleProject === editorProject) {
+        status.hidden = true;
+        showQueuedSequence();
+      }
     });
     const footer = el('footer', '', 'film-workbench-credit');
     footer.append(el('span', 'OpenFilm · 本地剪辑'), el('span', '自动保存 · 拖动左边缘调整宽度'));
@@ -206,6 +211,103 @@
       if (error.payload?.error === 'film_version_choice' && error.payload.versions?.length > 1) chooseVersion(error.payload.versions);
     }
   }
+  function showQueuedSequence() {
+    if (!queuedSequence || !window.CanvasFlowFilm.agentReady()) return;
+    const sequence = queuedSequence;
+    queuedSequence = null;
+    if (!sequence.isCurrent()) return deps.toast('序列已变化，请重新打开编辑', 'ⓘ');
+    for (const dialog of panel.querySelectorAll('.film-materials')) dialog.remove();
+    void importSequence(sequence);
+  }
+
+  async function importSequence(sequence) {
+    const run = epoch;
+    const scope = {...context};
+    const {api, toast} = deps;
+    const dialog = el('section', '', 'film-materials film-sequence-import');
+    dialog.role = 'dialog';
+    dialog.setAttribute('aria-label', '从序列加入时间轴');
+    const head = el('header');
+    const dismiss = button('×', '关闭序列素材', () => dialog.remove());
+    head.append(el('strong', sequence.title), dismiss);
+    const list = el('ol', '', 'film-sequence-clips');
+    const note = el('p', '正在查找序列素材…');
+    note.role = 'status';
+    const kinds = {image:'图片', video:'视频', audio:'音频'};
+    const active = () => run === epoch && dialog.isConnected && window.CanvasFlowFilm.agentReady();
+    const request = (path, body) => api(path, {headers:scope.headers, throwOnError:true,
+      ...(body && {method:'POST', body:JSON.stringify({...scopeBody(scope), ...body})})});
+    const filmAction = args => request('/api/film/action', {args});
+    let clips;
+    const submit = button('加入时间轴', '加入时间轴', async () => {
+      if (!active() || !sequence.isCurrent()) {
+        note.textContent = '序列已变化，请关闭后重新打开。';
+        submit.disabled = true;
+        return;
+      }
+      submit.disabled = dismiss.disabled = true;
+      note.textContent = '正在加入当前画布的成片时间轴…';
+      try {
+        await request('/api/film/import', {materialIds:[...new Set(clips.map(clip => clip.materialId))]});
+        if (!active()) return;
+        const {links} = await filmAction({action:'material_links'});
+        if (!active()) return;
+        if (!sequence.isCurrent()) throw Error('序列已变化，请关闭后重新打开。');
+        const items = clips.map(({id, kind, trim, materialId}) => ({id, kind, trim, path:links?.[materialId]?.path}));
+        if (items.some(item => !item.path)) throw Error('部分素材尚未导入，请重试。');
+        const {changed} = await filmAction({action:'sequence_append', sequenceId:sequence.id, clips:items});
+        if (!active()) return;
+        dialog.remove();
+        toast(changed ? '已将 ' + changed + ' 个片段加入时间轴' : '这些片段已在时间轴上', '✓');
+      } catch (error) {
+        if (active()) note.textContent = error.message || '暂时无法加入时间轴，请重试。';
+      } finally {
+        dismiss.disabled = false;
+        submit.disabled = !sequence.isCurrent();
+      }
+    });
+    submit.disabled = true;
+    dialog.append(head, list, note, submit);
+    panel.append(dialog);
+    dismiss.focus({preventScroll:true});
+    try {
+      const {materials} = await request('/api/workspace/materials?project=' + encodeURIComponent(scope.projectId));
+      if (!active()) return;
+      const deferred = new Map();
+      const findMaterial = async clip => {
+        if (!clip.url || !/^(?:\/media\/|data:)/.test(clip.url)) return null;
+        const rows = (materials || []).filter(row => row.kind === clip.kind && row.references?.some(ref =>
+          ref.projectId === scope.projectId && ref.nodeId === clip.nodeId));
+        if (clip.url.startsWith('/media/')) return rows.find(row => row.url === clip.url);
+        for (const row of rows.filter(row => row.deferred)) {
+          if (!active()) return null;
+          if (!deferred.has(row.id)) deferred.set(row.id, request('/api/workspace/materials/' + encodeURIComponent(row.id)).then(result => result.material));
+          const detail = await deferred.get(row.id);
+          if (detail?.url === clip.url) return row;
+        }
+        return null;
+      };
+      const resolved = [];
+      for (const clip of sequence.clips) {
+        const match = await findMaterial(clip);
+        if (!active()) return;
+        resolved.push({...clip, materialId:match?.id});
+        const row = el('li');
+        row.append(el('span', clip.name), el('small', kinds[clip.kind] + (match ? '' : ' · 待保存到本地')));
+        list.append(row);
+      }
+      if (resolved.some(clip => !clip.materialId)) {
+        note.textContent = '请先把待保存的片段上传到画布，再加入时间轴。';
+        return;
+      }
+      clips = resolved;
+      note.textContent = '片段将按序列顺序加到当前画布成片的末尾，配乐使用单独的音轨。';
+      submit.disabled = false;
+    } catch (error) {
+      if (active()) note.textContent = error.message || '暂时无法读取序列素材。';
+    }
+  }
+
   async function importMaterials() {
     if (!editorProject || visibleProject !== editorProject) { deps.toast('请等待成片载入，或点击 ↻ 返回关联成片', '!'); return; }
     if (panel.querySelector('.film-materials')) return;
@@ -495,8 +597,20 @@
   }
   window.CanvasFlowFilm = {
     open(options) {
-      if (panel && !panel.hidden) { close(); return; }
+      if (panel && !panel.hidden) {
+        if (!options.sequence) { close(); return; }
+        if (context.projectId === options.context.projectId) {
+          if (panel.querySelector('.film-sequence-import button:disabled')?.textContent === '×') return;
+          queuedSequence = options.sequence;
+          showCanvas(false);
+          if (visibleProject && visibleProject !== editorProject) void connect();
+          else showQueuedSequence();
+          return;
+        }
+        close(false);
+      }
       deps = options; context = options.context;
+      queuedSequence = options.sequence;
       if (!panel) build();
       lastFocus = document.activeElement;
       panel.hidden = false;

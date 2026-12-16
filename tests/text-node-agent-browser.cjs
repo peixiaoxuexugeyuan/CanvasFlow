@@ -90,7 +90,7 @@ async function exercise(page, origin, headers) {
     assert.equal(payload.anchorNodeId,node.id);
     assert.equal(payload.canvas.projectId,project.id);
     assert.equal(payload.mode,'allround');
-    assert.equal(payload.genMode,'manual');
+    assert.equal(payload.genMode,'smart');
     assert.ok(!payload.sessionId);
     assert.ok(payload.message.includes(index===3 ? '关键锚点素材和视频' : label.slice(2)));
     const reference = JSON.parse(payload.message.split('来源文本节点：\n')[1]);

@@ -25,15 +25,17 @@ def file_bytes(item, kind=None, limit=100 * 1024 * 1024):
 def image_capabilities(host, entry):
     doc = host.get('image_parameter_contract', lambda e: {})(entry)
     params = {p['name']: p for p in doc.get('params', []) if p.get('name')}
-    native = host.get('resolve_image_transport', lambda e: '')(entry) == 'openai-images'
+    transport = host.get('resolve_image_transport', lambda e: '')(entry)
+    native = transport == 'openai-images'
+    sunburst = transport == 'generation-images-array' and host.get('builtin_sunburst', lambda e: False)(entry)
     standard = native and bool(re.search(r'gpt[-_]?image|tt-image', str(entry.get('model', '')), re.I))
-    known_animated = native and entry.get('model') in ('gpt-image-2.6-flare','gpt-image-2.6-sunburst')
-    formats = params.get('output_format', params.get('format', {})).get('options') or (['png','gif','svg'] if known_animated else ['png', 'jpeg', 'webp'] if standard else ['png'])
+    known_animated = (native or sunburst) and entry.get('model') in ('gpt-image-2.6-flare','gpt-image-2.6-sunburst')
+    formats = params.get('output_format', params.get('format', {})).get('options') or (['png','gif','svg'] if known_animated else ['png', 'jpeg', 'webp'] if standard or sunburst else ['png'])
     formats = [v.get('value') if isinstance(v, dict) else v for v in formats]
     formats = [v for v in formats if v in ('png', 'jpeg', 'webp', 'gif', 'svg')]
     qualities=host.get('supported_image_qualities',lambda *a:[])(entry.get('model'),entry.get('name',''))
-    return dict(refs=16, mask=standard or 'mask' in params, markup=standard or 'markup' in params,
-                transparent=standard or 'background' in params, formats=formats or ['png'],qualities=qualities)
+    return dict(refs=None, mask=standard or 'mask' in params, markup=standard or 'markup' in params,
+                transparent=standard or sunburst or 'background' in params, formats=formats or ['png'],qualities=qualities)
 
 
 def image_request(host, entry, prompt, args, files, trace):
@@ -46,7 +48,6 @@ def image_request(host, entry, prompt, args, files, trace):
         if args.get(key) and not caps[key]:
             raise ValueError('当前模型没有声明 ' + key + ' 能力，请在模型参数中配置支持的选项')
     refs = [f for f in files if f.get('role') not in ('mask', 'markup')]
-    if len(refs)>16:raise ValueError('最多使用 16 张参考图片')
     if fmt=='svg' and (refs or args.get('mask') or args.get('markup')):raise ValueError('SVG 输出只接受文字描述')
     if fmt=='gif' and args.get('mask'):raise ValueError('GIF 生成请使用标注引导图，不支持重绘遮罩')
     if args.get('transparent') and fmt=='jpeg':raise ValueError('JPEG 不支持透明背景，请选择 PNG 或 WebP')
@@ -145,7 +146,7 @@ def image_request(host, entry, prompt, args, files, trace):
 def video_capabilities(host,entry):
     contract=host.get('effective_provider_contract',lambda e:{})(entry)
     clip=bool(entry.get('fileUploadPath') or contract.get('adapter')=='zhongheng' or entry.get('requestProfile')=='zhongheng-video')
-    return {'clip':clip,'refs':2}
+    return {'clip':clip, 'refs':None}
 
 
 def upload_video_reference(host,entry,item):
@@ -160,7 +161,7 @@ def upload_video_reference(host,entry,item):
 
 
 def upload_video_bytes(host, entry, path, raw, mime):
-    """Upload one clip and return the URL the generation endpoint can read."""
+    """Upload one video reference (clip or image) and return its delivery URL."""
     base = entry['baseUrl'].rstrip('/')
     path = path.lstrip('/')
     # An explicitly versioned upload path must not acquire a second /v1 prefix.
@@ -174,7 +175,9 @@ def upload_video_bytes(host, entry, path, raw, mime):
     body=(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="reference{ext}"\r\nContent-Type: {mime}\r\n\r\n'.encode()+raw+f'\r\n--{boundary}--\r\n'.encode())
     result,_,error=host['request_body_candidates'](urls_to_try,
         lambda _:body,headers=host['auth_headers'](entry,entry.get('apiKey'),{'Content-Type':'multipart/form-data; boundary='+boundary}),timeout=180)
-    if error:raise ValueError('参考视频上传失败：'+str(error))
+    if error:
+        label = '参考图片' if mime.startswith('image/') else '参考视频'
+        raise ValueError(label+'上传失败：'+str(error))
     def urls(value):
         if isinstance(value,dict):
             for key,item in value.items():

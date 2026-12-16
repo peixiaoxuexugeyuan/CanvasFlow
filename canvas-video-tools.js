@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const pending = new WeakSet();
-  const description = '你是影视分镜师。请写一段可以直接用于视频生成的中文提示词，按时间先后交代可见的主体、动作、场景、景别、镜头运动、光线和风格。只描述素材中有依据的内容。';
+  const prompts = window.CanvasFlowToolPrompts;
   const keyPrefix = 'canvasflow-video-prompt-v1:';
   const maxAutoFrames = 12;
   const frameDataLimit = 6_000_000; // Encoded image budget shared with the local FFmpeg sampler.
@@ -214,7 +214,7 @@
             report('正在分析当前图片…');
             const reference = await options.readImage();
             result = await post('/api/ai/text-generate', {modelId, projectId:options.projectId, referenceImages:[reference],
-              prompt:'请根据这张图片写一段可直接用于图像生成的中文提示词。描述可见的主体及其姿态、服饰、环境、构图、视角、光线、色彩与画面风格，仅输出提示词正文。'});
+              prompt:prompts.get('image')});
           } else if (selectedMode === 'frames') {
             let frames;
             if (new URL(options.sourceUrl, location.href).origin === location.origin) {
@@ -237,10 +237,11 @@
             options.check();
             report('正在分析所选画面…');
             result = await post('/api/ai/text-generate', {modelId, projectId:options.projectId, purpose:'video_prompt_frames', referenceImages:frames.referenceImages,
-              prompt:description + '\n按顺序提供的视频帧时间点：' + labels.join('、') + '。这些帧没有音轨，请勿推测台词或声音。'});
+              prompt:prompts.get('frames') + '\n下列时间均为来源视频时间。按顺序提供的采样时间点：' + labels.join('、') + '。明显切镜请用可确认的时间段标记。无法仅凭这些画面确认的动作或声音不要写入。'});
           } else {
             report('正在提交视频并等待模型分析…');
-            result = await post('/api/ai/video-to-prompt', {mode:'video',modelId,...media});
+            const instruction = prompts.override('video');
+            result = await post('/api/ai/video-to-prompt', {mode:'video',modelId,...media,...(instruction && {instruction})});
           }
           const text = result?.text?.trim();
           if (!text) throw new Error('模型没有返回提示词。');
@@ -279,8 +280,15 @@
       const data = await options.request(reverse ? '/api/ai/models' : '/api/media-tools/depth/settings');
       if (!dialog.open) return;
       ready = true;
-      if (reverse) catalog = data?.models || {};
-      else {
+      if (reverse) {
+        catalog = data?.models || {};
+        if (videoPrompt && !mode()) {
+          const defaultMode = (catalog.i2t?.some(model => model.id === preferences.frameModelId) ? 'frames'
+            : catalog.videoUnderstanding?.some(model => model.id === preferences.videoModelId) ? 'video'
+            : catalog.i2t?.length ? 'frames' : catalog.videoUnderstanding?.length ? 'video' : '');
+          if (defaultMode) find('[value="' + defaultMode + '"]').checked = true;
+        }
+      } else {
         if (typeof data?.configured !== 'boolean') throw new Error('无法读取深度提取配置');
         depthProvider = data.provider || 'volcengine';
         depthOption = data.providers?.[depthProvider] || {label:'火山引擎 AI MediaKit'};

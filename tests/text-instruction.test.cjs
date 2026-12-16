@@ -25,10 +25,10 @@ test('a wired preset reaches text generation alone or together with dock instruc
     isStandaloneFile:() => false, sourceTextModelPlan:() => null, textModelId:() => 'text-test',
     async api(path, options) { calls.push(JSON.parse(options.body).prompt); return {text:'生成的正文'}; },
     loadI2tModels() {}, showToast() {}, remember() {}, scheduleSave() {},
-    syncPromptNodeTextState() {}, refreshQuickToolbarState() {},
+    syncPromptNodeTextState() {}, refreshQuickToolbarState() {}, syncPromptSendState() {}, textGenerationPending:false,
   };
   vm.createContext(scope);
-  vm.runInContext(functions.resolvePromptTokens + '\n' + functions.generateTextIntoNode, scope);
+  vm.runInContext(['resolvePromptTokens','collectTextGenerationPrompt','generateTextIntoNode'].map(name=>functions[name]).join('\n'), scope);
   for (const instruction of ['', '改写为分镜', '保持人物一致', '特写，[[表情:喜悦|2]]']) {
     input.value = instruction;
     await scope.generateTextIntoNode();
@@ -114,13 +114,14 @@ function fixture() {
   let saves = 0, toolboxes = 0;
   const scope = {promptInput:input, state:{activeNodeId:'a',modelPrompt:'',isRestoring:false},
     $:selector=>selector==='#promptInput'?input:null, $$:()=>nodes,
-    syncPresetDescVisibility(){},syncScriptSubmit(){},renderPromptHighlight(){},promptValueSyncing:false,
+    syncPresetDescVisibility(){},syncScriptSubmit(){},renderPromptHighlight(){},promptValueSyncing:false,agentPromptReveal:null,
     scheduleSave(){saves++;},lastPromptEmpty:false,syncVideoGenModeState(){},
     scheduleDockQuote(){},dispatchPromptInput(bubbles){listeners.input?.({detail:{reflectOnly:!bubbles}});},setDockPresetMode(){},bindAudioDock(){},
     setModelJobState(){},setModelNodeVideo(){},PROMPT_TOKEN_PATTERN:/unused/,deleteWholeTokens(){},
+    syncPromptSendState(){},applyNodeAspectSizing(){},cameraMotionDraftKey:()=>'fixture',readCameraMotionDraft:()=>null,
     slashTargetNode:()=>nodes[0],openImageToolbox(){toolboxes++;}};
   vm.createContext(scope);
-  vm.runInContext(['bindPromptInput','syncInspectorToNode','applyNodeVisualState','mediaNodePrompt','updateMediaMentionsAfterEdit'].map(key=>functions[key]).join('\n'),scope);
+  vm.runInContext(['bindPromptInput','syncInspectorToNode','applyNodeVisualState','mediaNodePrompt','aspectRatioValue','updateMediaMentionsAfterEdit'].map(key=>functions[key]).join('\n'),scope);
   scope.bindPromptInput();
   return {scope,input,nodes,body,listeners,saves:()=>saves,toolboxes:()=>toolboxes};
 }

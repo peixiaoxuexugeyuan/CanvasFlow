@@ -131,6 +131,7 @@
     { value: 'auto', label: '自动判断' },
     { value: 'chat-image', label: 'Chat 生图' },
     { value: 'async-video-task', label: '异步视频任务' },
+    { value:'comfyui-video-edit', label:'本机 ComfyUI 视频编辑' },
     { value: 'openai-audio-speech', label: '标准 Audio Speech' },
     { value: 'openai-audio-generation', label: '兼容 Audio Generations' },
     // ★ 统一媒体端点：有些平台把生图 / 生视频 / 音频收敛到**同一个** `POST /v1/media/generate`。
@@ -143,7 +144,7 @@
   function requestProfileOptionsFor(kind) {
     const allowed = new Set(['auto']);
     if (kind === 't2i') allowed.add('chat-image');
-    if (kind === 'video') { allowed.add('async-video-task'); allowed.add('media-generate'); }
+    if (kind === 'video') { allowed.add('async-video-task'); allowed.add('media-generate'); allowed.add('comfyui-video-edit'); }
     if (kind === 'tts') {
       allowed.add('openai-audio-speech');
       allowed.add('openai-audio-generation');
@@ -381,13 +382,16 @@
     //   两者复用同一个渲染函数（`renderProvidersPane`），差别只在作用域 `providerScope`。
     { id: 'mainProviders', label: '供应商设置', roles: ['admin'], icon: '<path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/>' },
     { id: 'providers', label: '供应商设置', roles: ['admin', 'vip'], icon: '<rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/>' },
+    { id: 'agent', label: 'Agent 设置', roles: null, icon: '<rect x="4" y="7" width="16" height="13" rx="3"/><path d="M12 7V3H9M8.5 12v3m7-3v3M2 12v3m20-3v3"/>' },
     { id: 'previsModels', label: '预演台模型设置', roles: null, icon: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9 5 3-5 3Z"/>' },
     // 模型管理维护音频、视频和图片规格。
     // ★ 全局一套、只有管理员 —— 它决定**所有人**看到的面板长什么样，VIP 也不能改。
     { id: 'modelRegistry', label: '模型管理', roles: ['admin'], icon: '<path d="M4 6.5h9M17.5 6.5H20M4 12h4M12.5 12H20M4 17.5h11M19.5 17.5H20"/><circle cx="15" cy="6.5" r="2.2"/><circle cx="10" cy="12" r="2.2"/><circle cx="17" cy="17.5" r="2.2"/>' },
+    { id: 'computerControl', label: '操作电脑', roles: null, icon: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>' },
     { id: 'reversePrompt', label: '提示词反推模型配置', roles: null, icon: '<path d="M20 11V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h4"/><circle cx="8" cy="8" r="1.5"/><path d="m3 15 4-4 4 4m5 1-3 3 3 3m-3-3h6a2 2 0 0 0 2-2v-3"/>' },
     { id: 'shotBreakdown', label: '逐帧拉片模型配置', roles: null, icon: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16m10-16v16M3 9h4m10 0h4M3 15h4m10 0h4"/>' },
     { id: 'mediaKit', label: '深度动作捕捉', roles: null, icon: '<path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3"/><path d="m7 14 5-7 5 7-5 3z"/>' },
+    { id: 'videoDubbing', label: '多语种翻配', roles: null, icon: '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>' },
     // 模型定价（r884，用户需求）：**位置由用户指定** —— 「模型管理下面、提示词编辑上面」。
     // 与「模型管理」同一条纪律：全局一套、只有管理员（它决定**所有人**被扣多少积分）。
     { id: 'pricing', label: '模型定价', roles: ['admin'], icon: '<path d="M20.4 13.6 13.6 20.4a2 2 0 0 1-2.8 0L3 12.6V3h9.6l7.8 7.8a2 2 0 0 1 0 2.8Z"/><circle cx="7.4" cy="7.4" r="1.7"/>' },
@@ -487,6 +491,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
   // 用户得重新往下划，就是这个原因）。默认**保留**滚动位置，只有切分区时才重置
   // （paneScrollReset 由 switchTab 置位、这里消费一次）。
   function renderPane() {
+    window.CanvasFlowAgentPreferences.stopPreview();
     aboutUpdateCleanup?.();
     aboutUpdateCleanup = null;
     const pane = $id('settingsPane');
@@ -509,18 +514,45 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
         restorePaneScroll(want);
       });
       renderWizardLayer();
-    } else if (activeTab === 'previsModels') renderPrevisModelsPane(pane);
+    } else if (activeTab === 'agent') window.CanvasFlowAgentPreferences.render(pane);
+    else if (activeTab === 'previsModels') renderPrevisModelsPane(pane);
     else if (activeTab === 'appearance') renderAppearancePane(pane);
     else if (activeTab === 'about') renderAboutPane(pane);
     else if (activeTab === 'startup') renderStartupPane(pane);
     else if (activeTab === 'prompts') renderPromptsPane(pane);
     else if (activeTab === 'modelRegistry') renderModelRegistryPane(pane);
+    else if (activeTab === 'computerControl') void window.CanvasFlowComputerPreferences.render(pane,deps.api);
     else if (activeTab === 'reversePrompt') renderReversePromptPane(pane);
     else if (activeTab === 'shotBreakdown') renderShotBreakdownPane(pane);
     else if (activeTab === 'mediaKit') renderMediaKitPane(pane);
+    else if (activeTab === 'videoDubbing') renderDubbingPane(pane);
     else if (activeTab === 'pricing') renderPricingPane(pane);
     else renderGeneralPane(pane);
     restorePaneScroll(want);
+  }
+
+  function modelPromptField(select, name, label, hint) {
+    const prompts = window.CanvasFlowToolPrompts;
+    const block = document.createElement('div');
+    block.className = 'settings-model-prompt';
+    block.innerHTML = '<div><label class="settings-label"></label><button type="button">恢复默认</button></div>'
+      + '<textarea maxlength="4000" rows="4"></textarea><p class="settings-hint"></p>';
+    const input = block.querySelector('textarea');
+    input.id = 'toolPrompt-' + name;
+    input.value = prompts.get(name);
+    const title = block.querySelector('label');
+    title.htmlFor = input.id;
+    title.textContent = label;
+    block.querySelector('p').textContent = hint;
+    const clearStatus = () => { select.form.querySelector('[role=status]').textContent = ''; };
+    input.oninput = clearStatus;
+    block.querySelector('button').onclick = () => {
+      input.value = prompts.defaults[name];
+      clearStatus();
+      input.focus();
+    };
+    select.parentElement.append(block);
+    return () => { input.value = prompts.save(name, input.value); };
   }
 
   async function renderReversePromptPane(pane) {
@@ -545,6 +577,9 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
       </form>`;
     const form = pane.querySelector('form');
     const {frameCount, frameModelId, videoModelId} = form.elements;
+    const saveImage = modelPromptField(frameModelId, 'image', '图片反推提示词', '用于单张图片反推。');
+    const saveFrames = modelPromptField(frameModelId, 'frames', '视频抽帧反推提示词', '自动附加采样时间和画面顺序。');
+    const saveVideo = modelPromptField(videoModelId, 'video', '整段视频反推提示词', '随整段视频或所选片段一起提交。');
     const status = form.querySelector('[role=status]');
     let catalogLoaded = false;
     for (let count = 1; count <= preferences.maxFrames; count++) {
@@ -562,6 +597,9 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
           frameModelId: catalogLoaded ? frameModelId.value : current.frameModelId,
           videoModelId: catalogLoaded ? videoModelId.value : current.videoModelId
         });
+        saveImage();
+        saveFrames();
+        saveVideo();
         status.textContent = '配置已保存';
       } catch (error) {
         status.textContent = '保存失败：' + error.message;
@@ -593,7 +631,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
         select.disabled = true;
         select.replaceChildren(new Option('模型列表读取失败', ''));
       }
-      status.textContent = '读取模型失败：' + error.message + '。仍可保存截取画面数。';
+      status.textContent = '读取模型失败：' + error.message + '。仍可保存截取画面数和提示词。';
     }
   }
 
@@ -605,40 +643,40 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
       <form class="settings-reverse" aria-label="逐帧拉片模型配置">
         <div><label class="settings-label" for="shotBreakdownModel">拉片分析模型</label>
           <select id="shotBreakdownModel" disabled aria-describedby="shotBreakdownHelp"><option>正在读取模型…</option></select>
-          <p class="settings-hint" id="shotBreakdownHelp">仅列出已启用且支持整段视频理解的模型。</p></div>
-        <div class="settings-reverse-save"><button class="settings-add-btn" type="submit" disabled>保存配置</button>
+          <p class="settings-hint" id="shotBreakdownHelp">支持整段视频理解，也可在本机抽帧后交给图片理解模型。抽帧模式可以试听原音轨。</p></div>
+        <div class="settings-reverse-save"><button class="settings-add-btn" type="submit">保存配置</button>
           <span class="settings-hint" role="status"></span></div>
       </form>`;
     const form = pane.querySelector('form');
     const select = form.querySelector('select');
-    const save = form.querySelector('button');
+    const savePrompt = modelPromptField(select, 'breakdown', '拉片分析提示词', '自动附加所选维度、时码与分段格式。');
     const status = form.querySelector('[role=status]');
+    form.onsubmit = event => {
+      event.preventDefault();
+      try {
+        if (!select.disabled) window.CanvasShotBreakdown.saveModelId(select.value);
+        savePrompt();
+        status.textContent = select.disabled ? '提示词已保存' : '配置已保存';
+      } catch (error) { status.textContent = '保存失败：' + error.message; }
+    };
     try {
       const result = await deps.api('/api/ai/models', {throwOnError:true});
       if (!form.isConnected) return;
-      const models = result?.models?.videoUnderstanding;
+      const models = result?.models?.shotBreakdown || result?.models?.videoUnderstanding;
       if (!Array.isArray(models)) throw new Error('模型列表不可用');
       const saved = window.CanvasShotBreakdown.readModelId();
       select.replaceChildren(new Option(models.length ? '请选择拉片分析模型' : '暂无兼容模型', ''));
       for (const model of models) {
-        const label = [model.name || model.id, model.provider].filter(Boolean).join(' · ');
+        const label = [model.name || model.id, model.videoPromptInput === 'frames' ? '抽帧分析' : '整段视频', model.provider].filter(Boolean).join(' · ');
         select.add(new Option(label, model.id));
       }
       if (models.some(model => model.id === saved)) select.value = saved;
       else if (saved) status.textContent = '原模型已停用或移除，请重新选择。';
       if (!models.length) {
-        form.querySelector('#shotBreakdownHelp').textContent = '请先在供应商设置中启用支持整段视频理解的模型。';
+        form.querySelector('#shotBreakdownHelp').textContent = '请先在供应商设置中启用支持整段视频或图片理解的模型。';
       }
       select.disabled = !models.length;
-      save.disabled = !models.length && !saved;
       select.onchange = () => { status.textContent = ''; };
-      form.onsubmit = event => {
-        event.preventDefault();
-        try {
-          window.CanvasShotBreakdown.saveModelId(select.value);
-          status.textContent = '配置已保存';
-        } catch (error) { status.textContent = '保存失败：' + error.message; }
-      };
     } catch (error) {
       if (!form.isConnected) return;
       select.replaceChildren(new Option('模型列表读取失败', ''));
@@ -795,6 +833,171 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     await load();
   }
 
+  async function renderDubbingPane(pane) {
+    const endpoint = '/api/media-tools/dubbing/settings';
+    const services = {
+      'seed-audio': {name:'火山方舟 Seed Audio 1.5', keyLabel:'火山方舟 API Key'},
+      elevenlabs: {name:'ElevenLabs Dubbing', keyLabel:'ElevenLabs API Key'}
+    };
+    const ids = Object.keys(services);
+    const names = {...Object.fromEntries(ids.map(id => [id, services[id].name])), local:'本机翻配'};
+    const localFields = {
+      asrBase:['语音识别地址', 'http://127.0.0.1:8000/v1'],
+      asrModel:['语音识别模型', '支持 verbose_json 的 Whisper 模型标识'],
+      chatBase:['翻译地址', 'http://127.0.0.1:11434/v1'],
+      chatModel:['翻译模型', '本机语言模型标识'],
+      ttsBase:['语音合成地址', 'http://127.0.0.1:8000/v1'],
+      ttsModel:['语音合成模型', '支持目标语种的模型标识'],
+      voice:['声音', '本机服务使用的声音标识']
+    };
+    pane.innerHTML = `<div class="settings-pane-head"><div>
+      <h2 class="settings-pane-title">多语种翻配</h2>
+      <p class="settings-pane-sub">使用本机模型或已接入的供应商翻配视频。</p>
+      </div></div>
+      <form class="settings-depth settings-dubbing" aria-label="多语种翻配配置" autocomplete="off">
+        <fieldset disabled>
+          <div><label class="settings-label" for="dubbingProvider">默认翻配服务</label>
+            <select id="dubbingProvider" name="provider" aria-describedby="dubbingServiceHint">
+              <option value="auto">自动选择</option>
+              <option value="local">本机翻配</option>
+              ${ids.map(id => `<option value="${id}">${services[id].name}</option>`).join('')}
+            </select>
+            <p class="settings-hint" id="dubbingServiceHint"></p></div>
+          ${ids.map(id => `<div><label class="settings-label" for="dubbingKey-${id}">${services[id].keyLabel}</label>
+            <div class="settings-dubbing-key">
+              <input id="dubbingKey-${id}" name="${id}" type="password" maxlength="4096" spellcheck="false"
+                autocomplete="off" aria-describedby="dubbingKeyHint-${id}" placeholder="输入有翻配权限的官方 API Key">
+              <button type="button" class="settings-add-btn is-ghost" data-dubbing-clear="${id}" hidden>清除</button>
+            </div><p class="settings-hint" id="dubbingKeyHint-${id}"></p></div>`).join('')}
+          <details class="settings-dubbing-local">
+            <summary>本机翻配模型</summary>
+            <p class="settings-hint">需先启动兼容 OpenAI 接口的本机服务。视频会按原对白时间生成配音，导出视频使用新音轨。</p>
+            ${Object.entries(localFields).map(([name,[label,hint]]) => `<div><label class="settings-label" for="dubbing-${name}">${label}</label>
+              <input id="dubbing-${name}" name="${name}" type="text" maxlength="256" spellcheck="false" placeholder="${hint}"></div>`).join('')}
+          </details>
+          <button class="settings-add-btn" type="submit">保存配置</button>
+        </fieldset>
+        <p class="settings-hint" role="status">正在读取配置…</p>
+        <button type="button" class="settings-add-btn is-ghost" data-dubbing-retry hidden>重新读取</button>
+      </form>`;
+    const form = pane.querySelector('form');
+    const fields = form.querySelector('fieldset');
+    const select = form.elements.provider;
+    const serviceHint = form.querySelector('#dubbingServiceHint');
+    const status = form.querySelector('[role=status]');
+    const retry = form.querySelector('[data-dubbing-retry]');
+    const pendingClear = new Set();
+    const localPanel = form.querySelector('.settings-dubbing-local');
+    let saved;
+
+    function updateServiceHint() {
+      serviceHint.textContent = {
+        auto:'优先使用已配置的本机翻配，其次使用火山方舟或 ElevenLabs。',
+        local:'使用本机模型识别对白、翻译和配音。导出视频使用新的音轨。',
+        'seed-audio':'使用方舟的 Seed Audio 1.5。翻配本机视频或截取片段需要配置私有视频中转存储。',
+        elevenlabs:'使用 ElevenLabs 的翻配接口，可直接上传本机视频。'
+      }[select.value];
+    }
+    function updateKey(id) {
+      const {hasKey, inherited} = saved.providers[id];
+      const clearing = pendingClear.has(id);
+      const input = form.elements.namedItem(id);
+      const clear = form.querySelector(`[data-dubbing-clear="${id}"]`);
+      input.disabled = clearing;
+      input.placeholder = hasKey ? '已保存 · 输入新密钥可替换' : '输入有翻配权限的官方 API Key';
+      clear.hidden = !hasKey;
+      clear.textContent = clearing ? '撤销清除' : '清除';
+      clear.setAttribute('aria-label', clear.textContent + services[id].keyLabel);
+      const hint = form.querySelector(`#dubbingKeyHint-${id}`);
+      if (clearing) hint.textContent = inherited ? '保存后将清除专用密钥，改用供应商设置中的密钥。' : '保存后将清除此服务的专用密钥。';
+      else if (hasKey) hint.textContent = '已保存翻配专用密钥。';
+      else hint.textContent = inherited ? '当前沿用供应商设置中的密钥。' : '尚未配置此服务的密钥。';
+    }
+    function applyConfig(result) {
+      if (!result || !['auto', 'local', ...ids].includes(result.provider)
+          || !ids.every(id => typeof result.providers?.[id]?.hasKey === 'boolean'
+                           && typeof result.providers[id].inherited === 'boolean')) {
+        throw new Error('当前服务未返回完整的翻配配置，请检查本地服务版本');
+      }
+      saved = result;
+      select.value = saved.provider;
+      pendingClear.clear();
+      if (saved.provider === 'local') localPanel.open = true;
+      for (const name of Object.keys(localFields)) form.elements.namedItem(name).value = saved.providers?.local?.localProfile?.[name] || '';
+      for (const id of ids) {
+        form.elements.namedItem(id).value = '';
+        updateKey(id);
+      }
+      updateServiceHint();
+    }
+    async function load() {
+      fields.disabled = true;
+      retry.hidden = true;
+      status.textContent = '正在读取配置…';
+      try {
+        const result = await deps.api(endpoint, {throwOnError:true});
+        if (!form.isConnected) return;
+        applyConfig(result);
+        status.textContent = saved.activeProvider ? `当前翻配服务为 ${names[saved.activeProvider]}。` : '';
+        fields.disabled = false;
+      } catch (error) {
+        if (!form.isConnected) return;
+        status.textContent = '读取翻配配置失败：' + error.message;
+        retry.hidden = false;
+      }
+    }
+    retry.onclick = load;
+    select.onchange = () => {
+      updateServiceHint();
+      if (select.value === 'local') localPanel.open = true;
+    };
+    form.oninput = () => { status.textContent = ''; };
+    for (const id of ids) {
+      form.querySelector(`[data-dubbing-clear="${id}"]`).onclick = () => {
+        if (pendingClear.has(id)) pendingClear.delete(id);
+        else pendingClear.add(id);
+        form.elements.namedItem(id).value = '';
+        updateKey(id);
+        status.textContent = '';
+      };
+    }
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (fields.disabled) return;
+      const credentials = {};
+      for (const id of ids) {
+        const key = form.elements.namedItem(id).value.trim();
+        if (pendingClear.has(id)) credentials[id] = {clear:true};
+        else if (key) credentials[id] = {apiKey:key};
+      }
+      const provider = select.value;
+      const profile = Object.fromEntries(Object.keys(localFields).map(name => [name, form.elements.namedItem(name).value.trim()]));
+      const values = Object.values(profile);
+      if ((provider === 'local' || values.some(Boolean)) && !values.every(Boolean)) {
+        localPanel.open = true;
+        status.textContent = '请填写完整的本机翻配配置。';
+        return;
+      }
+      const localProfile = values.some(Boolean) ? profile : null;
+      fields.disabled = true;
+      status.textContent = '正在保存…';
+      try {
+        const result = await deps.api(endpoint, {method:'POST', throwOnError:true, body:JSON.stringify({provider, credentials, localProfile})});
+        if (!form.isConnected) return;
+        if (result?.provider !== provider || Object.entries(credentials).some(([id, change]) =>
+          result.providers?.[id]?.hasKey !== !change.clear)) throw new Error('服务未确认配置变更，请重试');
+        applyConfig(result);
+        status.textContent = saved.activeProvider ? `配置已保存，翻配将使用 ${names[saved.activeProvider]}。`
+          : '配置已保存，请补充所选服务的模型配置或密钥。';
+      } catch (error) {
+        if (form.isConnected) status.textContent = '保存翻配配置失败：' + error.message;
+      } finally {
+        fields.disabled = false;
+      }
+    };
+    await load();
+  }
+
   async function renderPrevisModelsPane(pane) {
     pane.innerHTML='<h2 class="settings-pane-title">预演台模型设置</h2><p class="settings-pane-desc">勾选供应商模型，使其出现在预演台的模型选择中。</p><div data-previs-model-list>正在读取模型…</div>';
     try {
@@ -856,14 +1059,17 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
   }
 
   async function close() {
+    window.CanvasFlowAgentPreferences.stopPreview();
     if (!await flushProviderPatch()) return;
     aboutUpdateCleanup?.();
     aboutUpdateCleanup = null;
     const backdrop = $id('settingsBackdrop');
     $id('aboutUpdatesDialog')?.close();
+    window.CanvasFlowComputerPreferences?.close();
     if (backdrop) backdrop.hidden = true;
     const mediaKitField = $id('settingsMediaKitKey');
     if (mediaKitField) mediaKitField.value = '';
+    backdrop?.querySelectorAll('.settings-dubbing input[type=password]').forEach(field => { field.value = ''; });
     wizard = null;
     renderWizardLayer();
     backdrop?.dispatchEvent(new Event('canvasflow:settings-closed'));
@@ -876,7 +1082,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     $id('settingsClose')?.addEventListener('click', close);
     backdrop.addEventListener('pointerdown', event => { if (event.target === backdrop) close(); });
     document.addEventListener('keydown', event => {
-      if (event.key !== 'Escape' || !isOpen()) return;
+      if (event.key !== 'Escape' || !isOpen() || document.querySelector('.computer-dialog[open]')) return;
       const updates = $id('aboutUpdatesDialog');
       if (updates?.open) {
         event.preventDefault();
@@ -1396,6 +1602,10 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     image: [
       { key: 'transport', kind: 'select', label: '图片传输覆盖', inherit: '继承 Provider',
         options: IMAGE_TRANSPORT_OPTIONS.filter(option => option.value).map(option => ({ value: option.value, label: option.label })) },
+      { key: 'outpaint', kind: 'select', label: '扩图方式', inherit: '自动匹配', options: [
+        {value:'native',label:'原生扩图（scene: expand-image）'},
+        {value:'mask',label:'蒙版编辑（mask）'},
+        {value:'reference',label:'参考图生成'}] },
       { key: 'aspectRatio', kind: 'select', label: '默认比例', options: MODEL_ASPECT_VALUES },
       { key: 'resolution', kind: 'select', label: '默认分辨率', options: MODEL_IMAGE_RESOLUTIONS },
       { key: 'quality', kind: 'select', label: '默认质量', options: MODEL_QUALITIES },
@@ -2318,7 +2528,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     if (/^mj(?:[-_/.\s]|$)|^(?:nano-)?banana-(?:pro|2(?:[.-]\d+)?)(?:[-_/.]|$)/.test(value)) return 't2i';
     if (/veo|sora|kling|pixverse|luma|dreamina|wan2|wanx|seedance|runway|pika|hailuo|vidu|jimeng|cogvideo|hunyuanvideo|ltx|mochi|genmo|framepack|grok-video/.test(value)) return 'video';
     if (/dall-e|flux|stable-diffusion|sdxl|sd3|seedream|imagen|midjourney|nano-banana|gpt-image|qwen-image|kolors|ideogram|recraft|krea|cogview|glm-image|ernie-image|photon|playground/.test(value)) return 't2i';
-    if (/suno|udio|mureka|lyria|riffusion|musicgen|stable-audio|ace-step|elevenlabs|playai|kokoro|melotts|cosyvoice|sovits|whisper|fish-speech|bark|tortoise|index-tts/.test(value)) return 'tts';
+    if (/suno|udio|mureka|lyria|riffusion|musicgen|stable-audio|ace-step|dubbing_v2|elevenlabs|playai|kokoro|melotts|cosyvoice|sovits|whisper|fish-speech|bark|tortoise|index-tts/.test(value)) return 'tts';
     // ③ 兜底
     return 'i2t';
   }
@@ -3475,14 +3685,25 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
 
   // ---------------------------------------------------------------- 通用设置
 
-  function releaseNotesMarkup(id, version = '1.0.4') {
+  function releaseNotesMarkup(id, version = '1.1.0') {
     return `<dialog class="about-updates-dialog" id="${esc(id)}" aria-labelledby="${esc(id)}Title">
-        <header class="about-updates-heading"><h3 id="${esc(id)}Title"><span aria-hidden="true">✧</span> 近期更新</h3>
+        <header class="about-updates-heading"><h3 id="${esc(id)}Title" tabindex="-1" autofocus><span aria-hidden="true">✧</span> 近期更新</h3>
           <button type="button" class="about-dismiss" aria-label="关闭近期更新" data-updates-close>×</button>
         </header>
         <div class="about-updates-scroll" tabindex="0" aria-label="版本更新记录">
           <section class="about-release">
             <header><h4>v${esc(version)}</h4><span class="about-release-status">当前版本</span></header>
+            <ul>
+              <li><span class="about-change-type">新增</span><span>在画布上圈画并交给 Agent，直接在小助手旁确认任务。可设置 Agent 声音、生成方式和个人规范。</span></li>
+              <li><span class="about-change-type">新增</span><span>扩图前可拖动边框调整范围。打光支持独立调整主光和轮廓光，并可附加光照引导图。</span></li>
+              <li><span class="about-change-type">新增</span><span>视频支持逐帧拉片、元素替换、动作迁移和多语种翻配。</span></li>
+              <li><span class="about-change-type">改进</span><span>可分别编辑图片和视频反推、逐帧拉片、元素替换、动作迁移及本机翻配的提示词。</span></li>
+              <li><span class="about-change-type">修复</span><span>修复多个窗口同时取回拉片结果时误报素材更换的问题。</span></li>
+              <li><span class="about-change-type">修复</span><span>撤销首次添加的节点可恢复空画布，视频截取区间支持撤销和重做。</span></li>
+            </ul>
+          </section>
+          <section class="about-release">
+            <header><h4>v1.0.4</h4></header>
             <ul>
               <li><span class="about-change-type">新增</span><span>在影视指导中预览风格、配色、构图、节奏和相机，编辑每项应用到生成请求的提示词。</span></li>
               <li><span class="about-change-type">新增</span><span>可从画布选择参考素材，在提示词中插入带缩略图的引用。图片节点可切换同次生成的多张结果。</span></li>
@@ -3640,7 +3861,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
         <div class="about-product">
           <div class="about-identity">
             <span class="about-logo" aria-hidden="true"><span class="brand-orb"></span></span>
-            <div><h3 class="cf-brand-prism">CanvasFlow</h3><p class="about-version" data-desktop-version>版本 1.0.4 · 浏览器预览</p></div>
+            <div><h3 class="cf-brand-prism">CanvasFlow</h3><p class="about-version" data-desktop-version>版本 1.1.0 · 浏览器预览</p></div>
           </div>
           <a class="about-link about-link-primary" href="https://video.zzzapi.xyz/" target="_blank" rel="noopener noreferrer">官方网站 <span aria-hidden="true">↗</span></a>
         </div>
@@ -3883,8 +4104,10 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     { name: '对白旁白', cls: 'is-spoken' },
     { name: '音效', cls: 'is-sound' },
   ];
-  const PROMPT_FIELD_RE = /【(时长|画面描述|景别|光影构图|对白旁白|音效)】/g;
-  const PROMPT_FIELD_CLASS = Object.fromEntries(PROMPT_FIELD_TOKENS.map(field => [field.name, field.cls]));
+  const OUTPAINT_FIELDS = [{name:'扩图范围', cls:'is-size'}];
+  const presetFieldsFor = scene => scene === 'outpaint' ? OUTPAINT_FIELDS : PROMPT_FIELD_TOKENS;
+  const fieldPattern = scene => new RegExp('【(' + presetFieldsFor(scene).map(field => field.name).join('|') + ')】', 'g');
+  const PROMPT_FIELD_CLASS = Object.fromEntries([...PROMPT_FIELD_TOKENS,...OUTPAINT_FIELDS].map(field => [field.name, field.cls]));
 
   /**
    * 把正文渲染成带彩色标注的高亮层。
@@ -3896,7 +4119,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     const source = String(area.value || '');
     let out = '';
     let cursor = 0;
-    source.replace(PROMPT_FIELD_RE, (full, name, offset) => {
+    source.replace(fieldPattern(area.dataset.presetText), (full, name, offset) => {
       out += esc(source.slice(cursor, offset));
       out += `<span class="preset-field-mark ${PROMPT_FIELD_CLASS[name] || ''}">${esc(full)}</span>`;
       cursor = offset + full.length;
@@ -3916,7 +4139,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
     const end = area.selectionEnd;
     if (typeof start !== 'number' || typeof end !== 'number') return;
     const ranges = [];
-    String(area.value || '').replace(PROMPT_FIELD_RE, (full, name, offset) => {
+    String(area.value || '').replace(fieldPattern(area.dataset.presetText), (full, name, offset) => {
       ranges.push({ start: offset, end: offset + full.length });
       return full;
     });
@@ -4841,7 +5064,7 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
         if (hint) hint.textContent = '无法读取提示词，请确认已登录。';
         return;
       }
-      const list = Object.entries(prompts);
+      const list = Object.entries(prompts).sort(([a],[b]) => Number(b === 'outpaint') - Number(a === 'outpaint'));
       const customCount = list.filter(([, item]) => item.custom).length;
       section.innerHTML = `
         <div class="settings-label">预设提示词（共 ${list.length} 项${customCount ? ` · 其中 ${customCount} 项已自定义` : ''}）</div>
@@ -4855,11 +5078,11 @@ return TAB_DEFS.filter(tab => !['providers','pricing'].includes(tab.id));
             </header>
             <div class="preset-prompt-editor">
               <div class="preset-prompt-mirror" data-preset-mirror="${esc(scene)}" aria-hidden="true"></div>
-              <textarea class="preset-prompt-text" data-preset-text="${esc(scene)}" spellcheck="false" rows="5">${esc(item.prompt || '')}</textarea>
+              <textarea class="preset-prompt-text" aria-label="${esc(item.title || scene)}提示词" data-preset-text="${esc(scene)}" spellcheck="false" rows="5">${esc(item.prompt || '')}</textarea>
             </div>
             <footer class="preset-prompt-foot">
               <div class="preset-prompt-fields">
-                ${PROMPT_FIELD_TOKENS.map(field => `<button type="button" class="preset-field-chip ${field.cls}" data-preset-field="${esc(field.name)}" title="插入「${esc(field.name)}」标注（整块插入、整块删除）">${esc(field.name)}</button>`).join('')}
+                ${presetFieldsFor(scene).map(field => `<button type="button" class="preset-field-chip ${field.cls}" data-preset-field="${esc(field.name)}" title="插入「${esc(field.name)}」标注（整块插入、整块删除）">${esc(field.name)}</button>`).join('')}
               </div>
               <span class="preset-prompt-count" data-preset-count="${esc(scene)}">${(item.prompt || '').length} 字</span>
             </footer>

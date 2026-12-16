@@ -24,3 +24,18 @@ test('deleted or unavailable camera falls back safely, and a project without cam
  const x=setup();x.S.project.objects=x.S.project.objects.filter(o=>o.id!=='b');assert.equal(x.scope.activeCameraObj().id,'a');
  x.S.project.objects=x.S.project.objects.filter(o=>o.kind!=='camera');assert.equal(x.scope.activeCameraObj(),null);assert.deepEqual(Array.from(x.scope.timelineObjects(),o=>o.id),['actor']);
 });
+test('a reopened comparison binds its own divider and only follows the captured pointer',()=>{
+ const S={el:{}},scope={S};
+ const start=director.indexOf('  function bindCompareDivider('),end=director.indexOf('\n  }',start)+4;
+ vm.runInNewContext(director.slice(start,end),scope);
+ for(const targetX of [75,25]){
+  let pointer;
+  const divider={style:{},setPointerCapture(id){pointer=id;},hasPointerCapture(id){return pointer===id;}};
+  S.el.compareSplit={querySelector:()=>divider,getBoundingClientRect:()=>({left:0,width:100})};
+  scope.bindCompareDivider();
+  divider.onpointerdown({button:0,isPrimary:true,pointerId:1,preventDefault(){}});
+  divider.onpointermove({pointerId:1,clientX:targetX});
+  divider.onpointermove({pointerId:2,clientX:99});
+  assert.equal(S.compareSplitRatio,targetX/100);
+ }
+});

@@ -48,6 +48,17 @@ class AudioCloneControlsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.app.speaker_sample_url('assets/role-studio/voices/../../settings.json', 'test-user')
 
+    def test_speech_resolves_all_local_speakers_as_current_user_in_mention_order(self):
+        entry = {'model':'fixture-speech','baseUrl':'https://fixture.example'}
+        speakers = [{'id':str(i),'slot':i,'voiceUrl':f'/media/sample-{i}.wav'} for i in range(1, 8)]
+        composer = {'mode':'speech', 'speakers':speakers}
+        with patch.object(self.app, 'speaker_sample_url', side_effect=lambda path, owner: owner + path):
+            prepared = self.app.prepare_audio_composition('workspace-user', entry, {
+                'text':'{{Voice 7}} 开场 {{Voice 3}} 接话', 'mode':'speech', 'audioComposer':composer})
+        self.assertEqual(prepared['text'], '{{Voice 1}} 开场 {{Voice 2}} 接话')
+        self.assertEqual([s['voiceUrl'] for s in prepared['audioComposer']['speakerInputs']],
+                         [f'workspace-user/media/sample-{i}.wav' for i in (7,3,1,2,4,5,6)])
+
     def test_model_and_route_select_design_method(self):
         for model in ('speech-2.8-hd', 'speech-2.8-turbo'):
             self.assertEqual(self.caps(model, native=True)['designModes'], ['clone'])

@@ -130,7 +130,7 @@
     let menuStart, menuEnd, menuOwner, category, replaced, dragChip;
     const active = () => {
       const node = api.owner();
-      return node && ['image','model','output','audio'].includes(node.dataset.node) ? node : null;
+      return node && ['image','model','output','audio','script'].includes(node.dataset.node) ? node : null;
     };
     const refsOf = node => JSON.parse(node?.dataset.mediaPromptMentions || '[]').sort((a,b) => a.start - b.start);
     function saveRefs(node, refs) {
@@ -220,7 +220,7 @@
       if (!node) return;
       close();
       menuStart = start; menuEnd = end; menuOwner = node; replaced = previous;
-      const only = node.dataset.node === 'image' ? ['image'] : node.dataset.node === 'audio' ? ['audio'] : Object.keys(names);
+      const only = ['image','script'].includes(node.dataset.node) ? ['image'] : node.dataset.node === 'audio' ? ['audio'] : Object.keys(names);
       category = '';
       menu = element('div','pm-menu');
       menu.setAttribute('role','dialog');

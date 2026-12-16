@@ -170,7 +170,7 @@ async function main() {
     await page.locator('.cah-popover-attach button').filter({hasText:'本地上传'}).click();
     await (await opening).setFiles({name:'参考原图.png',mimeType:'image/png',buffer:Buffer.from(reference,'base64')});
     await page.locator('.cah-attachment').waitFor();
-    await page.getByRole('button',{name:'手动生成',exact:true}).click();
+    await page.getByRole('button',{name:'智能生成',exact:true}).click();
     await page.locator('.cah-popover-gen button').filter({hasText:'自动生成'}).click();
     const request = '请用图片模型甲和图片模型乙使用同一参考图和提示词，分别生成一张，汇总结果。';
     await page.getByRole('textbox',{name:'描述你的创作灵感'}).fill(request);
@@ -225,7 +225,7 @@ async function main() {
     await page.locator('.image-node[data-node-id=ref-4]').waitFor({state:'attached'});
     await page.locator('#agentOrb').click();
     await page.locator('#agentGenBtn').click();
-    await page.locator('#agentGenMenu button').filter({hasText:'手动生成'}).click();
+    await page.locator('#agentGenMenu button').filter({hasText:'智能生成'}).click();
     await page.locator('#agentInput').fill(request);
     await page.locator('#agentInput').press('Enter');
     for (const [i, index] of [0, 1, 0].entries()) {
@@ -306,6 +306,8 @@ async function main() {
     const previousCallCount = calls.length;
     await page.goto(origin + '/?project=' + manual.id);
     await page.locator('#agentOrb').click();
+    await page.locator('#agentGenBtn').click();
+    await page.locator('#agentGenMenu button').filter({hasText:'手动生成'}).click();
     await page.locator('#agentInput').fill('手动图片节点验收');
     await page.locator('#agentInput').press('Enter');
     await page.getByText('手动图片节点已准备。',{exact:false}).last().waitFor();

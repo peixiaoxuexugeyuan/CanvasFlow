@@ -61,7 +61,8 @@ async function exerciseExpandedDock(page, origin, access) {
   const audioUrl = (await recording.json()).media.url;
   const result = await page.request.post(origin + '/api/projects', {headers:access.headers, data:{
     projectName:'展开输入框测试', zoom:.55, edges:[{id:'linked',source:'source',target:'rich'}],
-    nodes:[...types.map((type, index) => ({id:type, type, title:type, left:80 + 420 * index, top:100})),
+    // Give the floating toolbars room above this row of adjacent card titles.
+    nodes:[...types.map((type, index) => ({id:type, type, title:type, left:80 + 420 * index, top:170})),
       {id:'source',type:'image',title:'参考图',previewMedia:media,left:80,top:565},
       {id:'recording',type:'audio',title:'配音素材',audioUrl,trackId:'fixture-recording',left:1250,top:565},
       {id:'rich',type:'image',title:'带引用的图片',left:600,top:565,mediaPrompt:'参考 @图片1 之后',

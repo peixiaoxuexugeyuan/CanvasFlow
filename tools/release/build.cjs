@@ -28,6 +28,10 @@ function removeDirectorDebug(code) {
     if (n.type === 'IfStatement' && member(n.test, 'window', '__dtPixelProbeWanted')) {
       ranges.push([n.start, n.end]); removedDebug.push('pixelProbe'); return;
     }
+    if (member(n, 'window', '__dtPixelProbeWanted')) {
+      ranges.push([n.start, n.end, 'false']);
+      return;
+    }
     if (n.type === 'AssignmentExpression' && member(n.left, 'window', 'CanvasFlowDirector') && n.right.type === 'ObjectExpression') {
       const props = n.right.properties, index = props.findIndex(p => p.key?.name === 'debug');
       if (index >= 0) {
@@ -43,7 +47,9 @@ function removeDirectorDebug(code) {
   }
   walk(tree);
   if (removedDebug.length !== 3) throw Error('Director debug structure changed; review the build transform');
-  for (const [start, end] of ranges.sort((a,b) => b[0]-a[0])) code = code.slice(0,start)+code.slice(end);
+  for (const [start, end, replacement = ''] of ranges.sort((a,b) => b[0]-a[0])) {
+    code = code.slice(0,start) + replacement + code.slice(end);
+  }
   acorn.parse(code,{ecmaVersion:'latest'});
   return code;
 }
@@ -56,6 +62,8 @@ async function transform(relative, input) {
     return Buffer.from(protectedBuild ? require('./protection.cjs')(result.code, extension === '.mjs') : result.code);
   }
   if (own && extension === '.css') {
+    // CleanCSS 5 does not handle the native nesting in the director theme.
+    if (relative === 'director-previs.css') return input;
     const result = new CleanCSS({level:0,sourceMap:false,rebase:false}).minify(input.toString());
     if (result.errors.length) throw Error(relative + ': ' + result.errors.join('; '));
     return Buffer.from(result.styles);

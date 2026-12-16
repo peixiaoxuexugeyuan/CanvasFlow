@@ -16,7 +16,7 @@ test('the exported JSON preserves editable project data and omits account metada
   let output, clicked = false;
   const context = {state,graphSnapshot:()=>graph,Blob,JSON,requireCurrentProject:()=>true,
     URL:{createObjectURL(blob){output=blob;return 'blob:test';}},document:{createElement:()=>({click(){clicked=true;}})},setTimeout(){},showToast(){}};
-  vm.runInNewContext(readFunction('projectSnapshot')+'\n'+readFunction('exportProject')+'\nexportProject()',context);
+  vm.runInNewContext(readFunction('savedCanvasViewport')+'\n'+readFunction('projectSnapshot')+'\n'+readFunction('exportProject')+'\nexportProject()',context);
   assert.equal(clicked,true);
   assert.deepEqual(JSON.parse(await output.text()),{
     projectId:'p',projectName:'导出测试',description:'描述',nodeCount:1,zoom:.7,panX:12,panY:-10,

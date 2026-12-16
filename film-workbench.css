@@ -60,3 +60,9 @@
 .film-version-choice label > span { display: grid; gap: 4px; min-width: 0; }
 .film-version-choice small { overflow-wrap: anywhere; }
 .film-version-choice > button { align-self: flex-end; }
+.film-sequence-import { bottom: auto; max-height: calc(100% - 80px); }
+.film-sequence-import header strong { overflow-wrap: anywhere; }
+.film-sequence-clips { overflow: auto; min-height: 0; margin: 0; padding-left: 2em; }
+.film-sequence-clips li { padding: 8px 0; border-bottom: 1px solid #ffffff18; font-size: 13px; overflow-wrap: anywhere; }
+.film-sequence-clips small { margin-left: 8px; color: #a0afc5; }
+.film-sequence-import > button { align-self: flex-end; }

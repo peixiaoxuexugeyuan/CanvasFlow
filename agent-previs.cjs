@@ -11,11 +11,12 @@ try {
   }, project);
   let response;
   if (action === 'schema') {
-    response = {instructions:director.request({project:scene, prompt:'准备编辑当前场景'})};
+    response = {instructions:director.request({project:scene, prompt:'准备编辑当前场景',mediaOutputs:false})};
   } else if (action === 'apply') {
     const result = director.apply(scene, {operations}, animation);
+    if(result.outputs.length)throw Error('请在导演台或预演台的场景助手中执行媒体输出');
     response = {project:result.project, created:result.created, changed:result.changed, operations:result.operations,
-      issues:director.inspect(result.project, animation).issues};
+      issues:director.inspect(result.project, animation).issues,...(result.read?{scene:director.sceneContext(result.project)}:{})};
   } else {
     response = {scene:director.sceneContext(scene), issues:director.inspect(scene, animation).issues};
   }

@@ -1,17 +1,92 @@
 """Agent regression tests: disposable accounts, fake keys and loopback upstream only."""
 import io
+import base64
+import importlib.util
 import json
 import threading
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 import agent_runtime as agent
+import server
 import test_security_audit as fixture
 
 
+class AgentPreferencePromptBridgeTests(unittest.TestCase):
+    def test_independent_text_generation_uses_preferences_in_its_billed_model_prompt(self):
+        prompts = []
+
+        def capture_billed_call(user, entry, prompt, callback, max_tokens=0):
+            prompts.append(prompt)
+            return 'fixture response', None
+
+        with patch.object(server, 'agent_billed_call', side_effect=capture_billed_call):
+            ctx = server.build_agent_ctx(
+                {'id':'alice'}, {'nodes':[], 'edges':[]}, {'id':'mock', 'model':'mock'},
+                preferences={'practice':'提示词先写镜头，再写光线', 'memories':['默认冷色调']})
+            result = ctx['generate_text']('请改写这段画面描述')
+
+        self.assertEqual(result, ('fixture response', None))
+        self.assertEqual(len(prompts), 1)
+        self.assertIn('提示词先写镜头，再写光线', prompts[0])
+        self.assertIn('默认冷色调', prompts[0])
+        self.assertIn('本轮要求：\n请改写这段画面描述', prompts[0])
+
+
+class AgentAttachmentReviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._previous_storage=os.environ.get('CANVASFLOW_DATA_DIR')
+        cls._temp_storage=tempfile.TemporaryDirectory(prefix='agent-attachments-')
+        os.environ['CANVASFLOW_DATA_DIR']=cls._temp_storage.name
+        spec=importlib.util.spec_from_file_location('isolated_agent_attachment_server',Path(__file__).resolve().parents[1]/'server.py')
+        cls.attachment_server=importlib.util.module_from_spec(spec);spec.loader.exec_module(cls.attachment_server)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.attachment_server._STARTUP_DATA_LEASE.close()
+        cls._temp_storage.cleanup()
+        if cls._previous_storage is None:os.environ.pop('CANVASFLOW_DATA_DIR',None)
+        else:os.environ['CANVASFLOW_DATA_DIR']=cls._previous_storage
+        super().tearDownClass()
+
+    def test_ephemeral_agent_attachment_text_and_bounds(self):
+        raw=base64.b64encode(b'attachment text').decode()
+        self.assertEqual(self.attachment_server.agent_attachment_text({'attachments':[{'name':'notes.txt','data':raw}]}),
+                         [{'name':'notes.txt','text':'attachment text'}])
+        files = [{'name':f'{i}.txt','data':raw} for i in range(12)]
+        texts = self.attachment_server.agent_attachment_text({'attachments':files})
+        self.assertEqual([item['name'] for item in texts], [item['name'] for item in files])
+        with self.assertRaisesRegex(ValueError,'暂不支持此附件格式'):
+            self.attachment_server.agent_attachment_text({'attachments':[{'name':'bad.exe','data':raw}]})
+        with self.assertRaisesRegex(ValueError,'内容无效'):
+            self.attachment_server.agent_attachment_text({'attachments':[{'name':'bad.txt','data':'!!!'}]})
+
+    def test_docx_attachment_extracts_text(self):
+        from zipfile import ZipFile, ZIP_DEFLATED
+        output=io.BytesIO()
+        document='<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>中文段落</w:t></w:r></w:p></w:body></w:document>'
+        with ZipFile(output,'w',ZIP_DEFLATED) as archive:archive.writestr('word/document.xml',document)
+        data=base64.b64encode(output.getvalue()).decode()
+        self.assertEqual(self.attachment_server.agent_attachment_text({'attachments':[{'name':'brief.docx','data':data}]}),
+                         [{'name':'brief.docx','text':'中文段落'}])
+
+
 class AgentRuntimeReviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixture.SecurityAuditTests.setUpClass.__func__(cls)
+
+    @classmethod
+    def tearDownClass(cls):
+        fixture.SecurityAuditTests.tearDownClass.__func__(cls)
+
     def call(self, id, name, **args):
         return {'id': id, 'name': name, 'arguments': json.dumps(args)}
 
@@ -97,6 +172,36 @@ class AgentRuntimeReviewTests(unittest.TestCase):
         list(agent.run_agent_loop(messages=history, system='rules', chat=reply, ctx={}))
         self.assertEqual(history[1:-2], saved)
         self.assertEqual(history[-1]['content'], 'done')
+
+
+class AgentAttachmentIsolationTests(unittest.TestCase):
+    def test_attachment_text_is_model_only_not_session_history(self):
+        import server as source
+        class Probe:
+            def __init__(self):self.sent=[];self.saved=None
+            def workspace_scope(self,user):return ('workspace',True)
+            def request_workspace_id(self):return ''
+            @property
+            def server(self):return None
+            def send_json(self,*args,**kwargs):raise AssertionError(('unexpected-json',args))
+            def start_sse(self):pass
+            def send_sse(self,event):pass
+        probe=Probe()
+        incoming={'message':'Summarize','preferences':{'practice':'use short shots'},'attachments':[{'name':'secret.txt','data':base64.b64encode(b'one-time secret').decode()}]}
+        brain={'id':'local','name':'mock'}
+        with patch.object(source,'agent_resolve_model',return_value=(brain,None)), \
+             patch.object(source,'agent_chat_quote',return_value={'canAfford':True}), \
+             patch.object(source,'build_agent_ctx',return_value={}), \
+             patch.object(source,'canvas_agent_system_prompt',return_value='rules'), \
+             patch.object(source,'model_supports_vision',return_value=False), \
+             patch.object(source,'agent_billed_chat',side_effect=lambda user,brain,messages,tools: (probe.sent.append(json.loads(json.dumps(messages))) or iter([('text','ok')]))), \
+             patch.object(source,'save_agent_session',side_effect=lambda session,**kwargs:setattr(probe,'saved',json.loads(json.dumps(session)))):
+            source.Handler._agent_chat_locked(probe,{'id':'alice'},incoming,'new-session')
+        self.assertTrue(probe.sent)
+        self.assertIn('one-time secret',json.dumps(probe.sent,ensure_ascii=False))
+        self.assertNotIn('one-time secret',json.dumps(probe.saved,ensure_ascii=False))
+        self.assertIn('use short shots',json.dumps(probe.sent,ensure_ascii=False))
+        self.assertNotIn('use short shots',json.dumps(probe.saved,ensure_ascii=False))
 
 
 class AgentHTTPReviewTests(unittest.TestCase):

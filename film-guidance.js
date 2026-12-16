@@ -211,9 +211,6 @@
     if (target) api.setOpen(target.id, !api.openState(target.id));
     sync();
   });
-  // The attached dock is clamped to the viewport. Track the actual reveal height
-  // so its controls stay on screen throughout the transition, including reversals.
-  new ResizeObserver(() => bridge()?.positionDock()).observe(row);
   function bindSession(dialog, target) {
     const entry = { id: target.id, project: bridge().projectId(), close: () => dialog.close() };
     session = entry;

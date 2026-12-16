@@ -43,7 +43,7 @@ async function clickWithOverlap(target) {
 
 async function assertAboveCanvasControls(panel) {
   const layers = await panel.evaluate(el => {
-    const controls = ['#canvasMiniMap', '.canvas-toolbar-row'].map(selector => document.querySelector(selector));
+    const controls = ['#canvasMiniMap', '.canvas-toolbar-left #roleLibraryBtn'].map(selector => document.querySelector(selector));
     return controls.map(control => {
       const r = control.getBoundingClientRect();
       const x = r.x + r.width / 2, y = r.y + r.height / 2;
@@ -109,11 +109,15 @@ async function exerciseLightOrb(page, light) {
       seen.add(await orbFrame(orb));
     }
     assert.ok(seen.size >= 6, `${view}: 8 distinct pointer positions produced only ${seen.size} preview frames`);
+    const readMain = () => light.locator('[data-rl-main-controls] input[type=number]').evaluateAll(inputs => inputs.map(input => input.valueAsNumber));
+    const angles = await readMain();
+    assert.ok(angles.some(value => value !== 0 && value % 45 !== 0), 'a small drag must allow intermediate angles');
     const held = await orbFrame(orb);
     await page.mouse.up();
-    assert.ok(await mainFront.evaluate(el => el.classList.contains('is-active')), 'a short drag settles at the nearest direction');
     const settled = await settledOrbFrame(orb);
-    assert.ok(held !== settled, 'the free position snaps to a discrete light direction on release');
+    assert.deepEqual(await readMain(), angles, 'release retains the freely chosen angles');
+    assert.ok(held === settled, 'releasing the pointer does not move the light to a preset');
+    assert.equal(await light.locator('[data-rl-dir].is-active').count(), 0);
     await page.mouse.move(x(.3), y(.2));
     assert.ok((await orbFrame(orb)) === settled, 'hover after release must not move the light');
     assert.ok(await light.locator('[data-rl-stage]:not(.is-inactive)').isVisible(), `${view} light drag activates the scene`);
@@ -129,6 +133,7 @@ async function exerciseLightOrb(page, light) {
   }
   await light.locator('[data-rl-reset]').click();
   await rim.click();
+  Object.assign(frame, await orb.boundingBox());
   await settledOrbFrame(orb);
   // In the default perspective view the rear light projects to (147, 80) in a 200px preview.
   await page.mouse.move(x(.735), y(.4));
@@ -139,6 +144,7 @@ async function exerciseLightOrb(page, light) {
   await page.mouse.up();
   assert.ok(await mainFront.evaluate(el => el.classList.contains('is-active')), 'rim drag must leave the main light in front');
   assert.equal(await rim.getAttribute('aria-checked'), 'true');
+  assert.notEqual(await light.locator('[data-rl-rim-num=rimYaw]').inputValue(), '0');
   assert.equal(await transform(), initialTransform);
   await light.locator('[data-rl-reset]').click();
 }
@@ -146,6 +152,9 @@ async function exerciseLightOrb(page, light) {
 async function exercise(page, theme) {
   await page.route(/^https?:/, route => route.abort());
   await page.addInitScript(({graph,theme})=>{
+    // Headless Shell has no on-device speech recognition service.
+    delete window.SpeechRecognition;
+    delete window.webkitSpeechRecognition;
     localStorage.setItem('canvasflow-theme', theme);
     localStorage.setItem('canvasflow-projects', JSON.stringify([graph]));
     localStorage.setItem('canvasflow-startup-animation', JSON.stringify({enabled:false}));
@@ -229,7 +238,7 @@ async function exercise(page, theme) {
   await videoDialog.getByRole('button', {name:'关闭视频预览'}).click();
   await videoDialog.waitFor({state:'hidden'});
   const edgesBefore = await page.evaluate(() => window.CanvasFlowConnections.getEdges());
-  await photo.locator('.media-preview').click();
+  await photo.locator('.node-title').click();
   await toolbar.locator('[data-quick-tool=relight]').click();
   await light.getByRole('button', {name:'顶部', exact:true}).click();
   assert.ok(await light.locator('footer [data-rl-model]').isDisabled());

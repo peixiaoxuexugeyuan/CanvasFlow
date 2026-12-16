@@ -10,10 +10,29 @@ const pathTitles={circle:'圆环路径',line:'直线路径',rectangle:'矩形路
 const pathIcons={circle:'<ellipse cx="8" cy="8" rx="6" ry="5"/>',line:'<path d="M2 14 14 2"/>',rectangle:'<rect x="2" y="3" width="12" height="10" rx="1"/>',pencil:'<path d="m2 12 4-7 4 5 4-7"/>',pen:'<path d="M2 13C2 2 14 14 14 3"/><rect x="1" y="12" width="2" height="2"/><rect x="13" y="2" width="2" height="2"/>'};
 let selected=new Set(),expanded=new Set(),axisExpanded=new Set(),clipboard=[],pathLines=[],drawing=null,dragCleanup=null,timeScrubCleanup=null,openMenu=null,valueEdit=null;
 const fps=()=>S.project.sequence.fps,duration=()=>S.project.sequence.durationFrames;
-const trackOf=id=>S.project.objectAnimationTracks.find(t=>t.objectId===id),objectOf=id=>S.project.objects.find(o=>o.id===id);
+const trackOf=id=>S.project.objectAnimationTracks.find(t=>t.objectId===id),objectOf=id=>S.project.objects.find(o=>o.id===id)||h.sceneGroupTarget?.(id);
 const allEntries=()=>S.project.objectAnimationTracks.flatMap(t=>A.entries(t));
-const sampled=obj=>A.sampleObject(obj,trackOf(obj.id),S.playhead),groupOf=label=>labels[label]||label;
-function track(id){let t=trackOf(id);if(!t){t={objectId:id,channels:{},keys:[]};S.project.objectAnimationTracks.push(t);}return A.normalizeTrack(t);}
+const groupOf=label=>labels[label]||label;
+function sampled(obj){
+ const t=trackOf(obj.id);
+ const value=A.sampleObject(obj,t,S.playhead);
+ if(obj.kind==='sceneGroup'&&!t)value.transform.position=h.groupRestPose(obj).center;
+ return value;
+}
+function track(id){
+ let t=trackOf(id);
+ if(!t){
+  t={objectId:id,channels:{},keys:[]};
+  const group=h.sceneGroupTarget?.(id);
+  if(group){
+   const rest=h.groupRestPose(group);
+   group.transform.position=rest.center;
+   t.memberOffsets=rest.offsets;
+  }
+  S.project.objectAnimationTracks.push(t);
+ }
+ return A.normalizeTrack(t);
+}
 function writable(id=S.selectedId){const obj=objectOf(id);if(!obj){toast('请先选择角色、道具或机位');return null;}if(window.DirectorCrowd?.inherited(S.project,id,'locked')||trackOf(id)?.locked){toast('此对象或轨道已锁定');return null;}return obj;}
 function init(){
  A.migrate(S.project);selected.clear();expanded.clear();axisExpanded.clear();clipboard=[];
@@ -37,7 +56,7 @@ function init(){
  S.el.timeline.addEventListener('click',click);S.el.shell.addEventListener('click',pathClick);S.el.shell.addEventListener('input',pathChange);S.el.shell.addEventListener('focusin',e=>{if(e.target.matches('[data-dtl-path-field],[data-dtl-path-vector]'))h.beginBatch?.();});S.el.shell.addEventListener('focusout',e=>{if(e.target.matches('[data-dtl-path-field],[data-dtl-path-vector]'))h.endBatch?.();});S.el.trackContent.addEventListener('pointerdown',pointerDown);
  S.el.timeline.addEventListener('focusin',e=>{if(!e.target.matches('[data-dtl-edit-value]'))return;if(valueEdit)h.endBatch?.();valueEdit={input:e.target,changed:false};h.beginBatch?.();});
  S.el.timeline.addEventListener('focusout',e=>{if(valueEdit?.input!==e.target)return;const changed=valueEdit.changed;valueEdit=null;h.endBatch?.();if(changed)refresh(true);});
- S.el.timeline.addEventListener('input',e=>{const input=e.target,channel=input.dataset.dtlEditValue;if(!channel||input.value===''||S.recording)return;const obj=writable(input.dataset.object),value=Number(input.value);if(!obj||!Number.isFinite(value))return;pushUndo();const previous=sampled(obj);A.write(obj,channel,value);const t=trackOf(obj.id);if(S.autoKey||t?.channels[channel]?.length){const dest=track(obj.id);if(S.autoKey&&S.playhead>0&&!dest.channels[channel]?.length)A.putKey(dest,channel,0,A.read(previous,channel));A.putKey(dest,channel,S.playhead,value,S.interpMode||'linear');}if(valueEdit)valueEdit.changed=true;persist();h.sampleAtFrame(S.playhead);updateUI();});
+ S.el.timeline.addEventListener('input',e=>{const input=e.target,channel=input.dataset.dtlEditValue;if(!channel||input.value===''||S.recording)return;const obj=writable(input.dataset.object),value=Number(input.value);if(!obj||!Number.isFinite(value))return;pushUndo();if(obj.kind==='sceneGroup')track(obj.id);const previous=sampled(obj);A.write(obj,channel,value);const t=trackOf(obj.id);if(obj.kind==='sceneGroup'||S.autoKey||t?.channels[channel]?.length){const dest=track(obj.id);if((obj.kind==='sceneGroup'||S.autoKey)&&S.playhead>0&&!dest.channels[channel]?.length)A.putKey(dest,channel,0,A.read(previous,channel));A.putKey(dest,channel,S.playhead,value,S.interpMode||'linear');}if(valueEdit)valueEdit.changed=true;persist();h.sampleAtFrame(S.playhead);updateUI();});
  S.el.timeline.addEventListener('keydown',e=>{if(!e.target.matches('[data-dtl-edit-value]'))return;if(e.key==='Enter')e.target.blur();if(e.key==='Escape')e.target.blur();});
  S.el.trackContent.addEventListener('dblclick',e=>{const row=e.target.closest('[data-dtl-channel]');if(row&&!e.target.closest('.dt-keyframe')){selectObject(row.dataset.object);setPlayhead(frameAt(e.clientX));keyframe(row.dataset.dtlChannel);}});
  S.el.trackContent.addEventListener('contextmenu',contextMenu);S.el.holder.addEventListener('pointerdown',drawPointer,true);S.el.holder.addEventListener('dblclick',e=>{if(drawing){e.preventDefault();e.stopPropagation();finishDraw();}},true);syncMeta();
@@ -97,6 +116,7 @@ function syncMeta(){
 }
 function timelineObjects(){
  const objects=S.project.objects.filter(o=>o.kind!=='camera'&&!!trackOf(o.id));
+ for(const group of S.project.sceneGroups||[])if(trackOf(group.id))objects.push(h.sceneGroupTarget(group.id));
  const camera=h.activeCameraObj();if(camera)objects.push(camera);
  return objects;
 }
@@ -110,7 +130,7 @@ function refresh(preserveLabels=false){
  for(const obj of visible){const t=trackOf(obj.id),ex=expanded.has(obj.id),active=S.selectedId===obj.id,master=obj.id===cam?.id;const range=A.trackRange(t);
  addRow(`<button class="dtl-chevron" data-dtl-expand="${esc(obj.id)}" aria-label="${ex?'收起':'展开'}${esc(obj.name)}属性" aria-expanded="${ex}">${ex?'⌄':'›'}</button><button class="dtl-track-name" data-dtl-select="${esc(obj.id)}" title="${esc(obj.name)}">${esc(master?'主机位 · '+obj.name:obj.name)}</button><button class="dtl-path-button" data-dtl-path-menu="${esc(obj.id)}">◎ 绘制轨迹</button>`,`${range&&range.end>range.start?`<div class="dtl-span ${active?'is-active':''}" style="left:${range.start*z}px;width:${(range.end-range.start)*z}px" data-dtl-range="${esc(obj.id)}" title="拖动动画区间；拖动两端调整时长"><i data-edge="start"></i><i data-edge="end"></i></div>`:''}`,'dtl-object-row'+(active?' is-selected':'')+(t?.muted?' is-muted':'')+(master?' dtl-master-row':''),`data-object="${esc(obj.id)}"`);
  if(!ex)continue;
- for(const group of obj.kind==='camera'?['position','rotation','target','fov']:obj.kind==='character'?['position','rotation','scale','pose']:['position','rotation','scale']){
+ for(const group of obj.kind==='camera'?['position','rotation','target','fov']:obj.kind==='character'?['position','rotation','scale','pose']:obj.kind==='sceneGroup'?['position']:['position','rotation','scale']){
  const valueInput=channel=>`<input class="dtl-channel-input" type="number" step="0.1" data-dtl-edit-value="${channel}" data-object="${esc(obj.id)}" aria-label="${esc(obj.name)} ${titles[group]} ${channel.includes('.')?channel.slice(-1).toUpperCase():''}" value="${A.read(sampled(obj),channel)}" ${t?.locked||window.DirectorCrowd?.inherited(S.project,obj.id,'locked')?'disabled':''}>`;const ch=A.channels(group),ee=t?A.entries(t,group):[],sub=axisExpanded.has(obj.id+group);
  const nav=`<button data-dtl-nav="-1" data-object="${esc(obj.id)}" data-group="${group}" title="上一${titles[group]}关键帧">‹</button><button class="dtl-key-toggle ${ee.some(e=>e.key.frame===S.playhead)?'is-active':''}" data-dtl-add-key="${group}" data-object="${esc(obj.id)}" title="在当前帧添加${titles[group]}关键帧">◆</button><button data-dtl-nav="1" data-object="${esc(obj.id)}" data-group="${group}" title="下一${titles[group]}关键帧">›</button>`;
  addRow(`<button class="dtl-property-name" data-dtl-axis-expand="${group}" data-object="${esc(obj.id)}">${ch.length>1?(sub?'⌄':'›'):''} ${titles[group]}</button><span class="dtl-key-nav">${nav}</span>${ch.length===1?valueInput(ch[0]):`<span class="dtl-channel-value" data-dtl-value="${group}" data-object="${esc(obj.id)}"></span>`}`,t?markers(t,group):'','dtl-property-row',`data-dtl-channel="${group}" data-object="${esc(obj.id)}"`);
@@ -137,25 +157,54 @@ function syncHeader(){const header=S.el.timeline?.querySelector('.dtl-header-rul
 function updateUI(){
  if(!S.el.timeline)return;syncMeta();syncHeader();
  const frameLabel=S.el.inspector.querySelector('.dt-obj-header-side strong');if(frameLabel)frameLabel.textContent=String(S.playhead);
- for(const b of S.el.trackLabels.querySelectorAll('[data-dtl-add-key]')){const t=trackOf(b.dataset.object);b.classList.toggle('is-active',!!t&&A.entries(t,b.dataset.dtlAddKey).some(e=>e.key.frame===S.playhead));}
+ for(const b of S.el.trackLabels.querySelectorAll('[data-dtl-add-key]')){
+   const group=b.dataset.dtlAddKey, t=trackOf(b.dataset.object);
+   const keys=t?A.entries(t,group):[],active=keys.some(e=>e.key.frame===S.playhead);
+   const [property, axis]=group.split('.');
+   const name=titles[group]||(titles[property] && axis ? titles[property]+' '+axis.toUpperCase() : group);
+   syncKeyButton(b,active,name);
+   const nav=b.closest('.dtl-key-nav');
+   if(nav)for(const arrow of nav.querySelectorAll('[data-dtl-nav]')){
+     arrow.disabled=adjacentFrame(keys, Number(arrow.dataset.dtlNav))===undefined;
+   }
+ }
  for(const input of S.el.trackLabels.querySelectorAll('[data-dtl-edit-value]')){if(document.activeElement!==input){const obj=objectOf(input.dataset.object);if(obj)input.value=Number(A.read(sampled(obj),input.dataset.dtlEditValue).toFixed(3));}}
  for(const node of S.el.trackLabels.querySelectorAll('[data-dtl-value]')){const obj=objectOf(node.dataset.object);if(obj)node.textContent=A.channels(node.dataset.dtlValue).map(c=>Number(A.read(sampled(obj),c).toFixed(2))).join(', ');}
  S.el.trackContent.querySelector('.dt-playhead')?.setAttribute('aria-valuenow',S.playhead);
  const obj=objectOf(S.selectedId);
- if(obj&&!drawing){const value=h.inspectorSample?.(obj)||sampled(obj);for(const input of S.el.inspector.querySelectorAll('[data-dt-axis]')){if(document.activeElement===input)continue;const channel=groupOf(input.dataset.dtProp)+'.'+input.dataset.dtAxis.toLowerCase();if(A.channels(channel).length)input.value=Number(A.read(value,channel).toFixed(3));}for(const b of S.el.inspector.querySelectorAll('[data-dt-keyframe]'))b.classList.toggle('is-active',hasKey(b.dataset.dtKeyframe));for(const input of S.el.inspector.querySelectorAll('[data-dt-range],[data-dt-range-value]')){const label=input.dataset.dtRange||input.dataset.dtRangeValue,ch=label==='视野角度 (FOV)'?'fov':label==='横滚 (Roll)'?'rotation.z':label==='统一缩放'?'scale.x':null;if(ch&&document.activeElement!==input)input.value=Number((A.read(value,ch)/(label==='统一缩放'?(h.uniformScaleBase?.(obj)||1):1)).toFixed(3));}}
+ if(obj&&!drawing){const value=h.inspectorSample?.(obj)||sampled(obj);for(const input of S.el.inspector.querySelectorAll('[data-dt-axis]')){if(document.activeElement===input)continue;const channel=groupOf(input.dataset.dtProp)+'.'+input.dataset.dtAxis.toLowerCase();if(A.channels(channel).length)input.value=Number(A.read(value,channel).toFixed(3));}for(const b of S.el.inspector.querySelectorAll('[data-dt-keyframe]'))syncKeyButton(b,hasKey(b.dataset.dtKeyframe),b.dataset.dtKeyframe);for(const input of S.el.inspector.querySelectorAll('[data-dt-range],[data-dt-range-value]')){const label=input.dataset.dtRange||input.dataset.dtRangeValue,ch=label==='视野角度 (FOV)'?'fov':label==='横滚 (Roll)'?'rotation.z':label==='统一缩放'?'scale.x':null;if(ch&&document.activeElement!==input)input.value=Number((A.read(value,ch)/(label==='统一缩放'?(h.uniformScaleBase?.(obj)||1):1)).toFixed(3));}}
  if(S.playing){const x=S.playhead*S.timelineZoom,v=S.el.trackScroll;if(x>v.scrollLeft+v.clientWidth-35||x<v.scrollLeft)v.scrollLeft=Math.max(0,x-v.clientWidth*.25);}
 }
 function hasKey(label){const t=trackOf(S.selectedId);return !!t&&A.entries(t,groupOf(label)).some(e=>e.key.frame===S.playhead);}
+function syncKeyButton(button,active,label){
+ button.classList.toggle('is-active',active);
+ button.setAttribute('aria-pressed',String(active));
+ button.title=(active?'移除':'添加')+'当前帧的'+label+'关键帧';
+ button.setAttribute('aria-label',label+'关键帧');
+}
+function toggleKeyframe(label){
+ if(S.readOnly||S.recording)return;
+ if(!hasKey(label))return keyframe(label);
+ const obj=writable();
+ if(!obj)return;
+ const t=trackOf(obj.id);
+ pushUndo();
+ for(const channel of A.channels(groupOf(label))){
+   if(t.channels[channel])t.channels[channel]=t.channels[channel].filter(key=>key.frame!==S.playhead);
+ }
+ h.sampleAtFrame(S.playhead);
+ persist();refresh();renderInspector();
+}
 function keyframe(label='all',quiet=false){
  const obj=writable();if(!obj)return;if(!quiet)pushUndo();
- const t=track(obj.id),group=groupOf(label),value=sampled(obj),chs=label==='all'?['position','rotation','scale'].flatMap(A.channels):A.channels(group);
+ const t=track(obj.id),group=groupOf(label),value=sampled(obj),chs=label==='all'?(obj.kind==='sceneGroup'?['position']:['position','rotation','scale']).flatMap(A.channels):A.channels(group);
  for(const ch of chs)A.putKey(t,ch,S.playhead,A.read(value,ch),S.interpMode||'linear');
  expanded.add(obj.id);persist();refresh();renderInspector();if(!quiet)toast('已添加'+(titles[group]||'变换')+'关键帧');
 }
 function edit(obj,label,previous){
  const group=groupOf(label),t=trackOf(obj.id);
- if(S.autoKey||(t&&A.entries(t,group).length))for(const ch of A.channels(group)){
-   const dest=track(obj.id);if(S.autoKey&&previous&&S.playhead>0&&!dest.channels[ch]?.length)A.putKey(dest,ch,0,A.read(previous,ch),S.interpMode||'linear');
+ if(obj.kind==='sceneGroup'||S.autoKey||(t&&A.entries(t,group).length))for(const ch of A.channels(group)){
+   const dest=track(obj.id);if((obj.kind==='sceneGroup'||S.autoKey)&&previous&&S.playhead>0&&!dest.channels[ch]?.length)A.putKey(dest,ch,0,A.read(previous,ch),S.interpMode||'linear');
    A.putKey(dest,ch,S.playhead,A.read(obj,ch),S.interpMode||'linear');
  }
  persist();refresh();
@@ -170,7 +219,23 @@ function paste(){
  persist();refresh();h.sampleAtFrame(S.playhead);toast('已粘贴关键帧');
 }
 function removeKeys(){const ee=selectedEntries().filter(e=>!e.track.locked&&!window.DirectorCrowd?.inherited(S.project,e.track.objectId,'locked'));if(!ee.length)return toast('没有可删除的关键帧');pushUndo();const ids=new Set(ee.map(e=>e.key.id));for(const t of S.project.objectAnimationTracks)for(const ch of Object.keys(t.channels))t.channels[ch]=t.channels[ch].filter(k=>!ids.has(k.id));selected.clear();persist();refresh();h.sampleAtFrame(S.playhead);}
-function navigate(dir,objectId=S.selectedId,group){const t=trackOf(objectId),frames=[...new Set((t?A.entries(t,group):allEntries()).map(e=>e.key.frame))].sort((a,b)=>a-b);const f=dir>0?frames.find(f=>f>S.playhead):frames.reverse().find(f=>f<S.playhead);if(f!==undefined)setPlayhead(f);}
+function adjacentFrame(keys,dir){
+ let next;
+ const end=duration();
+ for(const {key:{frame}} of keys){
+   if(frame>=end)continue;
+   if(dir>0 ? frame>S.playhead && (next===undefined||frame<next) : frame<S.playhead && (next===undefined||frame>next))next=frame;
+ }
+ return next;
+}
+function navigate(dir,objectId=S.selectedId,group){
+ const t=trackOf(objectId);
+ const keys=t?A.entries(t,group):objectId?[]:allEntries();
+ const frame=adjacentFrame(keys,dir);
+ if(frame===undefined)return;
+ if(objectId&&objectId!==S.selectedId)selectObject(objectId);
+ setPlaying(false);setPlayhead(frame);
+}
 function interpolate(mode){S.interpMode=mode;const ee=selectedEntries();if(ee.length){pushUndo();ee.forEach(e=>{if(!e.track.locked&&!window.DirectorCrowd?.inherited(S.project,e.track.objectId,'locked'))e.key.interp=mode;});persist();refresh();}}
 function frameAt(x){return A.clamp(Math.round((x-S.el.trackContent.getBoundingClientRect().left)/S.timelineZoom),0,duration()-1);}
 function gesture(e,onMove,onEnd){
@@ -204,7 +269,7 @@ function click(e){const b=e.target.closest('button');if(!b||S.recording)return;c
  if(d.dtlExpand){expanded.has(d.dtlExpand)?expanded.delete(d.dtlExpand):expanded.add(d.dtlExpand);refresh();}
  if(d.dtlSelect)selectObject(d.dtlSelect);
  if(d.dtlAxisExpand){const key=d.object+d.dtlAxisExpand;axisExpanded.has(key)?axisExpanded.delete(key):axisExpanded.add(key);refresh();}
- if(d.dtlAddKey){selectObject(d.object);keyframe(d.dtlAddKey);}
+ if(d.dtlAddKey){selectObject(d.object);toggleKeyframe(d.dtlAddKey);}
  if(d.dtlNav)navigate(Number(d.dtlNav),d.object,d.group);
  if(d.dtlTrack){const obj=writable();if(!obj)return;pushUndo();if(d.dtlTrack==='add'){track(obj.id);expanded.add(obj.id);}else{S.project.objectAnimationTracks=S.project.objectAnimationTracks.filter(t=>t.objectId!==obj.id);expanded.delete(obj.id);selected.clear();h.sampleAtFrame(S.playhead);}persist();refresh();renderInspector();}
  if(d.dtlMute){pushUndo();const t=track(d.dtlMute);t.muted=!t.muted;persist();refresh();h.sampleAtFrame(S.playhead);}
@@ -271,8 +336,21 @@ function finishDraw(){if(!drawing||drawing.points.length<2)return toast('至少�
 function cancelDraw(){if(!drawing)return false;drawing=null;dragCleanup?.();if(S.controls)S.controls.enabled=S.viewMode==='director';S.el.holder?.classList.remove('dtl-drawing');S.el.holder?.querySelector('.dtl-drawing-banner')?.remove();renderPaths();return true;}
 function escape(){if(openMenu){closeMenu();return true;}if(cancelDraw())return true;return S.pathEditor?.escape()||false;}
 function dispose(){if(valueEdit){valueEdit=null;h.endBatch?.();}timeScrubCleanup?.();cancelDraw();closeMenu();dragCleanup?.();clearLines();}
-function cut(){const obj=objectOf(S.selectedId),cam=obj?.kind==='camera'?obj:h.activeCameraObj();if(!cam)return toast('先添加机位');selectObject(cam.id);persist();refresh();}
-return {init,refresh,revealSelected,syncMeta,updateUI,track,trackOf,sampled,keyframe,hasKey,edit,copy,paste,removeKeys,navigate,interpolate,zoom,toggleMinimized,parseTime,setDuration,setRange,createPath,pathPanel,commitPath,renderPaths,syncPathVisibility,escape,dispose,cut,expanded,
+function cut(){
+ if(S.recording||S.readOnly)return;
+ const cam=writable();
+ if(cam?.kind!=='camera')return;
+ const frame=Math.floor(S.playhead),project=S.project;
+ if(project.cameraTrack.clips.some(clip=>clip.startFrame===frame&&clip.cameraId===cam.id))return;
+ pushUndo();
+ if(frame>0&&!project.cameraTrack.clips.length){
+   const first=project.objects.find(o=>o.kind==='camera'&&o.id!==cam.id)||cam;
+   A.cutCamera(project,first.id,0);
+ }
+ A.cutCamera(project,cam.id,frame);
+ persist();refresh();toast('已将'+cam.name+'切入成片时间轴');
+}
+return {init,refresh,revealSelected,syncMeta,updateUI,track,trackOf,sampled,keyframe,toggleKeyframe,hasKey,edit,copy,paste,removeKeys,navigate,interpolate,zoom,toggleMinimized,parseTime,setDuration,setRange,createPath,pathPanel,commitPath,renderPaths,syncPathVisibility,escape,dispose,cut,expanded,
  saveSettings(){Object.assign(S.project.timeline,{zoom:S.timelineZoom,loop:S.loopWorkArea,autoKey:S.autoKey,height:parseFloat(S.el.timeline?.style.height)||S.el.timeline?.offsetHeight||128});persist();},
  selectionChanged(){if(selected.size && allEntries().some(e=>selected.has(e.key.id)&&e.track.objectId!==S.selectedId))selected.clear();if(S.el.timeline){refresh();revealSelected();}},isDrawing:()=>!!drawing};
 };

@@ -223,8 +223,7 @@
       return model;
     }
 
-    function prepareReferences(draft, slot, model, outfits, preview, half, stylingSource) {
-      const max = model.maxReferences ?? Infinity;
+    function prepareReferences(draft, slot, outfits, preview, half, stylingSource) {
       const sources=previewSources();
       const full = draft.assets[0] || supplied[0] || sources[0];
       const portrait = draft.assets[1] || supplied[1] || sources[1];
@@ -236,47 +235,26 @@
       const sourceCandidates = [...new Set([stylingSource,...preferred,...originals,...supplied].filter(Boolean))];
       const primary = sourceCandidates[0];
       const candidates = sourceCandidates.filter(url=>url===primary || !outfits.includes(url));
-      if (outfits.length && max < 1) throw Error('此模型无法接收服装参考图，请选择支持参考图的模型。');
-      if (candidates.length && max < 1) throw Error('生成已有角色需要保留身份参考图，请选择能接收参考图的图片模型。');
-      const garmentRefs = outfits.filter(url=>url!==primary);
-      const required = Number(!!candidates.length) + garmentRefs.length;
-      if (required > max) {
-        const dressed = draft.half || preferred.find(url=>url && draft.generated.has(draft.assets.indexOf(url)));
-        if (dressed && max === 1 && outfits.length === 1) {
-          return {refs:[dressed], instructions:['参考图 1 是本次造型的角色，保持面部身份、体态和服装一致。'],
-            omittedReferences:[preview,...draft.visualReferences].filter(Boolean).map(ref=>ref.label)};
-        }
-        throw Error('此模型最多支持 '+max+' 张参考图，当前需要'+(candidates.length?'角色身份图和':'')+outfits.length+
-          ' 张服装参考图。请减少服装参考图或选择支持至少'+(required===2?'两':required)+'张参考图的模型。');
-      }
-      const available = max - garmentRefs.length;
-      const confirmed = primary && (primary===draft.half || [...draft.generated].some(i=>draft.assets[i]===primary));
-      const combined = preview && available === 1 && !outfits.includes(primary) && !confirmed;
-      if (combined) candidates.unshift(preview.url);
       const seen = new Set([...candidates,...outfits]);
       const supplements = [];
-      for (const ref of [...(preview && !combined ? [preview] : []), ...draft.visualReferences]) {
+      for (const ref of [preview, ...draft.visualReferences]) {
+        if (!ref) continue;
         if (!ref.url || seen.has(ref.url)) continue;
         seen.add(ref.url); supplements.push(ref);
       }
-      const selected = supplements.slice(0, Math.max(0,available - Number(!!candidates.length)));
-      const omittedReferences = supplements.slice(selected.length).map(ref=>ref.label);
-      const desired = Math.max(2,(model.minReferences || 0) - garmentRefs.length - selected.length);
-      const identity = candidates.slice(0, Math.min(desired,available-selected.length));
-      const refs = [...identity];
+      const refs = candidates.slice();
+      const identity = refs.slice();
       const instructions = identity.map((_,i)=>'参考图 '+(i+1)+' 用于保持角色身份、脸部特征和身形一致。');
-      if (combined) instructions[0]='参考图 1 同时用于保持角色身份并还原'+preview.label+'。';
       for (const url of outfits) {
         if (!refs.includes(url)) refs.push(url);
         const n = refs.indexOf(url)+1;
         instructions.push('参考图 '+n+(identity.includes(url)?' 同时用于服装、配饰和材质。':' 仅用于服装、配饰和材质，保留本角色的身份与面部特征。'));
       }
-      for (const ref of selected) {
+      for (const ref of supplements) {
         refs.push(ref.url);
         instructions.push('参考图 '+refs.length+' 用于还原'+ref.label+'，保留原角色身份。');
       }
-      if (refs.length < (model.minReferences || 0)) throw Error('此模型至少需要 '+model.minReferences+' 张参考图。');
-      return {refs, instructions, omittedReferences};
+      return {refs, instructions, omittedReferences:[]};
     }
 
     function acceptImage(draft,url,slot,half,modelId,view) {
@@ -324,7 +302,7 @@
       checkActive();
       const preview=await input.previewFor?.(slot);
       checkActive();
-      const {refs, instructions, omittedReferences} = prepareReferences(draft, slot, model, outfitsFor(input), preview?.url ? preview : null, half, input.stylingSource);
+      const {refs, instructions, omittedReferences} = prepareReferences(draft, slot, outfitsFor(input), preview?.url ? preview : null, half, input.stylingSource);
       omittedReferences.push(...(preview?.omitted||[]));
       const description = [
         role.name && '角色名：' + role.name,

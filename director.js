@@ -722,10 +722,12 @@
     return {
       version: 3,
       scene: {
-        scale: 1, position: [0, 0, 0], rotation: [0, 0, 0],
-        backgroundColor: '#7a7a7a', panoramaYaw: 0, panoramaRadius: 60,
+        scale: 3, position: [0, 0, 0], rotation: [0, 0, 0],
+        backgroundColor: '#060608', panoramaYaw: 0, panoramaRadius: 60,
+        directorHome: {eye:[17,10,18], target:[0,2.8,0]},
         showLabels: true, snapToGrid: false, showGround: true,
-        groundOpacity: 0.45, groundHeight: 0, gridColor: '#474747', gridOpacity: 0.6,
+        groundOpacity: 1, groundHeight: 0, groundSize:200, groundColor:'#535353', showGroundAxes:true,
+        gridSize:200, gridColor:'#262626', gridOpacity:0.6,
         aspectRatio: '自适应',
       },
       objects: [],            // { id,name,kind,visible,locked,color,transform{position/rotation/scale},bodyType,geometryType }
@@ -750,10 +752,27 @@
     const d = defaultProject();
     if(!Array.isArray(proj.objects))proj.objects=[];
     if(!Array.isArray(proj.cameras))proj.cameras=[];
-    proj.scene = Object.assign({}, d.scene, proj.scene || {});
+    const savedScene = proj.scene || {};
+    proj.scene = {...d.scene, scale:1, backgroundColor:'#7a7a7a', groundOpacity:0.45,
+      groundColor:'#232323', directorHome:null, ...savedScene};
+    if (savedScene.groundSize === 40 && savedScene.gridSize === 20) {
+      proj.scene.groundSize = d.scene.groundSize;
+      proj.scene.gridSize = d.scene.gridSize;
+      if (!savedScene.groundColor || savedScene.groundColor === '#0d1829') {
+        proj.scene.groundColor = d.scene.groundColor;
+        proj.scene.groundOpacity = savedScene.groundOpacity === 0.4 ? d.scene.groundOpacity : savedScene.groundOpacity ?? d.scene.groundOpacity;
+      }
+      if (!savedScene.gridColor || savedScene.gridColor === '#1e4d6a') {
+        proj.scene.gridColor = d.scene.gridColor;
+        proj.scene.gridOpacity = savedScene.gridOpacity === 0.8 ? d.scene.gridOpacity : savedScene.gridOpacity ?? d.scene.gridOpacity;
+      }
+    } else if (savedScene.gridSize == null && savedScene.gridColor === '#474747') {
+      // The old GridHelper drew #262626 before the inspector tint was applied.
+      proj.scene.gridColor = d.scene.gridColor;
+    }
     if (!proj.scene.backgroundColor) proj.scene.backgroundColor = d.scene.backgroundColor;
 
-    if (proj.scene.backgroundColor === '#363634') proj.scene.backgroundColor = '#7a7a7a';
+    
     for (const cam of proj.cameras || []) {
       if (cam.fov == null) cam.fov = 50;
       if (!Array.isArray(cam.target)) cam.target = [0, 1, 0];
@@ -796,7 +815,7 @@
     workArea: null, recording: false,
     undoStack: [], redoStack: [], batchDepth: 0, batchSnapshot: null,
     el: {}, raf: 0, dirty: false, camPreviewRaf: 0, hiddenTimer: 0, watchdog: 0, viewMode: 'director',
-    keyNudges: new Set(), sbTab: 'scene', groupCollapsed: new Set(),
+    keyNudges: new Set(), sbTab: 'scene', groupCollapsed: new Set(), filteredGroupCollapsed: new Set(),
   };
   const MAX_UNDO = 60;
 
@@ -839,6 +858,7 @@
   /* ---------- 持久化：写回画布节点（director-project-change 事件）---------- */
   let persistTimer = 0;
   function persist(immediate) {
+    S.sceneRevision=(S.sceneRevision||0)+1;
     if (!S.nodeEl||S.readOnly||S.viewportReady===false) return;
     clearTimeout(persistTimer);
     const write = () => {
@@ -942,7 +962,6 @@
             <button type="button" data-dt-sbrail="pano" title="全景图">${ICONS.panorama}</button>
             <button type="button" data-dt-sbrail="aspect" title="选择画幅比例">${ICONS.frameRatio}</button>
             <button type="button" data-dt-sbshot title="当前视角截图">${ICONS.photoCam}</button>
-            <button type="button" data-dt-sbblender title="Blender 本地建模" aria-label="Blender 本地建模">${ICONS.cube}</button>
             <button type="button" data-dt-sbfs title="全屏">${ICONS.fullscreen}</button>
           </div>
           <section class="director-panel dt-sb-panel" id="dtSbPanel">
@@ -998,6 +1017,13 @@
               <span class="dt-compare-tag is-cam" id="dtCompareCamTag">机位视角<b>· 机位01</b></span>
             </div>
             <div class="dt-viewfinder" id="dtViewfinder" data-dt-viewfinder-label="机位01"></div>
+            <div class="dt-composition-shade" hidden aria-hidden="true"></div>
+            <div class="dt-composition-frame" hidden>
+              <div class="dt-composition-grid" aria-hidden="true" hidden></div>
+              <button type="button" class="dt-composition-toggle" aria-label="构图参考线" title="构图参考线" aria-pressed="false">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m6-16v16M3 9.3h18M3 14.7h18"/></svg>
+              </button>
+            </div>
             <div class="dt-aspect-frame-label" id="dtAspectFrameLabel" hidden>16:9</div>
             <div class="director-viewport-toolbar" role="toolbar" aria-label="3D视口快捷工具" hidden>
               <button type="button" data-dt-add="character" title="添加角色">${ICONS.personPlus}</button>
@@ -1061,7 +1087,15 @@
       treeSearch: shell.querySelector('#dtTreeSearch'), aspectBtn: shell.querySelector('#dtAspectBtn'),
       compareSplit: shell.querySelector('#dtCompareSplit'),
       compareCamTag: shell.querySelector('#dtCompareCamTag'), viewfinder: shell.querySelector('#dtViewfinder'),
+      compositionFrame: shell.querySelector('.dt-composition-frame'),
+      compositionShade: shell.querySelector('.dt-composition-shade'),
     };
+    const grid = S.el.compositionFrame.querySelector('.dt-composition-grid');
+    const toggle = S.el.compositionFrame.querySelector('button');
+    toggle.addEventListener('click', () => {
+      grid.hidden = !grid.hidden;
+      toggle.setAttribute('aria-pressed', String(!grid.hidden));
+    });
     return shell;
   }
 
@@ -1094,10 +1128,8 @@
       }
     }
     S.scene?.traverse(collect);
-    _aspectDim?.scene.traverse(collect);
     for (const resource of resources) dispose(resource);
     _camGizmoShared = null;
-    _aspectDim = null;
     const renderers=new Set([S.renderer,S.camPreviewRenderer,S.compareRenderer].filter(Boolean));
     for(const renderer of renderers){try{renderer.dispose();}catch(error){console.warn('[director] 释放渲染器失败',error);}try{renderer.forceContextLoss();}catch(error){console.warn('[director] 释放上下文失败',error);}renderer.domElement?.remove();}
     S.labelLayer?.remove();S.renderer=null;S.camPreviewRenderer=null;S.compareRenderer=null;S.scene=null;S.camera=null;S.controls=null;S.compass=null;S.envRoot=null;S.camPreviewCamera=null;S.labelLayer=null;
@@ -1159,8 +1191,10 @@
     S.grid = makeGrid(THREE);
     envRoot.add(S.grid);
 
-    const planeMat = new THREE.MeshBasicMaterial({ color: 0x232323, transparent: true, opacity: S.project.scene.groundOpacity != null ? S.project.scene.groundOpacity : 0.45, depthWrite: false });
-    S.groundPlane = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), planeMat);
+    const ground = S.project.scene;
+    const planeMat = new THREE.MeshBasicMaterial({ color:ground.groundColor, transparent:true, opacity:ground.groundOpacity ?? 0.45, depthWrite:false });
+    const groundSize = Math.min(200,Math.max(1,Number(ground.groundSize)||200));
+    S.groundPlane = new THREE.Mesh(new THREE.PlaneGeometry(groundSize,groundSize), planeMat);
     S.groundPlane.rotation.x = -Math.PI / 2;
     S.groundPlane.position.y = (S.project.scene.groundHeight || 0);
     S.groundPlane.userData.isGrid = true;
@@ -1183,8 +1217,14 @@
     // 相机控制
     CameraControls.install({ THREE });
     const controls = new CameraControls(camera, renderer.domElement);
-    controls.azimuthRotateSpeed = 0.4; controls.polarRotateSpeed = 0.4;
-    controls.dollyTo(6.4, true);
+    // Both axes use the viewport height as the reference distance for a full orbit.
+    controls.azimuthRotateSpeed = 1; controls.polarRotateSpeed = 1;
+    const home=S.project.scene.directorHome;
+    const validPosition=v=>Array.isArray(v)&&v.length===3&&v.every(Number.isFinite);
+    if (validPosition(home?.eye) && validPosition(home?.target)) {
+      controls.setLookAt(...home.eye,...home.target,false);
+      controls.update(0);
+    } else controls.dollyTo(6.4, true);
     S.controls = controls;
     S.clock = new THREE.Clock();
 
@@ -1247,18 +1287,23 @@
     // Required bodies always load first; unused bodies warm up one at a time.
     for (const key of authoredBodies) await loadSamBody(key);
     if(!S.open||viewportEpoch!==S.animationEpoch)return;
-    const allSamReady = (async()=>{ for (const key of allBodies) {
-      if (!S.open || viewportEpoch!==S.animationEpoch) return;
-      await loadSamBody(key);
-    } })();
-    allSamReady.then(() => {
-      if (S.open && viewportEpoch===S.animationEpoch && allBodies.every(key=>S.modelProtos[key])) toast('SAM 全系素体已就绪');
-    });
+    // A canvas generation loads additional bodies on demand when its scene plan requests them.
+    if (!S.backgroundScene) {
+      const allSamReady = (async()=>{ for (const key of allBodies) {
+        if (!S.open || viewportEpoch!==S.animationEpoch) return;
+        await loadSamBody(key);
+      } })();
+      allSamReady.then(() => {
+        if (S.open && viewportEpoch===S.animationEpoch && allBodies.every(key=>S.modelProtos[key])) toast('SAM 全系素体已就绪');
+      });
+    }
 
     for(const obj of S.project.objects.filter(o=>o.local&&o.modelUrl)){try{const proto=await loadStoredPrototype(obj);if(!S.open||viewportEpoch!==S.animationEpoch)return;S.modelProtos[obj.id]=proto;}catch(error){toast(obj.name+'：'+error.message);}}
-    bindViewportEvents();
-    animate();
-    startHiddenWatchdog();
+    if (!S.backgroundScene) {
+      bindViewportEvents();
+      animate();
+      startHiddenWatchdog();
+    }
     // WebGL 上下文丢失（显存耗尽/驱动重置）兜底：默认 canvas 合成成空白（用户看到"全白"）。
     // 恢复流程：强制 WebGLRenderer 重建上下文 → 全量重建场景对象（共享几何会重新上传一次）。
     renderer.domElement.addEventListener('webglcontextlost', (e) => {
@@ -1277,9 +1322,39 @@
   }
 
   function makeGrid(THREE) {
-    const g = new THREE.GridHelper(200, 200, 0x3a3a3a, 0x262626);
-    g.material.transparent = true;
-    g.material.opacity = S.project.scene.gridOpacity != null ? S.project.scene.gridOpacity : 0.6;
+    // Short segments keep foreground lines visible when the near plane cuts
+    // through the grid on ANGLE's software renderer.
+    const half=Math.min(100,Math.max(1,Math.round((Number(S.project.scene.gridSize)||200)/2)));
+    const segment=5, vertices=[];
+    for (let line=-half; line<=half; line++) {
+      for (let start=-half; start<half; start+=segment) {
+        const end=Math.min(half,start+segment);
+        vertices.push(line,0,start, line,0,end, start,0,line, end,0,line);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+    const material = new THREE.LineBasicMaterial({
+      color: S.project.scene.gridColor || '#262626', opacity: S.project.scene.gridOpacity ?? 0.6,
+      transparent: true, toneMapped: false
+    });
+    const g = new THREE.LineSegments(geometry, material);
+    if (S.project.scene.showGroundAxes) {
+      for (const [alongX,color] of [[true,0xcc2233],[false,0x2255cc]]) {
+        const coords=[];
+        for (let start=-half; start<half; start+=segment) {
+          const end=Math.min(half,start+segment);
+          if (alongX) coords.push(start,0,0,end,0,0);
+          else coords.push(0,0,start,0,0,end);
+        }
+        const axisGeometry=new THREE.BufferGeometry();
+        axisGeometry.setAttribute('position',new THREE.Float32BufferAttribute(coords,3));
+        const axis=new THREE.LineSegments(axisGeometry,new THREE.LineBasicMaterial({color,transparent:true,opacity:0.5,toneMapped:false}));
+        axis.renderOrder=2;
+        g.add(axis);
+      }
+    }
+    g.renderOrder = 1;
     g.position.y = (S.project.scene.groundHeight || 0) + 0.001;
     g.userData.isGrid = true;
     return g;
@@ -1357,8 +1432,13 @@
   // Bindings are resolved only after every actor/group has been sampled. Their
   // positions are converted through the scene graph, never taken from stale data.
   function cameraTargetPoint(camera, id, gaze=false) {
-    const target=S.project.objects.find(o=>o.id===id&&['character','group'].includes(o.kind));
+    const target=S.project.objects.find(o=>o.id===id&&['character','group','empty'].includes(o.kind));
     const mesh=target&&S.sceneObjects.get(id),parent=S.sceneObjects.get(camera.id)?.parent;
+    const mixed=!target && S.project.sceneGroups?.find(g=>g.id===id);
+    if (mixed && parent) {
+      const center=S.sampledObjects.get(id)?.transform.position || groupRestPose(mixed).center;
+      return parent.worldToLocal(S.envRoot.localToWorld(new S.three.Vector3().fromArray(center))).toArray();
+    }
     if(!mesh||!parent)return null;
     mesh.updateWorldMatrix(true,false);parent.updateWorldMatrix(true,false);
     const p=mesh.getWorldPosition(new S.three.Vector3());
@@ -1492,6 +1572,7 @@
     if (!THREE || !renderCam || !camObj) return;
     camObj = S.sampledObjects?.get(camObj.id) || camObj;
     renderCam.fov = Math.max(1, Math.min(179, camObj.fov || 50));
+    renderCam.zoom = Number.isFinite(camObj.zoom) && camObj.zoom > 0 ? camObj.zoom : 1;
     const g = S.sceneObjects.get(camObj.id);
     if (g) {
       renderCam.position.setFromMatrixPosition(g.matrixWorld);
@@ -1519,6 +1600,9 @@
     let mesh = null;
     if (obj.kind === 'group') {
       mesh = new THREE.Group(); mesh.name = obj.name || '分组'; mesh.userData.dtGroup = true;
+    } else if (obj.kind === 'empty') {
+      mesh = new THREE.Mesh(new THREE.OctahedronGeometry(0.18), new THREE.MeshBasicMaterial({color:0xffbe64, wireframe:true}));
+      mesh.userData.directorHelper = true;
     } else if (obj.local) {
       const proto=S.localModelProtosByUrl?.get(obj.modelUrl)||S.modelProtos?.[obj.id];if(!proto?.scene)return null;mesh=S.skeletonUtils.clone(proto.scene);
     } else if (obj.kind === 'character') {
@@ -1574,7 +1658,7 @@
     return g;
   }
   // Camera body and lens follow the supplied reference; optics use the same projection as the preview.
-  const CAM_LINE_COLOR = 0x527f99, CAM_LINE_OPACITY = 0.58, CAM_XI = 0.35;
+  const CAM_LINE_COLOR = 0x7ddcff, CAM_LINE_OPACITY = 0.36, CAMERA_MODEL_SCALE = 0.6;
   let _camGizmoShared = null;
   function migrateCameraAspects(proj) {
     // Freeze the old shared output ratio once; subsequent director framing changes never alter cameras.
@@ -1591,59 +1675,75 @@
   }
   function getCamGizmoShared(THREE) {
     if (_camGizmoShared?.THREE === THREE) return _camGizmoShared;
-    const Xi=CAM_XI,parts=[];
-    const gold=new THREE.MeshStandardMaterial({color:0xf0a817,emissive:0xf0a817,emissiveIntensity:.25,roughness:.65});
-    const dark=new THREE.MeshStandardMaterial({color:0x22252b,roughness:.48});
-    const rim=new THREE.MeshStandardMaterial({color:0x39424c,roughness:.5,metalness:.25});
-    const glass=new THREE.MeshStandardMaterial({color:0x101c2b,roughness:.25,metalness:.35});
-    const box=(size,position,material=gold)=>parts.push({geometry:new THREE.BoxGeometry(...size.map(v=>v*Xi)),material,position:position.map(v=>v*Xi)});
-    const cylinder=(radius,length,position,material,rotation=[Math.PI/2,0,0])=>parts.push({geometry:new THREE.CylinderGeometry(radius*Xi,radius*Xi,length*Xi,24),material,position:position.map(v=>v*Xi),rotation});
-    box([.68,1.1,.72],[0,-.02,-.8]);
-    box([.60,.45,.50],[0,.75,-.82]);
-    box([.60,.25,.28],[0,.60,-1.15]);
-    // The lens front is local z=0, also the render camera's optical origin.
-    cylinder(.31,.12,[0,0,-.36],rim);
-    cylinder(.26,.25,[0,0,-.20],dark);
-    cylinder(.29,.06,[0,0,-.045],rim);
-    cylinder(.225,.02,[0,0,-.01],glass);
-    cylinder(.10,.08,[0,.84,-.475],dark);
-    cylinder(.085,.06,[0,.62,-.48],dark);
-    cylinder(.09,.035,[-.355,.20,-.86],dark,[0,0,Math.PI/2]);
+    const parts = [];
+    const finish = (color, roughness, metalness, extra = {}) =>
+      new THREE.MeshStandardMaterial({color, roughness, metalness, ...extra});
+    const gold = finish(0xff9f0a, .65, .1), grip = finish(0xd98500, .75, .1);
+    const silver = finish(0xaaaaaa, .2, .9), graphite = finish(0x3a3a3a, .4, .75);
+    const barrel = finish(0x181818, .3, .8), screen = finish(0x0a0a12, .02, .1);
+    const glass = finish(0x2244bb, .05, .3, {transparent:true, opacity:.55});
+    const led = new THREE.MeshStandardMaterial({color:0xff2200, emissive:0xff2200, emissiveIntensity:.8});
+    const part = (name, geometry, material, position, rotation) => parts.push({name, geometry, material, position, rotation});
+    const box = (name, material, size, position) => part(name, new THREE.BoxGeometry(...size), material, position);
+    const cylinder = (name, material, size, position, alongLens=false) =>
+      part(name, new THREE.CylinderGeometry(...size), material, position, alongLens ? [Math.PI/2,0,0] : null);
+    const ring = (name, material, size, position) => part(name, new THREE.TorusGeometry(...size), material, position);
+    box('body', gold, [.3,.22,.17], [-.02,0,-.195]);
+    box('handgrip', grip, [.1,.27,.17], [.19,-.015,-.195]);
+    box('viewfinder', gold, [.12,.055,.11], [-.055,.135,-.195]);
+    box('eyepiece', graphite, [.05,.038,.013], [-.055,.146,-.287]);
+    cylinder('shutter', silver, [.014,.017,.012,12], [.155,.126,-.116]);
+    cylinder('control-dial', graphite, [.028,.028,.016,14], [.065,.128,-.137]);
+    cylinder('mode-dial', graphite, [.033,.033,.018,14], [-.035,.128,-.14]);
+    ring('lens-mount', silver, [.065,.01,8,28], [0,-.01,-.105]);
+    part('mount-face', new THREE.CircleGeometry(.062,28), graphite, [0,-.01,-.106]);
+    cylinder('lens-base', barrel, [.068,.072,.036,22], [0,-.01,-.088], true);
+    cylinder('lens-barrel', barrel, [.062,.068,.039,22], [0,-.01,-.05], true);
+    ring('focus-ring', graphite, [.066,.0075,8,24], [0,-.01,-.062]);
+    ring('zoom-ring', graphite, [.066,.006,8,24], [0,-.01,-.039]);
+    cylinder('lens-front', barrel, [.054,.062,.028,22], [0,-.01,-.017], true);
+    ring('filter-ring', silver, [.056,.006,8,24], [0,-.01,-.002]);
+    part('lens-glass', new THREE.CircleGeometry(.05,24), glass, [0,-.01,0]);
+    box('rear-screen', screen, [.165,.12,.004], [-.02,-.02,-.284]);
+    cylinder('tripod-socket', silver, [.014,.014,.01,8], [.01,-.115,-.177]);
+    part('indicator', new THREE.SphereGeometry(.009,8,6), led, [.148,.064,-.107]);
+    box('port-cover', grip, [.011,.07,.08], [-.153,-.02,-.185]);
     const lineMat=new THREE.LineBasicMaterial({color:CAM_LINE_COLOR,transparent:true,opacity:CAM_LINE_OPACITY,depthWrite:false});
     const hitMat=new THREE.MeshBasicMaterial({transparent:true,opacity:0,depthWrite:false,colorWrite:false});
-    const hitGeo=new THREE.BoxGeometry(1.1*Xi+.08,1.65*Xi+.06,1.5*Xi+.08);
+    const hitGeo=new THREE.CylinderGeometry(.052,.05,.2,16);
     return _camGizmoShared={THREE,parts,lineMat,hitMat,hitGeo};
   }
   function makeCameraGizmo(THREE, obj) {
     const g=new THREE.Group(),shared=getCamGizmoShared(THREE);
-    const body=new THREE.Group();body.name='dt-camera-body';
+    const body=new THREE.Group();body.name='dt-camera-body';body.scale.setScalar(CAMERA_MODEL_SCALE);
     for(const part of shared.parts){
       const mesh=new THREE.Mesh(part.geometry,part.material);
-      mesh.position.fromArray(part.position);if(part.rotation)mesh.rotation.fromArray(part.rotation);
+      mesh.name=part.name;mesh.position.fromArray(part.position);if(part.rotation)mesh.rotation.fromArray(part.rotation);
       mesh.userData.dtObjectId=obj.id;body.add(mesh);
     }
     g.add(body);
     const frustumGroup=new THREE.Group();frustumGroup.name='dt-frustum';
     const frustumLines=[];
-    for(let i=0;i<8;i++){
+    for(let i=0;i<9;i++){
       const geo=new THREE.BufferGeometry();geo.setAttribute('position',new THREE.BufferAttribute(new Float32Array(6),3));
       const line=new THREE.Line(geo,shared.lineMat);frustumLines.push(line);frustumGroup.add(line);
     }
     g.add(frustumGroup);g.userData.frustumLines=frustumLines;
     updateCameraFrustum(g,obj);
     const hit=new THREE.Mesh(shared.hitGeo,shared.hitMat);
-    hit.position.set(0,.2*CAM_XI,-.65*CAM_XI);
+    hit.position.set(0,-.01,.1).multiplyScalar(CAMERA_MODEL_SCALE);hit.scale.setScalar(CAMERA_MODEL_SCALE);hit.rotation.x=Math.PI/2;
     hit.userData.dtObjectId=obj.id;hit.userData.isCameraHit=true;g.add(hit);
     return g;
   }
   function updateCameraFrustum(camGroup, obj) {
     if(!camGroup?.userData.frustumLines)return;
     const fov=Math.max(1,Math.min(179,obj.fov||50)),aspect=cameraAspect(obj);
-    const stamp=fov+':'+aspect;
+    const zoom=Number.isFinite(obj.zoom)&&obj.zoom>0?obj.zoom:1;
+    const stamp=[fov,aspect,zoom].join(':');
     if(camGroup.userData.frustumShape!==stamp){
-      const t=5.2*CAM_XI,h=Math.tan(fov*Math.PI/360)*t,w=h*aspect;
+      const t=4.5*CAMERA_MODEL_SCALE*Math.min(1,Math.max(.35,fov/90)),h=Math.tan(fov*Math.PI/360)*t/zoom,w=h*aspect;
       const origin=[0,0,0],corners=[[-w,h,t],[w,h,t],[w,-h,t],[-w,-h,t]];
-      const segs=[[origin,corners[0]],[origin,corners[1]],[origin,corners[2]],[origin,corners[3]],[corners[0],corners[1]],[corners[1],corners[2]],[corners[2],corners[3]],[corners[3],corners[0]]];
+      const segs=[[origin,corners[0]],[origin,corners[1]],[origin,corners[2]],[origin,corners[3]],[corners[0],corners[1]],[corners[1],corners[2]],[corners[2],corners[3]],[corners[3],corners[0]],[origin,[0,0,t]]];
       camGroup.userData.frustumLines.forEach((line,i)=>{
         const attr=line.geometry.attributes.position;attr.array.set([...segs[i][0],...segs[i][1]]);
         attr.needsUpdate=true;line.geometry.computeBoundingSphere();
@@ -1690,42 +1790,62 @@
   /* ---------- 动画采样：应用角色轨 + 对象关键帧轨 ---------- */
   function sampleAtFrame(frame) {
     if (!S.project || !S.three) return;
+    S.sampledFrame=frame;
+    S.sampledRevision=S.sceneRevision||0;
+    S.sampleSerial=(S.sampleSerial||0)+1;
     S.sampledObjects ||= new Map();
+    const tracks=S.sampleTracks ||= new Map();
+    tracks.clear();
+    for(const track of S.project.objectAnimationTracks)tracks.set(track.objectId,track);
     for (const obj of S.project.objects) {
       const mesh = S.sceneObjects.get(obj.id);
       if (!mesh) continue;
-      const track = timeline.trackOf(obj.id);
+      const track = tracks.get(obj.id);
       const value = Animation.sampleObject(obj, track, frame);
       S.sampledObjects.set(obj.id, value);
       applyTransform(mesh, value.transform, {keepQuaternion: obj.kind === 'camera', isCharacter: false});
+    }
+    S.scene?.updateMatrixWorld(true);
+    // Resolve the group after native transforms and before posing or aiming.
+    const groupPlaces=S.project.sceneGroups?.length ? sampleSceneGroups(frame) : null;
+    for (const obj of S.project.objects) {
+      const mesh=S.sceneObjects.get(obj.id),value=S.sampledObjects.get(obj.id);
+      if(!mesh||!value)continue;
+      const track=tracks.get(obj.id);
       if (obj.kind === 'character') {
-        const rig=S.rigs.get(obj.id);
+        const poseState=S.rigs.get(obj.id)||mesh.userData;
         const editingPose=!S.playing&&!S.recording&&S.charTab==='pose'&&S.selectedId===obj.id;
-        const walk=editingPose?null:Animation.samplePathWalk(obj,track,frame,S.project.sequence.fps);
+        const groupWalk=!track&&groupPlaces?.get(obj.id)?.moving;
+        let walk=null;
+        if(!editingPose)walk=groupWalk
+          ? {action:'walk',seconds:frame/S.project.sequence.fps}
+          : Animation.samplePathWalk(obj,track,frame,S.project.sequence.fps);
         if(walk){
           const neutral={...POSE_PRESETS[0].controls,'body.offsetY':obj.poseControls?.['body.offsetY']||0};
           for(const ch of Animation.channels('pose'))if(track?.channels?.[ch]?.length)neutral[ch.slice(5)]=value.poseControls[ch.slice(5)];
           applyPoseControls(obj,walk.action==='run'&&Rig.runControls?Rig.runControls(walk.seconds,neutral):Rig.walkControls(walk.seconds,neutral));
-          if(rig)rig.walking=true;
-        }else if(rig?.walking||Animation.entries(track||{channels:{}},'pose').length){
-          if(rig)rig.walking=false;applyPoseControls(obj,value.poseControls||{});
+          poseState.walking=true;
+        }else if(poseState.walking||(track&&Animation.entries(track,'pose').length)){
+          poseState.walking=false;applyPoseControls(obj,value.poseControls||{});
         }
       }
-    }
-    S.scene?.updateMatrixWorld(true);
-    // Cameras may precede their targets in project.objects; a second pass makes
-    // playback, arbitrary seeks and offline fractional-frame export identical.
-    for (const obj of S.project.objects.filter(o=>o.kind==='camera')) {
-      const mesh=S.sceneObjects.get(obj.id),value=S.sampledObjects.get(obj.id);if(!mesh||!value)continue;
-        const path = timeline.trackOf(obj.id)?.path;
-        if (path?.follow && !obj.cameraRotationAbsolute && obj.targetMode!=='object' && obj.targetMode!=='rotation') {
-          const yaw=value.transform.rotation[1]*Math.PI/180, p=value.transform.position;
-          value.target=[p[0]+Math.sin(yaw),p[1],p[2]+Math.cos(yaw)];value.transform.rotation[1]=0; // heading already encoded in target
+      if(obj.kind!=='camera')continue;
+      const path = track?.path;
+      if (path?.follow && !obj.cameraRotationAbsolute && obj.targetMode!=='object' && obj.targetMode!=='rotation') {
+        const yaw=value.transform.rotation[1]*Math.PI/180, p=value.transform.position;
+        value.target=[p[0]+Math.sin(yaw),p[1],p[2]+Math.cos(yaw)];value.transform.rotation[1]=0; // heading already encoded in target
+      }
+      resolveCameraBindings(value);
+      const place=groupPlaces?.get(obj.id);
+      if (place) {
+        if (value.target && value.targetMode!=='object') {
+          value.target=value.target.map((v,i)=>v+place.position[i]-value.transform.position[i]);
         }
-        resolveCameraBindings(value);
-        applyTransform(mesh,value.transform,{keepQuaternion:true});
-        orientCameraGizmo(mesh, value);
-        updateCameraFrustum(mesh, value);
+        value.transform.position=place.position;
+      }
+      applyTransform(mesh,value.transform,{keepQuaternion:true});
+      orientCameraGizmo(mesh, value);
+      updateCameraFrustum(mesh, value);
     }
     syncObjectGizmo();
     S.scene?.updateMatrixWorld(true);
@@ -2043,7 +2163,7 @@
         );
       }
     }
-    if (S.controls) S.controls.update(dt);
+    const cameraMoved=S.controls?.enabled && S.controls.update(dt);
     if (S.playing && !S.recording) {
       lastPlayheadFloat += dt * S.project.sequence.fps * (S.playbackRate || 1);
       const range=S.loopWorkArea?S.workArea:[0,S.project.sequence.durationFrames-1];
@@ -2054,24 +2174,32 @@
       const f=Math.floor(lastPlayheadFloat);
       if(f!==S.playhead)setPlayhead(f,{fromPlay:true});
     }
-    sampleAtFrame(S.playhead);
+    const now=performance.now();
+    const heartbeat=!S.lastViewportRefresh||now-S.lastViewportRefresh>=350;
+    if(heartbeat)S.lastViewportRefresh=now;
+    if(S.sampledFrame!==S.playhead||S.sampledRevision!==(S.sceneRevision||0))sampleAtFrame(S.playhead);
+    const viewChanged=S.viewportRequest||S.lastDrawSerial!==S.sampleSerial||cameraMoved||heartbeat||
+      S.playing||S.recording||dtOverride!=null||window.__dtPixelProbeWanted;
+    if(!viewChanged){S.previs?.update(now);return;}
+    S.viewportRequest=false;
+    S.lastDrawSerial=S.sampleSerial;
     S.poseEditor?.update();
     S.pathEditor?.update();
     timeline?.syncPathVisibility();
     if (S.viewMode === 'compare') {
       renderCompareView(); // 对比模式：scissor 分屏（含机位 letterbox）
-    } else if (S.previs?.active && S.previs.mode === 'film') {
-      renderPrevisFilm();
     } else if (S.viewMode === 'camera') {
-      renderCameraLetterbox(); 
-    } else if (S.previs?.active) {
-      const w=S.el.holder.clientWidth,h=S.el.holder.clientHeight;
-      if(w&&h){S.camera.aspect=w/h;S.camera.updateProjectionMatrix();S.renderer.setScissorTest(false);S.renderer.setViewport(0,0,w,h);S.renderer.render(S.scene,S.camera);}
+      renderPrevisFilm();
     } else {
       renderDirectorWithAspect(); 
     }
-    renderCamPreview();
-    S.previs?.update();
+    // Director orbit changes the main camera only. Redraw the independent preview
+    // when its scene or framing changes, keeping animation previews within 30 fps.
+    if((S.previewDrawSerial!==S.sampleSerial||S.previewView!==S.viewMode||heartbeat||dtOverride!=null)&&
+       (dtOverride!=null||!S.previewDrawAt||now-S.previewDrawAt>=1000/30)){
+      renderCamPreview();
+      S.previewDrawAt=now;S.previewDrawSerial=S.sampleSerial;S.previewView=S.viewMode;
+    }
     syncViewportFields();
     updateRoleLabels();
     // 调试探针：渲染后立即 readPixels 验证 GPU 真实输出（排除合成器节流干扰）
@@ -2092,6 +2220,7 @@
       } catch (e) { window.__dtPixelProbe = { error: String(e) }; }
     }
     drawAxisCompass();
+    S.previs?.update(now);
   }
   function animate() {
     if (!S.open) return;
@@ -2111,12 +2240,14 @@
         if (S.renderer) stepFrame(0.25);
       } else if (!S.rafAlive || Date.now() - S.rafAlive > 1500) {
         // 可见但 rAF 断链（曾在隐藏期间冻结）：重启循环
+        cancelAnimationFrame(S.raf);
         animate();
       }
     }, 500);
   }
 
   function setPlayhead(f, opts) {
+    if(!S.recording)S.previsCameraOverride='';
     f=Math.max(0,Math.min(S.project.sequence.durationFrames-(opts?.fractional?1e-6:1),opts?.fractional?f:Math.round(f)));
     S.playhead=f;
     if(!opts?.fromPlay)lastPlayheadFloat=f;
@@ -2160,20 +2291,24 @@
     S.camera.up.set(0, 1, 0);
     S.controls.updateCameraUp();
     S.controls.setFocalOffset(0, 0, 0, false);
+    S.controls.zoomTo(1,false);
     const size = box.isEmpty() ? new T.Vector3() : box.getSize(new T.Vector3());
     const halfFov = Math.atan(Math.tan(25 * Math.PI / 180) * Math.min(1, S.camera.aspect || 1));
     const distance = Math.max(6.4, size.length() * .5 / Math.sin(halfFov) * 1.15);
     S.controls.setLookAt(center.x, center.y, center.z + distance, center.x, center.y, center.z, false);
     S.controls.update(0);
     S.camera.updateProjectionMatrix();
-    S.savedDirectorPose = { p: S.camera.position.toArray(), t: center.toArray() };
     viewportSyncTimer = 0;
     syncViewportFields();
   }
   function drawAxisCompass() {
     const { ctx, canvas, wrap } = S.compass || {};
     const cam = S.camera;
-    if (!ctx || !cam || !wrap || getComputedStyle(wrap).display === 'none') return;
+    if (!ctx || !cam || !wrap) return;
+    const now=performance.now(),compass=S.compass;
+    if(compass.rotation&&((now-compass.drawAt)<1000/60||compass.rotation.angleTo(cam.quaternion)<0.0002))return;
+    (compass.rotation ||= cam.quaternion.clone()).copy(cam.quaternion);
+    compass.drawAt=now;
     const W = canvas.width, R = W / 2;
     ctx.clearRect(0, 0, W, W);
     const camQuat = cam.quaternion.clone().invert();
@@ -2220,7 +2355,7 @@
   function switchAxisView(axisBtn) {
     if (!S.controls || !S.camera) return;
 
-    if (S.viewMode === 'camera') return toast('机位视角为固定取景，切回导演视角后可旋转');
+    if (S.viewMode === 'camera') switchMode('director');
     const axis = axisBtn[0], sign = axisBtn[1] === '+' ? 1 : -1;
     // 以当前注视点为中心，从该轴正/负方向看向中心
     const t = S.controls.getTarget(new S.three.Vector3());
@@ -2239,7 +2374,7 @@
     S.previsGizmos=[gizmo,...extras];
     const dom=S.renderer.domElement;
     const choose=e=>{
-      if(!S.previs?.active||S.previs.mode!=='scene'||S.previsGizmos.some(g=>g.dragging))return;
+      if(!S.previs?.active||S.previs.mode!=='scene'||!S.selectedId||e.type==='pointermove'&&e.buttons||S.previsGizmos.some(g=>g.dragging))return;
       const rect=dom.getBoundingClientRect(),ray=new S.three.Raycaster();ray.setFromCamera(new S.three.Vector2((e.clientX-rect.left)/rect.width*2-1,-(e.clientY-rect.top)/rect.height*2+1),S.camera);
       const hits=S.previsGizmos.filter(g=>g.object&&g.visible).map(g=>({g,hit:ray.intersectObject(g._gizmo.picker[g.getMode()],true).find(x=>x.object.visible)})).filter(x=>x.hit).sort((a,b)=>a.hit.distance-b.hit.distance);
       // The scale cubes overlap translation shafts. Their visible faces take
@@ -2310,7 +2445,11 @@
 
   function bindViewportEvents() {
     const dom = S.renderer.domElement;
+    const requestDraw=()=>{S.viewportRequest=true;};
+    for(const type of ['pointermove','pointerup','pointerleave','wheel'])dom.addEventListener(type,requestDraw,{passive:true});
     dom.addEventListener('pointerdown', (e) => {
+      S.viewportRequest=true;
+      if(e.button!==0)return;
       if(S.navigationMode==='orbit'||(S.previsGizmos||[]).some(g=>g.axis||g.dragging)||S.transformControl?.axis||S.transformControl?.dragging||S.poseEditor?.gizmo.axis||S.poseEditor?.gizmo.dragging||S.pathEditor?.gizmo.axis||S.pathEditor?.gizmo.dragging||timeline.isDrawing()||S.recording)return;
       // 记录最新指针位置（轴盘拖拽的起点基准）
       S.lastPointer = { x: e.clientX, y: e.clientY };
@@ -2319,22 +2458,24 @@
       const ray = new S.three.Raycaster();
       ray.setFromCamera(ndc, S.camera);
       const meshes = [];
-      S.sceneObjects.forEach((m,id) => {const o=S.project.objects.find(x=>x.id===id);if(o?.kind==='group'||!Crowd.inherited(S.project,id,'visible')||Crowd.inherited(S.project,id,'locked'))return;m.traverse(c=>{if(c.isMesh)meshes.push(c);});});
+      S.sceneObjects.forEach((m,id) => {const o=S.project.objects.find(x=>x.id===id);if(o?.kind==='group'||(S.viewMode==='camera'&&o?.kind==='camera')||!Crowd.inherited(S.project,id,'visible')||Crowd.inherited(S.project,id,'locked'))return;m.traverse(c=>{if(c.isMesh)meshes.push(c);});});
       const hits = ray.intersectObjects(meshes, false);
       if (hits.length) {
         let p = hits[0].object;
         while (p && !p.userData.dtObjectId) p = p.parent;
-        if (p && p.userData.dtObjectId) selectObject(p.userData.dtObjectId);
+        if (p && p.userData.dtObjectId) selectSceneMember(p.userData.dtObjectId, e.ctrlKey || e.metaKey || e.shiftKey);
+      }else if(S.viewMode==='camera'){
+        const current=activeCameraObj(S.playhead,S.previsCameraOverride);
+        if(current&&S.selectedId!==current.id)selectObject(current.id);
       }
     });
     dom.addEventListener('dblclick', () => {
-      // 双击空白处取消选择
-      selectObject('');
+      if(S.viewMode!=='camera')selectObject('');
     });
     const ro = new ResizeObserver(() => {
       if(!S.open||!S.renderer||!S.el.holder)return;
-      const w = S.el.holder.clientWidth, h = S.el.holder.clientHeight;
-      if (w && h) { S.renderer.setSize(w, h); S.camera.aspect = w / h; S.camera.updateProjectionMatrix(); }
+      // Resizing the WebGL canvas clears its backing buffer before the next paint.
+      if(syncViewportSize() && S.viewportReady)stepFrame(0);
     });
     S.viewportResizeObserver?.disconnect();S.viewportResizeObserver=ro;ro.observe(S.el.holder);
   }
@@ -2462,9 +2603,169 @@
     while (S.project.objects.some(o => o.name === `${prefix}${String(n).padStart(2, '0')}`)) n++;
     return `${prefix}${String(n).padStart(2, '0')}`;
   }
-  function removeObject(id) {
-    pushUndo(); const ids=Crowd?.descendants(S.project,id)||new Set([id]);
+  function groupRestPose(group) {
+    const points=[];
+    for (const id of group.memberIds) {
+      const mesh=S.sceneObjects.get(id);
+      if (mesh) points.push([id,S.envRoot.worldToLocal(mesh.getWorldPosition(new S.three.Vector3())).toArray()]);
+    }
+    const center=points.reduce((sum,[,point])=>sum.map((v,i)=>v+point[i]),[0,0,0]).map(v=>v/(points.length||1));
+    return {center,offsets:Object.fromEntries(points.map(([id,point])=>[id,point.map((v,i)=>v-center[i])]))};
+  }
+
+  function sceneGroupTarget(id) {
+    const group=S.project.sceneGroups?.find(g=>g.id===id);
+    if(group) group.kind='sceneGroup';
+    if (group && !group.transform) {
+      group.transform={...defaultTransform(),position:groupRestPose(group).center};
+    }
+    return group;
+  }
+
+  function sampleSceneGroups(frame) {
+    const places=new Map();
+    for(const group of S.project.sceneGroups)S.sampledObjects.delete(group.id);
+    for (const track of S.project.objectAnimationTracks) {
+      if (track.muted || !track.memberOffsets || !track.channels['position.x']?.length && !track.channels['position.y']?.length && !track.channels['position.z']?.length) continue;
+      const group=sceneGroupTarget(track.objectId);
+      if (!group) continue;
+      const {transform}=Animation.sampleObject(group,track,frame);
+      S.sampledObjects.set(group.id,{transform});
+      const {fps,durationFrames}=S.project.sequence;
+      const before=Math.max(0,frame-.05*fps),after=Math.min((durationFrames??Infinity)-1,frame+.05*fps);
+      // A group can move through ordinary keys or a baked path. Its unattached
+      // character tracks use the playhead for their shared walking phase.
+      const step=Animation.GROUPS.position.map(channel=>{
+        const keys=track.channels[channel];
+        return keys?.length ? Animation.sampleKeys(keys,after)-Animation.sampleKeys(keys,before) : 0;
+      });
+      const moving=after>before&&Math.hypot(...step)*fps/(after-before)>.05;
+      for (const id of group.memberIds) {
+        const offset=track.memberOffsets[id], mesh=S.sceneObjects.get(id);
+        if (!offset || !mesh?.parent) continue;
+        const point=new S.three.Vector3().fromArray(transform.position).add(new S.three.Vector3().fromArray(offset));
+        mesh.parent.worldToLocal(S.envRoot.localToWorld(point));
+        places.set(id,{position:point.toArray(),yaw:track.path?.follow?transform.rotation[1]:null,moving});
+      }
+    }
+    for (const [id,place] of places) {
+      const value=S.sampledObjects.get(id);
+      if (!value || value.kind==='camera') continue;
+      value.transform.position=place.position;
+      if (place.yaw!=null) value.transform.rotation[1]=place.yaw;
+      applyTransform(S.sceneObjects.get(id),value.transform,{isCharacter:false});
+    }
+    return places;
+  }
+
+  function addEmptyObject() {
+    if (S.readOnly || S.recording) return;
+    const obj = {id:uid('empty'), name:nextName('空对象'), kind:'empty', visible:true, locked:false, transform:defaultTransform()};
+    pushUndo();
+    S.project.objects.push(obj);
+    createSceneObject(obj);
+    selectObject(obj.id);
+    persist();
+  }
+
+  function sceneGroupControls() {
+    const selected = S.sceneSelection?.size || 0;
+    const groups = S.project.sceneGroups || [];
+    return `<div class="dt-scene-groups" role="toolbar" aria-label="场景分组">
+      <button type="button" data-scene-action="empty">＋ 空对象</button>
+      <button type="button" data-scene-action="multi" aria-pressed="${!!S.sceneMulti}">多选${selected ? ' · '+selected : ''}</button>
+      ${S.sceneMulti && !S.sceneGroupId ? `<button type="button" data-scene-action="group" ${selected<2?'disabled':''}>建立分组</button>` : ''}
+      ${S.sceneGroupId ? '<button type="button" data-scene-action="ungroup">解散分组</button>' : ''}
+      ${selected ? '<button type="button" data-scene-action="remove">删除所选</button>' : ''}
+      ${groups.map(g=>`<button type="button" data-scene-group="${esc(g.id)}" aria-pressed="${g.id===S.sceneGroupId}" title="选择分组中的 ${g.memberIds.length} 个对象">${esc(g.name)}</button>`).join('')}
+    </div>`;
+  }
+
+  function focusTreeRow(id) {
+    const row=S.el.tree?.querySelector(`[data-dt-select="${CSS.escape(id)}"]`);
+    row?.focus({preventScroll:true});
+    return row;
+  }
+
+  function selectSceneMember(id, extend) {
+    const obj=S.project.objects.find(o=>o.id===id);
+    if ((!S.sceneMulti && !extend) || !obj || obj.kind==='group') return selectObject(id);
+    const ids = new Set(S.sceneSelection || []);
+    if (!S.sceneMulti && S.selectedId && S.project.objects.find(o=>o.id===S.selectedId)?.kind!=='group') ids.add(S.selectedId);
+    if (ids.has(id)) ids.delete(id); else ids.add(id);
+    selectObject('');
+    S.sceneSelection=ids;S.sceneMulti=true;
+    refreshTree();
+  }
+
+  function handleSceneGroupButton(button) {
+    if (S.recording || S.readOnly) return;
+    const action=button.dataset.sceneAction, groupId=button.dataset.sceneGroup;
+    const groups=S.project.sceneGroups || [];
+    if (groupId) {
+      const group=groups.find(g=>g.id===groupId);
+      if (!group) return;
+      selectObject(group.id);
+    } else if (action==='empty') {
+      addEmptyObject();return;
+    } else if (action==='multi') {
+      const enabled=!S.sceneMulti;
+      const previous=S.project.objects.find(o=>o.id===S.selectedId);
+      selectObject('');
+      S.sceneMulti=enabled;
+      if (enabled && previous && previous.kind!=='group') S.sceneSelection.add(previous.id);
+    } else if (action==='group') {
+      if (!S.sceneSelection || S.sceneSelection.size<2 || S.sceneGroupId) return;
+      let number=1;while(groups.some(g=>g.name==='分组'+number))number++;
+      const group={id:uid('group'),name:'分组'+number,memberIds:[...S.sceneSelection]};
+      pushUndo();S.project.sceneGroups=[...groups,group];selectObject(group.id);persist();
+    } else if (action==='remove') {
+      removeObject([...(S.sceneSelection || [])]);return;
+    } else if (action==='ungroup' && groups.some(g=>g.id===S.sceneGroupId)) {
+      if(timeline.trackOf(S.sceneGroupId)?.locked) { toast('请先解锁分组轨道');return; }
+      pushUndo();
+      sampleAtFrame(S.playhead);
+      detachCameraTargets(new Set([S.sceneGroupId]));
+      S.sampledObjects.delete(S.sceneGroupId);
+      S.project.objectAnimationTracks=S.project.objectAnimationTracks.filter(t=>t.objectId!==S.sceneGroupId);
+      S.project.sceneGroups=groups.filter(g=>g.id!==S.sceneGroupId);
+      selectObject('');sampleAtFrame(S.playhead);refreshTracks();persist();
+    }
+    refreshTree();
+  }
+
+  function duplicateObject(id) {
+    if (S.readOnly || S.recording) return;
+    const source = S.project.objects.find(obj => obj.id === id);
+    if (!source || !['character', 'geometry', 'camera'].includes(source.kind)) return;
+    if (source.local && !S.localModelProtosByUrl?.get(source.modelUrl)?.scene && !S.modelProtos?.[source.id]?.scene) {
+      toast('模型尚未加载，暂时无法复制');
+      return;
+    }
+    const copy = JSON.parse(JSON.stringify(timeline.sampled(source)));
+    const offset = source.kind === 'character' ? 0.8 : 0.5;
+    copy.id = uid(({character:'char', geometry:'geo', camera:'cam'})[source.kind]);
+    copy.name = source.name + ' 副本';
+    copy.transform.position[0] += offset;
+    if (copy.followOffset) copy.followOffset[0] += offset;
+    if (copy.screenshots) copy.screenshots.forEach(shot => { shot.id = uid('shot'); });
+    pushUndo();
+    if (source.local && S.modelProtos?.[id]) S.modelProtos[copy.id] = S.modelProtos[id];
+    S.project.objects.push(copy);
+    if (copy.kind === 'camera') {
+      S.project.cameras.push({id:copy.id, name:copy.name, fov:copy.fov, aspectRatio:copy.aspectRatio,
+        transform:copy.transform, target:copy.target?.slice()});
+    }
+    createSceneObject(copy);
     sampleAtFrame(S.playhead);
+    selectObject(copy.id);
+    refreshTracks();
+    persist();
+    toast('已复制' + source.name);
+    return copy;
+  }
+
+  function detachCameraTargets(ids) {
     for(const camera of S.project.objects.filter(o=>o.kind==='camera'&&!ids.has(o.id))){
       if(ids.has(camera.followTargetId)){
         shiftCameraPosition(camera,cameraFollowDelta(camera));
@@ -2477,8 +2778,36 @@
         for(const [i,ch]of Animation.GROUPS.rotation.entries())for(const key of track?.channels?.[ch]||[])key.value=camera.transform.rotation[i];
       }
     }
-    for(const oid of ids){const mesh=S.sceneObjects.get(oid);if(mesh){(mesh.parent||S.scene).remove(mesh);S.sceneObjects.delete(oid);}S.rigs?.delete(oid);}
+  }
+
+  function removeObject(id) {
+    if (S.readOnly || S.recording) return;
+    const requested = new Set(Array.isArray(id) ? id : [id]);
+    const ids = new Set();
+    for (const obj of S.project.objects) {
+      if (requested.has(obj.id)) for (const key of Crowd.descendants(S.project,obj.id)) ids.add(key);
+    }
+    if (!ids.size) return;
+    for(const group of Crowd.dissolvedGroups(S.project,ids)) ids.add(group.id);
+    if ([...ids].some(key => Crowd.inherited(S.project, key, 'locked') || timeline.trackOf(key)?.locked)) {
+      toast('请先解锁对象');
+      return;
+    }
+    pushUndo();
+    sampleAtFrame(S.playhead);
+    detachCameraTargets(ids);
+    for (const oid of ids) {
+      const mesh=S.sceneObjects.get(oid);
+      if (mesh) { (mesh.parent||S.scene).remove(mesh);S.sceneObjects.delete(oid); }
+      S.rigs?.delete(oid);
+      S.sampledObjects?.delete(oid);
+    }
     S.project.objects=S.project.objects.filter(o=>!ids.has(o.id));
+    Crowd.pruneSceneGroups(S.project);
+    for (const key of ids) S.sceneSelection?.delete(key);
+    if (S.sceneGroupId && !S.project.sceneGroups?.some(g=>g.id===S.sceneGroupId)) S.sceneGroupId='';
+    if (ids.has(S.project.activeCameraId)) S.project.activeCameraId = activeCameraObj()?.id || '';
+    if (ids.has(S.previewCameraId)) S.previewCameraId = activeCameraObj()?.id || '';
     S.project.cameras=S.project.cameras.filter(c=>!ids.has(c.id));S.project.cameraTrack.clips=S.project.cameraTrack.clips.filter(c=>!ids.has(c.cameraId));
     S.project.objectAnimationTracks=S.project.objectAnimationTracks.filter(t=>!ids.has(t.objectId));
     if(ids.has(S.selectedId))selectObject('');sampleAtFrame(S.playhead);persist();refreshTree();refreshTracks();renderInspector();toast('已删除对象');
@@ -2492,12 +2821,17 @@
   }
 
   function selectObject(id) {
+    const group=sceneGroupTarget(id);
+    S.sceneSelection=new Set(group?.memberIds||[]);S.sceneGroupId=group?.id||'';S.sceneMulti=!!group;
     if (!S.project.objects.some(o => o.id === id && o.kind === 'camera')) closeCamPreviewFullscreen();
     S.selectedId = id;
     syncObjectGizmo();
     // 选中机位即把它设为活动机位（机位视角/对比视角跟踪的就是活动机位）
     const picked = S.project && S.project.objects.find(o => o.id === id && o.kind === 'camera');
-    if(picked)S.previewCameraId=picked.id;
+    if(picked){
+      S.previewCameraId=picked.id;
+      if(S.viewMode==='camera'){S.previsCameraOverride=picked.id;S.viewportRequest=true;}
+    }
     if (picked && S.project.activeCameraId !== id) {
       S.project.activeCameraId = id;
       persist();
@@ -2507,12 +2841,6 @@
         if (S.el.viewfinder && S.viewMode === 'camera') S.el.viewfinder.dataset.dtViewfinderLabel = camObj ? camObj.name : '';
       };
       syncTag();
-      // 机位视角下切活动机位：相机跟过去
-      if (S.viewMode === 'camera' && S.controls) {
-        const p = picked.transform.position, t = picked.target || [0, 1, 0];
-        S.controls.moveTo(p[0], p[1], p[2], false);
-        S.controls.setLookAt(p[0], p[1], p[2], t[0], t[1], t[2], false);
-      }
     }
     refreshTree(); renderInspector(); timeline?.selectionChanged();S.poseEditor?.update();
   }
@@ -2522,19 +2850,37 @@
      ============================================================ */
   function refreshTree() {
     const tree=S.el.tree;if(!tree)return;const filter=(S.treeFilter||'').toLowerCase();
+    const camera = activeCameraObj();
+    const cameraButton = S.el.shell.querySelector('[data-dt-mode="camera"]');
+    if (cameraButton) cameraButton.disabled = !camera;
+    if (S.viewMode === 'camera') {
+      if (!camera) switchMode('director');
+      else if (S.el.viewfinder) S.el.viewfinder.dataset.dtViewfinderLabel = camera.name;
+    }
     const match=o=>!filter||(o.name||'').toLowerCase().includes(filter);
-    const icon=o=>o.kind==='camera'?ICONS.videoCam:o.kind==='group'?ICONS.frameRatio:ICONS.person;
+    const icon=o=>({camera:ICONS.videoCam,group:ICONS.frameRatio,empty:ICONS.moveCursor,geometry:ICONS.cube})[o.kind]||ICONS.person;
     const flag=o=>{const parentLocked=o.parentId&&Crowd.inherited(S.project,o.parentId,'locked'),locked=Crowd.inherited(S.project,o.id,'locked'),visible=Crowd.inherited(S.project,o.id,'visible');return `<button type="button" class="dt-tree-flag ${visible?'':'is-off'}" data-dt-visible="${esc(o.id)}" title="${visible?'隐藏':'显示'}">${visible?ICONS.eye:ICONS.eyeOff}</button><button type="button" class="dt-tree-flag ${locked?'is-active':''}" data-dt-lock="${esc(o.id)}" title="${parentLocked?'所属分组已锁定':locked?'解锁':'锁定'}" aria-label="${parentLocked?'所属分组已锁定':locked?'解锁':'锁定'}" ${parentLocked?'disabled':''}>${locked?'▣':'◇'}</button>`;};
-    const row=(o,extra='')=>`<div class="dt-tree-row ${S.selectedId===o.id?'is-selected':''}" data-dt-select="${esc(o.id)}"><span class="dt-tree-row-main"><i class="dt-tree-icon">${icon(o)}</i>${o.color?`<i class="dt-tree-dot" style="background:${esc(o.color)}"></i>`:''}<span class="dt-tree-name">${esc(o.name)}</span></span>${flag(o)}<button type="button" class="dt-tree-flag" data-dt-delete="${esc(o.id)}" title="删除">${ICONS.close.replace('18','14')}</button>${extra}</div>`;
-    const groups=S.project.objects.filter(o=>o.kind==='group'&&match(o));
+    const row=(o,extra='')=>`<div class="dt-tree-row ${(S.selectedId===o.id||S.sceneSelection?.has(o.id))?'is-selected':''}" data-dt-select="${esc(o.id)}" tabindex="-1"><span class="dt-tree-row-main"><i class="dt-tree-icon">${icon(o)}</i>${o.color?`<i class="dt-tree-dot" style="background:${esc(o.color)}"></i>`:''}<span class="dt-tree-name">${esc(o.name)}</span></span>${flag(o)}<button type="button" class="dt-tree-flag" data-dt-delete="${esc(o.id)}" title="删除">${ICONS.close.replace('18','14')}</button>${extra}</div>`;
     const chars=S.project.objects.filter(o=>o.kind==='character'&&!o.parentId&&match(o));
-    const members=g=>S.project.objects.filter(o=>o.kind==='character'&&o.parentId===g.id&&match(o));
-    const groupMarkup=groups.map(g=>{const kids=members(g),closed=S.groupCollapsed.has(g.id);return `<div class="dt-tree-object-group"><div class="dt-tree-row ${S.selectedId===g.id?'is-selected':''}" data-dt-select="${esc(g.id)}"><span class="dt-tree-row-main"><button type="button" class="dt-tree-collapse" data-dt-group-toggle="${esc(g.id)}" title="${closed?'展开':'收起'}分组" aria-label="${closed?'展开':'收起'}分组">${closed?'›':'⌄'}</button><i class="dt-tree-icon">${icon(g)}</i><span class="dt-tree-name">${esc(g.name)}</span></span>${flag(g)}</div>${closed?'':`<div class="dt-tree-children">${kids.map(o=>row(o)).join('')}</div>`}</div>`;}).join('');
+    const members=g=>S.project.objects.filter(o=>o.kind==='character'&&o.parentId===g.id&&(match(g)||match(o)));
+    const groups=S.project.objects.filter(o=>o.kind==='group'&&(match(o)||members(o).length));
+    const collapsed=filter ? S.filteredGroupCollapsed : S.groupCollapsed;
+    const groupMarkup=groups.map(g=>{
+      const closed=collapsed.has(g.id), id=esc(g.id);
+      return `<div class="dt-tree-object-group">
+        <div class="dt-tree-row ${S.selectedId===g.id?'is-selected':''}" data-dt-select="${id}" data-dt-group-toggle="${id}" tabindex="-1">
+          <span class="dt-tree-row-main"><button type="button" class="dt-tree-collapse" aria-expanded="${!closed}" title="${closed?'展开':'收起'}分组" aria-label="${closed?'展开':'收起'}分组">${closed?'›':'⌄'}</button><i class="dt-tree-icon">${icon(g)}</i><span class="dt-tree-name">${esc(g.name)}</span></span>
+          ${flag(g)}
+        </div>
+        ${closed?'':`<div class="dt-tree-children">${members(g).map(o=>row(o)).join('')}</div>`}
+      </div>`;
+    }).join('');
     const standalone=chars.map(o=>row(o)).join('');
     const cams=S.project.objects.filter(o=>o.kind==='camera'&&match(o)).map(o=>row(o)).join('');
     const geos=S.project.objects.filter(o=>o.kind==='geometry'&&match(o)).map(o=>row(o)).join('');
-    const section=(title,body)=>`<div class="dt-tree-group"><h3>${title}</h3><div class="dt-tree-list">${body||'<div class="dt-tree-empty">暂无对象</div>'}</div></div>`;
-    tree.innerHTML=section('角色',groupMarkup+standalone)+section('摄像机',cams)+section('几何体',geos);
+    const empties = S.project.objects.filter(o=>o.kind==='empty' && match(o)).map(o=>row(o)).join('');
+    const rows=cams+groupMarkup+standalone+geos+empties;
+    tree.innerHTML=sceneGroupControls()+'<div class="dt-tree-list">'+(rows||'<div class="dt-tree-empty">'+(filter?'没有匹配的场景对象':'暂无对象')+'</div>')+'</div>';
   }
 
 
@@ -2543,21 +2889,22 @@
 
 
   function axisRow(label, values, keyframeable) {
+    const activeKey = keyframeable && hasKeyAtPlayhead(label);
     return `<div class="dt-field dt-axis-group">
-      <div class="dt-axis-header"><span>${esc(label)}</span>${keyframeable ? `<button type="button" class="dt-key-btn ${hasKeyAtPlayhead(label) ? 'is-active' : ''}" data-dt-keyframe="${esc(label)}" title="在此帧打关键帧">◆</button>` : ''}</div>
+      <div class="dt-axis-header"><span>${esc(label)}</span>${keyframeable ? `<button type="button" class="dt-key-btn ${activeKey ? 'is-active' : ''}" data-dt-keyframe="${esc(label)}" aria-label="${esc(label)}关键帧" aria-pressed="${!!activeKey}" title="${activeKey ? '移除' : '添加'}当前帧的${esc(label)}关键帧">◆</button>` : ''}</div>
       <div class="dt-axis-row">
         ${['X', 'Y', 'Z'].map((axis, i) => `
           <span class="dt-axis-input"><button type="button" class="dt-axis-handle" data-dt-axis-drag="${axis}" data-dt-prop="${esc(label)}" aria-label="左右拖动调整 ${axis} 轴" title="左右拖动或滚轮调整 ${axis} 轴；Shift + 滚轮精细调整">${axis.toLowerCase()}</button><input type="number" data-no-scrub step="0.1" aria-label="${esc(label)} ${axis}" data-dt-axis="${axis}" data-dt-prop="${esc(label)}" value="${values[i] != null ? values[i] : 0}"></span>`).join('')}
       </div></div>`;
   }
 
-  function rangeRow(label, value, min, max, step) {
+  function rangeRow(label, value, min, max, step, unit='') {
     const pct = max > min ? ((value - min) / (max - min)) * 100 : 0;
     return `<div class="dt-field">
       <div class="dt-axis-header"><span>${esc(label)}</span></div>
       <div class="dt-range-row">
         <input type="range" min="${min}" max="${max}" step="${step}" data-dt-range="${esc(label)}" value="${value}" style="--range-fill:${pct}%">
-        <input type="number" class="dt-range-value" step="${step}" data-dt-range-value="${esc(label)}" value="${value}">
+        <input type="number" class="dt-range-value" step="${step}" data-dt-range-value="${esc(label)}" value="${value}">${unit ? '<span class="dt-range-unit">'+unit+'</span>' : ''}
       </div></div>`;
   }
 
@@ -2600,23 +2947,23 @@
   function renderInspector() {
     const box = S.el.inspector; if (!box) return;
     const id = S.selectedId;
+    const group=sceneGroupTarget(id);
+    if (group) {
+      S.el.inspectorTitle.textContent='分组动画';
+      box.innerHTML=objectHeader('分组 · '+group.memberIds.length+' 个成员',group)+
+        `<div class="dt-insp-block">${axisRow('位置',timeline.sampled(group).transform.position,true)}</div>`+timeline.pathPanel(group);
+      return;
+    }
     const obj = S.project.objects.find(o => o.id === id);
     if (!obj) {
 
       const sc = S.project.scene;
-      S.el.inspectorTitle.textContent = '场景';
+      S.el.inspectorTitle.textContent = '3D场景';
       const sceneHTML = `
-        ${objectHeader('场景 · 项目根级', null)}
         <div class="dt-insp-block">
-          ${rangeRow('场景缩放', sc.scale != null ? sc.scale : 1, 0.1, 10, 0.05)}
+          ${rangeRow('场景缩放', Math.round((sc.scale ?? 1)*100), 10, 1000, 5, '%')}
           ${axisRow('场景平移', sc.position || [0, 0, 0], false)}
           ${axisRow('场景旋转', sc.rotation || [0, 0, 0], false)}
-        </div>
-        <h3 class="dt-section-title">导演视口</h3>
-        <div class="dt-insp-block">
-          ${S.camera ? axisRow('视口位置', [S.camera.position.x, S.camera.position.y, S.camera.position.z], false) : ''}
-          ${S.controls ? axisRow('注视点', (() => { const t = S.controls.getTarget(new S.three.Vector3()); return [t.x, t.y, t.z]; })(), false) : ''}
-          ${S.camera ? rangeRow('视野角度 (FOV)', S.camera.fov, 10, 120, 1) : ''}
         </div>
         <h3 class="dt-section-title">全景背景</h3>
         <div class="dt-insp-block">
@@ -2641,10 +2988,16 @@
         <h3 class="dt-section-title">地面</h3>
         <div class="dt-insp-block">
           <div class="dt-field"><div class="dt-axis-header"><span>网格颜色</span></div>
-            <div class="dt-color-row"><input type="color" data-dt-color="网格颜色" value="${esc(sc.gridColor || '#474747')}"><input type="text" class="dt-range-value" data-dt-color-value="网格颜色" value="${esc(sc.gridColor || '#474747')}"></div></div>
+            <div class="dt-color-row"><input type="color" data-dt-color="网格颜色" value="${esc(sc.gridColor || '#262626')}"><input type="text" class="dt-range-value" data-dt-color-value="网格颜色" value="${esc(sc.gridColor || '#262626')}"></div></div>
           ${rangeRow('地面透明度', sc.groundOpacity != null ? sc.groundOpacity : 0.45, 0, 1, 0.05)}
           ${rangeRow('网格透明度', sc.gridOpacity != null ? sc.gridOpacity : 0.6, 0, 1, 0.05)}
           ${rangeRow('地面高度', sc.groundHeight || 0, -2, 2, 0.1)}
+        </div>
+        <h3 class="dt-section-title">导演视口</h3>
+        <div class="dt-insp-block">
+          ${S.camera ? axisRow('视口位置', [S.camera.position.x, S.camera.position.y, S.camera.position.z], false) : ''}
+          ${S.controls ? axisRow('注视点', (() => { const t = S.controls.getTarget(new S.three.Vector3()); return [t.x, t.y, t.z]; })(), false) : ''}
+          ${S.camera ? rangeRow('视野角度 (FOV)', S.camera.fov, 10, 120, 1) : ''}
         </div>`;
       box.innerHTML = sceneHTML;
       return;
@@ -2654,12 +3007,17 @@
       box.innerHTML=objectHeader('群众分组 · 独立角色',obj)+`<div class="dt-insp-block"><div class="dt-field"><div class="dt-axis-header"><span>名称</span></div><input type="text" class="dt-text" data-dt-name value="${esc(obj.name)}"></div><div class="dt-group-summary">${kids.length} 个独立角色 · 每个角色可分别设置姿势、动作和关键帧</div><button type="button" class="dt-btn dt-btn-danger" data-dt-delete="${esc(obj.id)}">删除群众分组</button></div>`;return;
     }
     const isCam = obj.kind === 'camera';
+    if (obj.kind === 'empty') {
+      S.el.inspectorTitle.textContent='空对象';
+      box.innerHTML=objectHeader('空对象',obj)+`<div class="dt-insp-block">${axisRow('位置',timeline.sampled(obj).transform.position,true)}</div><div class="dt-insp-block"><button type="button" class="dt-btn dt-btn-danger" data-dt-delete="${esc(obj.id)}">删除对象</button></div>`;
+      return;
+    }
     const isChar = obj.kind === 'character';
     S.el.inspectorTitle.textContent = isCam ? '摄像机' : isChar ? '角色' : '几何体';
     let html = objectHeader((isCam ? '摄影机 · 镜头轨' : isChar ? '角色 · '+(S.project.objects.find(o=>o.id===obj.parentId)?.name||'场景根级') : '几何体 · 场景根级'), obj);
     if (isCam) {
       const shown=cameraInspectorValue(obj);
-      const bindingOptions=(selected)=>S.project.objects.filter(o=>['character','group'].includes(o.kind)).map(o=>`<option value="${esc(o.id)}" ${o.id===selected?'selected':''}>${esc(o.name)}</option>`).join('');
+      const bindingOptions=(selected)=>[...S.project.objects.filter(o=>['character','group','empty'].includes(o.kind)),...(S.project.sceneGroups||[])].map(o=>`<option value="${esc(o.id)}" ${o.id===selected?'selected':''}>${esc(o.name)}</option>`).join('');
       html += `
         <div class="dt-cam-preview"><div class="dt-cam-preview-head"><span>当前机位实时预览</span><b id="dtCamPreviewFov">FOV ${Math.round(obj.fov || 50)}°</b></div><div id="dtCamPreviewHost"></div><button type="button" class="dt-cam-preview-expand" data-dt-preview-expand title="全屏预览" aria-label="全屏预览">${ICONS.fullscreen}</button></div>
         <div class="dt-insp-block">
@@ -2668,6 +3026,7 @@
           <div class="dt-field"><div class="dt-axis-header"><span>切换机位视角</span></div>
             <select class="dt-text" data-dt-camera-choice aria-label="选择已有机位">${S.project.objects.filter(o=>o.kind==='camera').map(cam=>`<option value="${esc(cam.id)}" ${cam.id===obj.id?'selected':''}>${esc(cam.name)}</option>`).join('')}</select></div>
           <button type="button" class="dt-btn" data-dt-cycle-cam>切换机位视角</button>
+          <button type="button" class="dt-btn" data-dt-camera-cut>在播放头切入此机位</button>
           ${axisRow('位置', shown.transform.position, true).replace('<span>位置</span>',`<span>${obj.followTargetId?'跟随偏移':'位置'}</span>`)}
           <div class="dt-field"><div class="dt-axis-header"><span>跟随目标</span></div><select class="dt-text" data-dt-camera-binding="follow" aria-label="跟随目标"><option value="">不跟随</option>${bindingOptions(obj.followTargetId)}</select></div>
           ${obj.followTargetId?`<div class="dt-field"><div class="dt-axis-header"><span>跟随视角</span></div><select class="dt-text" data-dt-camera-binding="view" aria-label="跟随视角"><option value="thirdPerson" ${obj.followViewMode!=='firstPerson'?'selected':''}>第三人称</option><option value="firstPerson" ${obj.followViewMode==='firstPerson'?'selected':''}>第一人称</option></select></div>`:''}
@@ -2732,7 +3091,7 @@
     }
     if(obj.whitebox){const p=obj.whitebox.parameters;html+='<h3 class="dt-section-title">白模尺寸（米）</h3><div class="dt-insp-block">'+['宽度','高度','深度'].map((label,i)=>'<label class="dt-field">'+label+'<input class="dt-text" type="number" min="0.02" max="200" step="0.01" data-dt-whitebox-size="'+i+'" aria-label="白模'+label+'" value="'+p.size[i]+'"></label>').join('')+'</div>';}
     if(isCam)html+=timeline.pathPanel(obj);
-    html += `<div class="dt-insp-block"><button type="button" class="dt-btn dt-btn-danger" data-dt-delete="${esc(obj.id)}">删除对象</button></div>`;
+    html += `<div class="dt-insp-block dt-btn-row"><button type="button" class="dt-btn" data-dt-duplicate="${esc(obj.id)}">复制对象</button><button type="button" class="dt-btn dt-btn-danger" data-dt-delete="${esc(obj.id)}">删除对象</button></div>`;
     box.innerHTML = html;
   }
 
@@ -2779,7 +3138,7 @@
 
   /* ---------- 播放控制 ---------- */
   function setPlaying(on) {
-    if(on)S.previewCameraId='';
+    if(on){S.previewCameraId='';S.previsCameraOverride='';}
     if(on && !S.recording) {
       const range=S.loopWorkArea?S.workArea:[0,S.project.sequence.durationFrames-1];
       if(S.playhead>=range[1]||S.playhead<range[0])setPlayhead(range[0]);
@@ -2798,31 +3157,39 @@
      导出（按时间轴逐帧编码，独立于浏览器实时绘制）
      ============================================================ */
   async function toggleRecording(options={}) {
+    if(options.collect){
+      if(S.recording)throw Error('另一个视频正在导出');
+      if(!S.renderer||!activeCameraObj())throw Error('请先添加一个机位');
+      if(typeof VideoEncoder==='undefined')throw Error('当前浏览器不支持逐帧视频导出');
+    }
     if(S.recording){stopRecording();return;}
     if(!S.renderer||!activeCameraObj())return toast('请先添加一个机位');
     if(typeof VideoEncoder==='undefined')return toast('此浏览器不支持逐帧视频导出，请使用支持 WebCodecs 的浏览器');
-    const exportState={cancelled:false,node:S.nodeEl,frame:S.playhead,epoch:S.animationEpoch,renderer:null};
+    const exportState={cancelled:false,node:S.nodeEl,frame:S.playhead,soloCamera:S.previsCameraOverride,epoch:S.animationEpoch,renderer:null};
     S.exportState=exportState;S.recording=true;setPlaying(false);
     S.el.recordBtn.classList.add('is-recording');S.el.recordBtn.textContent='取消导出';
     S.el.taskOverlay.hidden=false;S.el.taskText.textContent='准备机位视频…';
     const hidden=[];
     try{
       if(exportState.cancelled)return;
-      const ar=cameraAspect(activeCameraObj());
-      const width=Math.round((ar>=1?1280:1280*ar)/2)*2,height=Math.round((ar>=1?1280/ar:1280)/2)*2;
+      const ar=options.aspect || cameraAspect(activeCameraObj(options.shotSequence?S.workArea[0]:undefined));
+      const shortSide=options.shortSide;
+      const width=Math.round((shortSide?shortSide*Math.max(1,ar):ar>=1?1280:1280*ar)/2)*2;
+      const height=Math.round((shortSide?shortSide*Math.max(1,1/ar):ar>=1?1280/ar:1280)/2)*2;
       const renderer=new S.three.WebGLRenderer({antialias:true,preserveDrawingBuffer:true});exportState.renderer=renderer;
       renderer.setPixelRatio(1);renderer.setSize(width,height);renderer.outputColorSpace=S.renderer.outputColorSpace;renderer.toneMapping=S.renderer.toneMapping;renderer.toneMappingExposure=S.renderer.toneMappingExposure;
       const camera=new S.three.PerspectiveCamera(50,ar,.01,2000);
       const {encodeCanvasVideo}=await import('./director-video-export.mjs?v=20261012-token1');
-      const plan=Animation.exportPlan(S.project.sequence,S.workArea,S.project.timeline.exportFps),rate=plan.rate;
+      const range=options.collect?[0,S.project.sequence.durationFrames-1]:S.workArea;
+      const plan=Animation.exportPlan(S.project.sequence,range,S.project.timeline.exportFps),rate=plan.rate;
       let posterDataUrl='';
       const result=await encodeCanvasVideo({canvas:renderer.domElement,plan,fallbackWebm:options.fallbackWebm,requestedFormat:options.format,
-        isCancelled:()=>exportState.cancelled||!S.open||exportState.epoch!==S.animationEpoch,
+        isCancelled:()=>exportState.cancelled||!S.open||exportState.epoch!==S.animationEpoch||(options.current&&!options.current()),
         renderFrame:frame=>{
           setPlayhead(frame,{fractional:true});
-          const cam=activeCameraObj();syncRenderCameraFromGizmo(camera,cam);
+          const cam=activeCameraObj(options.shotSequence?frame:undefined);syncRenderCameraFromGizmo(camera,cam);
           S.scene.traverse(o=>{if(o.userData.directorHelper||o.userData.directorPath||o.isTransformControls||o===S.grid||S.project.objects.some(p=>p.kind==='camera'&&S.sceneObjects.get(p.id)===o)){hidden.push([o,o.visible]);o.visible=false;}});
-          try{renderExportCameraFrame(renderer,camera,cam,width,height);if(!posterDataUrl)posterDataUrl=renderer.domElement.toDataURL('image/jpeg',.9);}finally{for(const [o,visible]of hidden)o.visible=visible;hidden.length=0;}
+          try{renderExportCameraFrame(renderer,camera,cam,width,height,options.aspect);if(!posterDataUrl)posterDataUrl=renderer.domElement.toDataURL('image/jpeg',.9);}finally{for(const [o,visible]of hidden)o.visible=visible;hidden.length=0;}
         },
         onProgress:(done,count)=>{if(exportState.cancelled||!S.open||exportState.epoch!==S.animationEpoch)return;S.el.taskText.textContent='正在导出机位视频 '+Math.round(done/count*100)+'% · '+width+' × '+height+' · '+rate+' 帧/秒';}
       });
@@ -2830,17 +3197,18 @@
       const {blob}=result;
       S.el.taskText.textContent=options.destination==='download'?'视频编码完成，正在下载…':'视频编码完成，正在保存到画布…';exportState.saving=true;S.el.recordBtn.disabled=true;S.el.taskOverlay.querySelector('button')?.setAttribute('disabled','');
       const name='导演台预演-'+new Date().toISOString().replace(/[:.]/g,'-')+result.extension;
+      if(options.collect)return {op:'record',blob,name,duration:result.duration,width,height,fps:rate,posterDataUrl};
       if(options.destination==='download'){downloadDirectorBlob(blob,name);toast('视频已导出');}
       else if(typeof window.CanvasFlowDirectorExport==='function'){
         try{await window.CanvasFlowDirectorExport({blob,name,node:exportState.node,duration:result.duration,width,height,fps:rate,posterDataUrl,destination:options.destination});toast(options.destination==='film'?'视频已送到成片工作台':'视频已保存到画布');}
         catch(error){offerRecordingDownload(blob,name,'保存到画布失败：'+error.message);}
       }else offerRecordingDownload(blob,name,'视频已完成；当前页面没有画布，可下载保存');
-    }catch(error){if(!exportState.cancelled&&error.name!=='AbortError')toast('导出失败：'+error.message);}
+    }catch(error){if(options.collect)throw error;if(!exportState.cancelled&&error.name!=='AbortError')toast('导出失败：'+error.message);}
     finally{
       for(const [o,visible]of hidden)o.visible=visible;
       exportState.renderer?.dispose();exportState.renderer?.forceContextLoss();
       if(S.exportState===exportState){S.recording=false;S.exportState=null;}
-      if(S.open&&exportState.epoch===S.animationEpoch){S.el.recordBtn.classList.remove('is-recording');S.el.recordBtn.textContent='导出视频到画布';S.el.recordBtn.disabled=false;S.el.taskOverlay.querySelector('button')?.removeAttribute('disabled');S.el.taskOverlay.hidden=true;setPlayhead(exportState.frame,{fractional:true});timeline.renderPaths();}
+      if(S.open&&exportState.epoch===S.animationEpoch){S.el.recordBtn.classList.remove('is-recording');S.el.recordBtn.textContent='导出视频到画布';S.el.recordBtn.disabled=false;S.el.taskOverlay.querySelector('button')?.removeAttribute('disabled');S.el.taskOverlay.hidden=true;setPlayhead(exportState.frame,{fractional:true});S.previsCameraOverride=exportState.soloCamera;timeline.renderPaths();}
     }
   }
   function stopRecording() {
@@ -2855,10 +3223,9 @@
     (S.exportDownloadUrls||=[]).push(url);setTimeout(()=>URL.revokeObjectURL(url),30000);
   }
   function previsExportSize(kind){
-    if(kind==='video'){const ar=cameraAspect(activeCameraObj());return [Math.round((ar>=1?1280:1280*ar)/2)*2,Math.round((ar>=1?1280/ar:1280)/2)*2];}
+    if(kind==='video'){const ar=cameraAspect(activeCameraObj(S.workArea[0]));return [Math.round((ar>=1?1280:1280*ar)/2)*2,Math.round((ar>=1?1280/ar:1280)/2)*2];}
     const src=S.renderer?.domElement;if(!src)return [0,0];
-    const ar=S.viewMode==='camera'?cameraAspect():src.width/src.height;
-    const w=Math.min(src.width,src.height*ar);return [Math.round(w),Math.round(w/ar)];
+    const {width,height}=viewportCaptureRect();return [Math.round(width),Math.round(height)];
   }
   async function exportAsset(){
     if(S.recording||!S.envRoot)return;
@@ -2869,7 +3236,11 @@
       S.scene.updateMatrixWorld(true);
       const root=S.skeletonUtils.clone(S.envRoot),remove=[];
       root.name=project.name||'CanvasFlow';
-      root.traverse(o=>{const obj=project.objects.find(p=>p.id===o.userData.dtObjectId);if(o.userData.directorHelper||o.userData.directorPath||o.isTransformControls||o.type==='GridHelper'||obj?.kind==='camera')remove.push(o);});
+      root.traverse(o=>{
+        const obj=project.objects.find(p=>p.id===o.userData.dtObjectId);
+        const guideGrid=o.isLineSegments && o.userData.isGrid;
+        if(o.userData.directorHelper||o.userData.directorPath||o.isTransformControls||guideGrid||obj?.kind==='camera')remove.push(o);
+      });
       // Environment helpers and the proxy are editor-only, even when unnamed.
       [S.grid,S.groundPlane,S.panoramaDome,S.transformProxy].forEach(original=>{if(!original)return;const path=[];for(let o=original;o&&o!==S.envRoot;o=o.parent)path.unshift(o.parent.children.indexOf(o));let clone=root;for(const i of path)clone=clone?.children[i];if(clone)remove.push(clone);});
       for(const o of remove)o.removeFromParent();
@@ -2922,8 +3293,18 @@
   function bindShellEvents() {
     // S.el.shell 是每次 open 新建的（旧 shell 随 close 移除），监听器随元素销毁；
     // document 级 keydown 需要防重复挂载（handler 里用 S.open 自查生命周期）。
+    S.el.tree.addEventListener('contextmenu', e => {
+      const row=e.target.closest('[data-dt-select]');
+      if(!row||!S.previs?.openObjectMenu)return;
+      e.preventDefault();
+      const id=row.dataset.dtSelect;
+      if(S.recording||S.readOnly)return;
+      if(S.selectedId!==id&&!S.sceneSelection?.has(id))selectObject(id);
+      const anchor=focusTreeRow(id);
+      if(anchor)S.previs.openObjectMenu(id,anchor,e.clientX||null,e.clientY||null,{scene:true});
+    });
     S.el.shell.addEventListener('click', (e) => {
-      const t = e.target.closest('[data-dt-scene-settings],[data-dt-preview-expand],[data-dt-preview-close],[data-dt-add],[data-dt-addchar],[data-dt-addcrowd],[data-dt-geotoggle],[data-dt-addgeo],[data-dt-addcampreset],[data-dt-setaspect],[data-dt-localmodel],[data-dt-pano-local],[data-dt-pano-history],[data-dt-pano-ai],[data-dt-pano-apply],[data-dt-sbrail],[data-dt-sbshot],[data-dt-sbfs],[data-dt-sbblender],[data-dt-sbtoggle],[data-dt-close],[data-dt-select],[data-dt-group-toggle],[data-dt-visible],[data-dt-lock],[data-dt-delete],[data-dt-play],[data-dt-seek],[data-dt-preset],[data-dt-body],[data-dt-crowd],[data-dt-geo],[data-dt-record],[data-dt-mode],[data-dt-panorama-pick],[data-dt-panorama-clear],[data-dt-task-cancel],[data-dt-keyframe],[data-dt-timeline-collapse],[data-dt-key-nav],[data-dt-key-delete],[data-dt-key-copy],[data-dt-key-paste],[data-dt-loop],[data-dt-camera-cut],[data-dt-cycle-cam],[data-dt-ctab],[data-dt-pose],[data-dt-pose-reset],[data-dt-ground-snap],[data-dt-transform-reset],[id="dtAutoKey"],[id="dtAspectBtn"],[id="dtScreenshot"],[id="dtFullscreen"],[id="dtImportPanorama"]');
+      const t = e.target.closest('[data-dt-scene-settings],[data-dt-preview-expand],[data-dt-preview-close],[data-dt-add],[data-dt-addchar],[data-dt-addcrowd],[data-dt-geotoggle],[data-dt-addgeo],[data-dt-addcampreset],[data-dt-setaspect],[data-dt-localmodel],[data-dt-pano-local],[data-dt-pano-history],[data-dt-pano-ai],[data-dt-pano-apply],[data-dt-sbrail],[data-dt-sbshot],[data-dt-sbfs],[data-dt-sbtoggle],[data-dt-close],[data-dt-select],[data-dt-group-toggle],[data-dt-visible],[data-dt-lock],[data-dt-duplicate],[data-scene-action],[data-scene-group],[data-dt-delete],[data-dt-play],[data-dt-seek],[data-dt-preset],[data-dt-body],[data-dt-crowd],[data-dt-geo],[data-dt-record],[data-dt-mode],[data-dt-panorama-pick],[data-dt-panorama-clear],[data-dt-task-cancel],[data-dt-keyframe],[data-dt-timeline-collapse],[data-dt-key-nav],[data-dt-key-delete],[data-dt-key-copy],[data-dt-key-paste],[data-dt-loop],[data-dt-camera-cut],[data-dt-cycle-cam],[data-dt-ctab],[data-dt-pose],[data-dt-pose-reset],[data-dt-ground-snap],[data-dt-transform-reset],[id="dtAutoKey"],[id="dtAspectBtn"],[id="dtScreenshot"],[id="dtFullscreen"],[id="dtImportPanorama"]');
       if (!t) return;
       const d = t.dataset;
       if (d.dtSceneSettings !== undefined) { selectObject(''); S.el.shell.querySelector('.director-sidebar-right').scrollTop = 0; return; }
@@ -2931,7 +3312,14 @@
       if (d.dtPreviewClose !== undefined) { closeCamPreviewFullscreen(); return; }
       if(S.recording&&d.dtTaskCancel===undefined&&d.dtRecord===undefined&&d.dtClose===undefined)return;
       if(t.closest('#dtInspector')&&Crowd.inherited(S.project,S.selectedId,'locked')&&['dtPreset','dtBody','dtGeo','dtPose','dtPoseReset','dtGroundSnap','dtTransformReset'].some(k=>d[k]!==undefined)){toast('此对象或所属分组已锁定');return;}
-      if(d.dtGroupToggle){S.groupCollapsed.has(d.dtGroupToggle)?S.groupCollapsed.delete(d.dtGroupToggle):S.groupCollapsed.add(d.dtGroupToggle);refreshTree();return;}
+      if(d.dtGroupToggle){
+        const id=d.dtGroupToggle, collapsed=S.treeFilter ? S.filteredGroupCollapsed : S.groupCollapsed;
+        if(collapsed.has(id))collapsed.delete(id);else collapsed.add(id);
+        selectObject(id);
+        if(!e.detail)S.el.tree.querySelector(`[data-dt-group-toggle="${CSS.escape(id)}"] .dt-tree-collapse`)?.focus({preventScroll:true});
+        else focusTreeRow(id);
+        return;
+      }
       if(d.dtLock){const obj=S.project.objects.find(o=>o.id===d.dtLock);if(obj){if(obj.parentId&&Crowd.inherited(S.project,obj.parentId,'locked')){toast('请先解锁所属分组');return;}pushUndo();obj.locked=!obj.locked;persist();refreshTree();refreshTracks();renderInspector();syncObjectGizmo();}return;}
       if (d.dtClose !== undefined) {
 
@@ -2983,7 +3371,6 @@
       if (d.dtPanoAi !== undefined) { aiGeneratePanorama(); return; }
       if (d.dtSbshot !== undefined) { captureViewport(); return; }
       if (d.dtSbfs !== undefined) { toggleFullscreen(); return; }
-      if (d.dtSbblender !== undefined) { openBlenderTools(); return; }
       if (d.dtSbtoggle !== undefined) {
 
         const shellEl = t.closest('.director-shell');
@@ -2994,9 +3381,15 @@
         return;
       }
       if (d.dtAdd) { d.dtAdd === 'camera' ? addCamera() : d.dtAdd === 'geometry' ? addGeometry('box') : addCharacter(); return; }
-      if (d.dtSelect !== undefined) { selectObject(d.dtSelect); return; }
+      if (d.sceneAction || d.sceneGroup) { handleSceneGroupButton(t); return; }
+      if (d.dtSelect !== undefined) {
+        selectSceneMember(d.dtSelect, e.ctrlKey || e.metaKey || e.shiftKey);
+        focusTreeRow(d.dtSelect);
+        return;
+      }
       if (d.dtVisible !== undefined) { toggleVisible(d.dtVisible); return; }
-      if (d.dtDelete) { S.selectedId && S.project.objects.some(o => o.id === d.dtDelete) ? removeObject(d.dtDelete) : (d.dtDelete && S.project.objects.some(o => o.id === d.dtDelete) ? removeObject(d.dtDelete) : null); return; }
+      if (d.dtDuplicate) { duplicateObject(d.dtDuplicate); return; }
+      if (d.dtDelete) { removeObject(d.dtDelete); return; }
       if (d.dtPlay !== undefined) { setPlaying(!S.playing); return; }
       if (d.dtLoop !== undefined) { toggleLoop(); return; }
       if (d.dtCycleCam !== undefined) { switchSelectedCamera(); return; }
@@ -3016,11 +3409,15 @@
       if (d.dtCrowd !== undefined) { changeCrowd(d.dtCrowd); return; }
       if (d.dtGeo) { changeGeometry(d.dtGeo); return; }
       if (d.dtRecord !== undefined) { toggleRecording(); return; }
-      if (d.dtMode) { switchMode(d.dtMode); return; }
+      if (d.dtMode) { if(S.previs?.active)S.previs.setMode(d.dtMode==='camera'?'film':'scene');else switchMode(d.dtMode); return; }
       if (d.dtPanoramaPick !== undefined) { pickPanorama(); return; }
       if (d.dtPanoramaClear !== undefined) { clearPanorama(); return; }
       if (d.dtTaskCancel !== undefined) { stopRecording(); return; }
-      if (d.dtKeyframe) { keyframeSelected(d.dtKeyframe); return; }
+      if (d.dtKeyframe) {
+        if (d.dtKeyframe === 'all') keyframeSelected('all');
+        else timeline.toggleKeyframe(d.dtKeyframe);
+        return;
+      }
       if (d.dtCtab) { S.charTab = d.dtCtab; renderInspector(); syncObjectGizmo();S.poseEditor?.update();timeline?.renderPaths();return; }
       if (d.dtPose) { applyPosePreset(d.dtPose); return; }
       if (d.dtPoseReset !== undefined) { resetCharacterPose(); return; }
@@ -3138,7 +3535,7 @@
 
     const search = S.el.treeSearch;
     if (search) {
-      search.addEventListener('input', () => { S.treeFilter = search.value.trim(); refreshTree(); });
+      search.addEventListener('input', () => { S.treeFilter = search.value.trim(); S.filteredGroupCollapsed.clear(); refreshTree(); });
     }
 
     if (!wasdBound) {
@@ -3167,6 +3564,7 @@
       docKeydownBound = true;
       document.addEventListener('keydown', (e) => {
         if (!S.open || panoHistoryDialog || panoAiDialog) return;
+        if(e.key==='Escape'&&e.target.hasAttribute?.('data-scene-mention-open'))return;
         if(S.readOnly&&(['Delete','Backspace','Escape','g','r','s'].includes(e.key)||(e.ctrlKey||e.metaKey)&&['v','z','y'].includes(e.key.toLowerCase()))){e.preventDefault();e.stopImmediatePropagation();return;}
         if(e.target.closest?.('.pv-share-card,.pv-asset-library-layer,.pv-object-menu,.pv-asset-rename'))return;
         const inField = e.target.closest && e.target.closest('input, textarea, select');
@@ -3181,7 +3579,19 @@
           if (S.recording) stopRecording(); else if (S.el.timeline && S.el.timeline.classList.contains('is-open') && !inField) setTimelineOpen(false); else if (!inField) close();
         }
         if(e.target.closest?.('.dt-path-point')&&['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key))return;
-        if (S.recording || inField || e.target.isContentEditable || e.target.closest?.('.dt-director-dock button,.pv-header button,.pv-header summary,.pv-timeline button,.pv-camera-preview button,.pv-duration-dialog')) return; // 原生按钮保留键盘激活行为
+        if(e.key===' ' && e.target.closest?.('#dtObjectTree button'))return;
+        if(e.target.closest?.('.pv-ruler')&&[' ','Home','End','ArrowLeft','ArrowRight'].includes(e.key))return;
+        if(e.target.closest?.('[role="separator"]')&&['Home','End','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key))return;
+        if (S.recording || inField || e.target.isContentEditable || e.target.closest?.('.pv-duration-dialog')) return;
+        const treeRow=e.target.closest?.('#dtObjectTree [data-dt-select]');
+        if(e.key==='Delete'&&treeRow){
+          e.preventDefault();e.stopImmediatePropagation();
+          const id=treeRow.dataset.dtSelect;
+          removeObject(S.sceneSelection?.has(id)?[...S.sceneSelection]:id);
+          return;
+        }
+        const historyShortcut=(e.ctrlKey||e.metaKey)&&['z','y'].includes(e.key.toLowerCase());
+        if (!historyShortcut && e.target.closest?.('.dt-director-dock button,.pv-header button,.pv-header summary,.pv-timeline button,.pv-camera-preview button')) return;
         if ((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='c'){e.preventDefault();timeline.copy();}
         if ((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='v'){e.preventDefault();timeline.paste();}
         if ((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='y'){e.preventDefault();redo();}
@@ -3249,9 +3659,10 @@
       S.controls.setLookAt(px[0], px[1], px[2], tt[0], tt[1], tt[2], false);
       S.dirty = true; return;
     }
-    const id = S.selectedId; const obj = S.project.objects.find(o => o.id === id); if (!obj) return;
+    const id = S.selectedId; const obj = S.project.objects.find(o => o.id === id) || sceneGroupTarget(id); if (!obj) return;
     if(Crowd.inherited(S.project,obj.id,'locked') || timeline.trackOf(obj.id)?.locked)return;
     pushUndoLite();
+    if(obj.kind==='sceneGroup')timeline.track(id);
     const current=timeline.sampled(obj);
     obj.transform=Animation.clone(current.transform);if(obj.target)obj.target=current.target.slice();
     if(obj.kind==='camera'&&prop==='旋转'){
@@ -3278,6 +3689,7 @@
     }
     // 机位视角下的相机跟随由 renderCameraLetterbox 每帧从场景 mesh 对齐（统一覆盖编辑/播放路径）
     timeline.edit(obj, prop, current);
+    if(obj.kind==='sceneGroup')sampleAtFrame(S.playhead);
     if(obj.kind==='camera'){
       sampleAtFrame(S.playhead);
       const look=S.el.inspector.querySelector('[data-dt-camera-binding="look"]');
@@ -3366,7 +3778,7 @@
         if (S.viewMode === 'camera' && S.camera) { S.camera.fov = obj.fov; S.camera.updateProjectionMatrix(); }
       } else if (S.camera) { S.camera.fov = Math.round(val); S.camera.updateProjectionMatrix(); updateAspectFrame(); }
     }
-    else if (label === '场景缩放' && sc) { sc.scale = val; applySceneTransform(); reframeCameraToCharacters(); }
+    else if (label === '场景缩放' && sc) { sc.scale = val/100; applySceneTransform(); reframeCameraToCharacters(); }
     else if (label === '横滚 (Roll)' && obj) {
       obj.transform.rotation[2] = Math.round(val);
       const mesh = S.sceneObjects.get(obj.id);
@@ -3486,7 +3898,7 @@
     }
     else if (label === '网格颜色') {
       S.project.scene.gridColor = input.value;
-      if (S.grid) S.grid.material.color = new S.three.Color(input.value);
+      if (S.grid) S.grid.material.color.set(input.value);
       persist();
     }
     else if (label === '角色颜色') {
@@ -3537,6 +3949,7 @@
     persist(); renderInspector();
   }
   function rebuildObjectMesh(obj) {
+    S.sceneRevision=(S.sceneRevision||0)+1;
     const old = S.sceneObjects.get(obj.id);
     if (old) { if(old.userData.aiWhitebox){const mats=new Set();old.traverse(c=>{c.geometry?.dispose();if(c.material)mats.add(c.material);});mats.forEach(m=>m.dispose());}(old.parent || S.scene).remove(old); S.sceneObjects.delete(obj.id); }
     S.rigs.delete(obj.id);
@@ -3573,10 +3986,7 @@
   }
   // 画幅框标签（机位视角/对比视角右栏显示当前画幅比例）
   function syncAspectFrameLabel() {
-    if (S.el.aspectFrameLabel) {
-      S.el.aspectFrameLabel.textContent = S.project.scene.aspectRatio || '16:9';
-      S.el.aspectFrameLabel.hidden = false;
-    }
+    if (S.el.aspectFrameLabel) S.el.aspectFrameLabel.hidden = true;
   }
   // Enter the selected camera's view with the same optics as its preview.
   function switchSelectedCamera() {
@@ -3585,9 +3995,9 @@
     setPlaying(false);
     S.project.activeCameraId = cam.id;
     S.previewCameraId = cam.id;
-    if(S.previs?.active)S.previs.setMode('film');else switchMode('camera');
+    if(S.previs?.active)S.previs.setMode('film',cam.id);else switchMode('camera');
     sampleAtFrame(S.playhead);
-    if(S.previs?.active)renderPrevisFilm();else renderCameraLetterbox();
+    renderEditorViewport(cam);
     persist();
   }
 
@@ -3619,16 +4029,55 @@
     grid.querySelectorAll('[data-dt-setaspect]').forEach(b => b.classList.toggle('is-active', b.dataset.dtSetaspect === cur));
   }
 
+  function syncViewportSize() {
+    const width=S.el.holder.clientWidth,height=S.el.holder.clientHeight;
+    if(!width||!height)return false;
+    const size=S.renderer.getSize(new S.three.Vector2());
+    if(size.x===width&&size.y===height)return false;
+    S.renderer.setSize(width,height);
+    S.camera.aspect=width/height;
+    S.camera.updateProjectionMatrix();
+    S.viewportRequest=true;
+    return true;
+  }
+
+  function viewportCaptureRect(camera) {
+    const src=S.renderer.domElement,W=src.clientWidth||src.width,H=src.clientHeight||src.height;
+    const frame=editorComposition(W,H);
+    if(!frame.framed&&S.viewMode==='camera'){
+      const ratio=cameraAspect(camera||activeCameraObj(S.playhead,S.previsCameraOverride));
+      const width=Math.min(src.width,src.height*ratio),height=width/ratio;
+      return {left:(src.width-width)/2,top:(src.height-height)/2,width,height,letterbox:true};
+    }
+    const sx=src.width/W,sy=src.height/H;
+    return {left:frame.left*sx,top:frame.top*sy,width:frame.width*sx,height:frame.height*sy};
+  }
+
+  function renderViewportSnapshot() {
+    syncViewportSize();
+    const camera=S.viewMode==='camera'?activeCameraObj(S.playhead,S.previsCameraOverride):null;
+    const rect=viewportCaptureRect(camera);
+    if(rect.letterbox)renderCameraLetterbox(camera);
+    else{
+      const src=S.renderer.domElement;
+      S.camera.aspect=(src.clientWidth||src.width)/(src.clientHeight||src.height);
+      if(camera)syncRenderCameraFromGizmo(S.camera,camera);else S.camera.updateProjectionMatrix();
+      S.renderer.setScissorTest(false);
+      S.renderer.setViewport(0,0,src.clientWidth||src.width,src.clientHeight||src.height);
+      renderCameraScene(S.renderer,S.camera);
+    }
+    S.viewportRequest=true;
+    return rect;
+  }
+
   function captureNodePreview() {
     if (!S.renderer || !S.scene || !S.camera) return null;
     // Do not replace a usable cover with a scene whose assets are still loading.
     if (S.project.objects.some(o=>o.kind==='character'&&!S.rigs.has(o.id))) return null;
     if ((S.project.scene.panoramaData||S.project.scene.panoramaUrl)&&!S.panoramaDome?.material.map) return null;
-    if(S.viewMode==='camera')renderCameraLetterbox();else renderCameraScene(S.renderer, S.camera);
+    const {left:cx,top:cy,width:cw,height:ch,letterbox}=renderViewportSnapshot();
     const src=S.renderer.domElement,sw=src.width,sh=src.height;
-    const ratio=S.viewMode==='camera'?cameraAspect():S.previs?.active?sw/sh:(ASPECT_RATIOS.find(r=>r[0]===S.project.scene.aspectRatio)||[])[1]||sw/sh;
-    const cw=Math.min(sw,sh*ratio),ch=cw/ratio,cx=(sw-cw)/2,cy=(sh-ch)/2;
-    const out=document.createElement('canvas');out.width=Math.min(1280,Math.round(cw));out.height=Math.round(out.width/ratio);
+    const out=document.createElement('canvas');out.width=Math.min(1280,Math.round(cw));out.height=Math.max(1,Math.round(out.width*ch/cw));
     const ctx=out.getContext('2d');ctx.drawImage(src,cx,cy,cw,ch,0,0,out.width,out.height);
     if(S.project.scene.showLabels!==false){
       const factor=out.width/cw;
@@ -3638,27 +4087,69 @@
         const mesh=S.sceneObjects.get(o.id),rig=S.rigs.get(o.id);if(!mesh)continue;
         const wp=new S.three.Vector3();(rig?.head||mesh).getWorldPosition(wp);wp.y+=(rig?.head ? .32 : 1.75)*mesh.getWorldScale(new S.three.Vector3()).y;
         const p=wp.project(S.camera);if(p.z>1||p.z< -1)continue;
-        const x=S.viewMode==='camera'?(p.x*.5+.5)*out.width:((p.x*.5+.5)*sw-cx)*factor;
+        const x=letterbox?(p.x*.5+.5)*out.width:((p.x*.5+.5)*sw-cx)*factor;
         const w=ctx.measureText(o.name).width+14,h=24*factor*(S.renderer.getPixelRatio?.()||1);
-        const y=Math.max(h+4,Math.min(out.height,S.viewMode==='camera'?(-p.y*.5+.5)*out.height:((-p.y*.5+.5)*sh-cy)*factor));
+        const y=Math.max(h+4,Math.min(out.height,letterbox?(-p.y*.5+.5)*out.height:((-p.y*.5+.5)*sh-cy)*factor));
         ctx.fillStyle='rgba(0,0,0,.78)';ctx.fillRect(x-w/2,y-h,w,h);ctx.fillStyle='#fff';ctx.fillText(o.name,x,y-h/2);
       }
     }
     return {dataUrl:out.toDataURL('image/png'),width:out.width,height:out.height,node:S.nodeEl};
+  }
+  async function collectSceneOutputs(plans,current,progress){
+    if(!plans?.length)return [];
+    const frame=S.playhead,epoch=S.animationEpoch,outputs=[];
+    const check=()=>{if(!S.open||S.animationEpoch!==epoch||!current())throw Error('场景已改变，已取消媒体导出');};
+    try{
+      setPlayhead(0);
+      for(const plan of plans){
+        check();
+        const aspect=ASPECT_RATIOS.find(([label])=>label===plan.aspect_ratio)?.[1];
+        if(!aspect)throw Error('导出画幅无效');
+        if(plan.op==='record'){
+          progress('正在逐帧录制机位视频…');
+          const video=await toggleRecording({collect:true,shotSequence:true,format:'mp4',aspect,shortSide:plan.resolution==='1080p'?1080:720,current});
+          check();if(!video?.blob)throw Error('录制已取消');
+          outputs.push({...video,continueFrom:plan.continue_from||''});
+          continue;
+        }
+        const object=plan.ref?S.project.objects.find(o=>o.id===plan.ref&&o.kind==='camera'):activeCameraObj(0);
+        if(!object)throw Error('截图机位已不存在');
+        const count=plan.views==='current'?1:Number(plan.views);
+        const width=Math.round(Math.min(1280,1280*aspect)),height=Math.round(width/aspect);
+        const renderer=new S.three.WebGLRenderer({antialias:true,preserveDrawingBuffer:true});
+        try{
+          renderer.setPixelRatio(1);renderer.setSize(width,height);
+          renderer.outputColorSpace=S.renderer.outputColorSpace;renderer.toneMapping=S.renderer.toneMapping;renderer.toneMappingExposure=S.renderer.toneMappingExposure;
+          const camera=new S.three.PerspectiveCamera(50,aspect,.01,2000);
+          syncRenderCameraFromGizmo(camera,object);
+          const position=camera.position.clone(), sampled=S.sampledObjects.get(object.id)||object;
+          const target=new S.three.Vector3().fromArray(sampled.target||[0,1.2,0]);
+          S.sceneObjects.get(object.id)?.parent?.localToWorld(target);
+          const radius=Math.max(1,Math.hypot(position.x-target.x,position.z-target.z));
+          for(let i=0;i<count;i++){
+            check();progress('正在截取机位画面 '+(i+1)+' / '+count+'…');
+            if(count>1){
+              const angle=Math.PI*2*i/count;
+              camera.position.set(target.x+Math.sin(angle)*radius,position.y,target.z+Math.cos(angle)*radius);
+              camera.lookAt(target);
+            }
+            camera.updateMatrixWorld(true);renderCameraScene(renderer,camera);
+            const blob=await new Promise(resolve=>renderer.domElement.toBlob(resolve,'image/png'));
+            if(!blob)throw Error('截图编码失败');
+            outputs.push({op:'capture',blob,width,height,name:object.name+' · '+(count===1?'机位截图':'视角 '+(i+1))});
+          }
+        }finally{renderer.dispose();renderer.forceContextLoss();}
+      }
+      check();return outputs;
+    }finally{if(S.open&&S.animationEpoch===epoch)setPlayhead(frame);}
   }
   async function captureViewport(options={}) {
     if (!S.renderer) return;
     try {
 
       const node = S.nodeEl;
-      if(S.viewMode==='camera')renderCameraLetterbox();else renderCameraScene(S.renderer, S.camera);
-      const src = S.renderer.domElement;
-      const sw = src.width, sh = src.height;
-      const arRow = ASPECT_RATIOS.find(r => r[0] === (S.project.scene.aspectRatio || '16:9')) || ASPECT_RATIOS[0];
-      const ar = S.viewMode==='camera' ? cameraAspect() : S.previs?.active ? sw/sh : arRow[1] > 0 ? arRow[1] : sw / sh;
-      let cw = sw, ch = sw / ar;
-      if (ch > sh) { ch = sh; cw = sh * ar; }
-      const cx = Math.floor((sw - cw) / 2), cy = Math.floor((sh - ch) / 2);
+      const {left:cx,top:cy,width:cw,height:ch}=renderViewportSnapshot();
+      const src=S.renderer.domElement;
       const out = document.createElement('canvas');
       out.width = Math.round(cw); out.height = Math.round(ch);
       out.getContext('2d').drawImage(src, cx, cy, cw, ch, 0, 0, out.width, out.height);
@@ -3700,6 +4191,7 @@
 
   function setTimelineOpen(open) {
     if (!S.el.timeline) return;
+    if(open)S.previs?.setPreviewTimeline(false);
     S.el.timeline.classList.toggle('is-open', open);
     syncDockTimeline();
     // 时间轴高度变化 → 3D 画布自适应（flex 布局下 ResizeObserver 兜底）
@@ -3942,63 +4434,158 @@
     const fov=Math.atan(Math.tan(S.camera.fov*Math.PI/360)*Math.min(1,S.camera.aspect)),distance=Math.max(2,size.length()*.5/Math.sin(fov)*1.25),eye=center.clone().addScaledVector(direction,distance);
     S.camera.up.set(0,1,0);S.controls.updateCameraUp();S.controls.setLookAt(...eye.toArray(),...center.toArray(),false);S.controls.update(0);
   }
-  function topPrevisView(){
-    if(S.recording||!S.controls)return;setPlaying(false);const T=S.three,box=previsSceneBounds(),center=box.getCenter(new T.Vector3()),size=box.getSize(new T.Vector3()),distance=Math.max(8,size.length()*.5/Math.sin(S.camera.fov*Math.PI/360)*1.2);
+  function topPrevisView(returnPose){
+    if(S.recording||!S.controls)return null;
+    setPlaying(false);
+    if(returnPose){S.controls.setLookAt(...returnPose.eye,...returnPose.target,false);S.controls.update(0);return null;}
+    const pose={eye:S.controls.getPosition(undefined,false).toArray(),target:S.controls.getTarget(undefined,false).toArray()};
+    const T=S.three,box=previsSceneBounds(),center=box.getCenter(new T.Vector3()),size=box.getSize(new T.Vector3()),distance=Math.max(8,size.length()*.5/Math.sin(S.camera.fov*Math.PI/360)*1.2);
     S.controls.setLookAt(center.x,center.y+distance,center.z+.001,center.x,center.y,center.z,false);S.controls.update(0);
+    return pose;
   }
-  function renderPrevisMonitors(topCanvas,camCanvas){
-    const T=S.three,r=S.renderer;if(!r||S.recording)return;
+  function renderPrevisMonitors(topCanvas,cameraFrames,returnPose){
+    const T=S.three,r=S.renderer;if(!r||S.recording||(!topCanvas&&!cameraFrames.length))return;
     const width=224,height=126,target=S.previsMonitorTarget||(S.previsMonitorTarget=new T.WebGLRenderTarget(width,height));target.texture.colorSpace=T.SRGBColorSpace;
     const oldTarget=r.getRenderTarget(),viewport=r.getViewport(new T.Vector4()),scissor=r.getScissor(new T.Vector4()),test=r.getScissorTest(),auto=r.autoClear,pixels=new Uint8Array(width*height*4);
     const draw=(canvas,camera)=>{r.setRenderTarget(target);r.setScissorTest(false);r.setViewport(0,0,width,height);r.autoClear=true;renderCameraScene(r,camera);r.readRenderTargetPixels(target,0,0,width,height,pixels);const ctx=canvas.getContext('2d'),data=ctx.createImageData(width,height);for(let y=0;y<height;y++)data.data.set(pixels.subarray((height-1-y)*width*4,(height-y)*width*4),y*width*4);ctx.putImageData(data,0,0);return ctx;};
     try{
-      const box=previsSceneBounds(),center=box.getCenter(new T.Vector3()),size=box.getSize(new T.Vector3()),span=Math.max(8,size.z*1.15,size.x*height/width*1.15),top=new T.OrthographicCamera(-span*width/height/2,span*width/height/2,span/2,-span/2,.01,4000);
-      top.position.set(center.x,box.max.y+Math.max(50,size.length()*2),center.z);top.up.set(0,0,-1);top.lookAt(center);top.updateMatrixWorld(true);const ctx=draw(topCanvas,top);
-      for(const o of S.project.objects.filter(o=>o.kind==='camera')){const mesh=S.sceneObjects.get(o.id);if(!mesh)continue;const p=mesh.getWorldPosition(new T.Vector3()).project(top);ctx.fillStyle=o.id===S.project.activeCameraId?'#17c8e9':'#f1ba4d';ctx.beginPath();ctx.arc((p.x+1)*width/2,(1-p.y)*height/2,3,0,Math.PI*2);ctx.fill();}
-      const cam=activeCameraObj();if(cam){const camera=new T.PerspectiveCamera(50,width/height,.01,2000);syncRenderCameraFromGizmo(camera,cam);camera.aspect=cameraAspect(cam);camera.updateProjectionMatrix();const ctx=draw(camCanvas,camera),ar=camera.aspect,display=camCanvas.ownerDocument.createElement('canvas');display.width=width;display.height=height;display.getContext('2d').drawImage(camCanvas,0,0);ctx.fillStyle='#15181e';ctx.fillRect(0,0,width,height);const w=ar>=width/height?width:height*ar,h=ar>=width/height?width/ar:height;ctx.drawImage(display,(width-w)/2,(height-h)/2,w,h);}else{const ctx=camCanvas.getContext('2d');ctx.fillStyle='#232832';ctx.fillRect(0,0,width,height);ctx.fillStyle='#aab3bf';ctx.font='12px sans-serif';ctx.fillText('未添加机位',78,66);}
+      if(topCanvas&&returnPose){
+        const view=new T.PerspectiveCamera(S.camera.fov,width/height,S.camera.near,S.camera.far);
+        view.position.fromArray(returnPose.eye);view.lookAt(...returnPose.target);view.updateMatrixWorld(true);draw(topCanvas,view);
+      }else if(topCanvas){
+        const box=previsSceneBounds(),center=box.getCenter(new T.Vector3()),size=box.getSize(new T.Vector3()),span=Math.max(8,size.z*1.15,size.x*height/width*1.15),top=new T.OrthographicCamera(-span*width/height/2,span*width/height/2,span/2,-span/2,.01,4000);
+        top.position.set(center.x,box.max.y+Math.max(50,size.length()*2),center.z);top.up.set(0,0,-1);top.lookAt(center);top.updateMatrixWorld(true);const ctx=draw(topCanvas,top);
+        for(const o of S.project.objects.filter(o=>o.kind==='camera')){const mesh=S.sceneObjects.get(o.id);if(!mesh)continue;const p=mesh.getWorldPosition(new T.Vector3()).project(top);ctx.fillStyle=o.id===S.project.activeCameraId?'#17c8e9':'#f1ba4d';ctx.beginPath();ctx.arc((p.x+1)*width/2,(1-p.y)*height/2,3,0,Math.PI*2);ctx.fill();}
+      }
+      for(const {camera:obj,canvas} of cameraFrames){
+        const camera=new T.PerspectiveCamera(50,width/height,.01,2000);
+        syncRenderCameraFromGizmo(camera,obj);camera.aspect=applyPreviewFraming(camera,obj);camera.updateProjectionMatrix();
+        const ctx=draw(canvas,camera);
+        if(Math.abs(camera.aspect-width/height)<.001)continue;
+        const display=S.monitorScratchCanvas||(S.monitorScratchCanvas=canvas.ownerDocument.createElement('canvas'));
+        if(display.width!==width||display.height!==height){display.width=width;display.height=height;}
+        display.getContext('2d').drawImage(canvas,0,0);ctx.fillStyle='#15181e';ctx.fillRect(0,0,width,height);
+        const w=Math.min(width,height*camera.aspect),h=w/camera.aspect;
+        ctx.drawImage(display,(width-w)/2,(height-h)/2,w,h);
+      }
     }finally{r.setRenderTarget(oldTarget);r.setViewport(viewport);r.setScissor(scissor);r.setScissorTest(test);r.autoClear=auto;}
   }
   function renamePrevisAsset(id,name){
     const obj=S.project.objects.find(o=>o.id===id);if(!obj||S.recording||Crowd.inherited(S.project,id,'locked')||timeline.trackOf(id)?.locked)return;
     name=String(name).trim().slice(0,80);if(!name||name===obj.name)return;pushUndo();obj.name=name;persist();refreshTree();refreshTracks();renderInspector();
   }
-  function removePrevisAsset(id){
-    if(S.recording)return;const ids=Crowd.descendants(S.project,id);if([...ids].some(key=>Crowd.inherited(S.project,key,'locked')||timeline.trackOf(key)?.locked)){toast('请先解锁对象');return;}
-    removeObject(id);const cam=activeCameraObj();S.project.activeCameraId=cam?.id||'';persist();
+  function planScene(prompt, referenceImage, current, progress, projectModelId, mentions) {
+    return window.DirectorSceneAgent.run({
+      project:S.project, prompt, referenceImage, selectedId:S.selectedId,
+      modelId:S.previsModelId||projectModelId, previs:S.requirePrevisModel || !!S.previsModelId,
+      animation:Animation, buildScene:args=>window.CanvasFlowDirectorBuildScene({...args,mentions,directorNodeId:S.nodeEl?.dataset.nodeId}),
+      current, progress, preview:inspectAgentPreview,
+      async prepare(candidate) {
+        const bodies=new Set(candidate.objects.filter(o=>o.kind==='character'&&!o.local).map(o=>o.bodyType));
+        const models=await Promise.all([...bodies].map(type=>S.loadSamBody(type)));
+        if(models.some(model=>!model))throw Error('角色模型加载失败，请重试');
+        for(const obj of candidate.objects)if(obj.kind==='character'&&(obj.agentPose||!obj.poseControls))resolveSceneActorPose(obj);
+      }
+    });
   }
+
   function initDirectorDock(gizmo){
     const dock=document.createElement('div');dock.className='dt-director-dock';
     dock.innerHTML='<div class="dt-dock-tools" role="toolbar" aria-label="视口工具"><button type="button" data-dock-select title="选择和变换对象" aria-label="选择和变换对象" aria-pressed="true">'+dockIcon('<path d="m5 3 5 17 3-7 7-3Z"/>')+'</button><button type="button" data-dock-shot title="截图并添加到画布" aria-label="截图并添加到画布">'+dockIcon('<path d="M4 6h4l2-3h4l2 3h4v14H4Z"/><circle cx="12" cy="12" r="3.5"/>')+'</button><button type="button" data-dock-orbit title="环视场景" aria-label="环视场景" aria-pressed="false">'+dockIcon('<ellipse cx="12" cy="12" rx="5" ry="9" transform="rotate(45 12 12)"/><path d="M20 7c2 3-1 7-6 10S4 19 3 16s2-7 7-10 9-3 10 1Z"/>')+'</button></div><form class="dt-dock-composer"><button type="button" data-dock-attach title="添加参考图片" aria-label="添加参考图片">'+dockIcon('<path d="M12 5v14M5 12h14"/>')+'</button><textarea data-dock-prompt aria-label="描述想搭建的场景" placeholder="描述想搭建的场景" rows="1"></textarea><button type="submit" data-dock-send title="搭建场景" aria-label="搭建场景" disabled>'+upIcon+'</button><div class="dt-dock-reference" hidden></div><div class="dt-dock-status" role="status" aria-live="polite" hidden></div></form><div class="dt-dock-transform" hidden role="toolbar" aria-label="对象变换"><button type="button" data-transform-mode="translate" class="is-active">↔ 移动</button><button type="button" data-transform-mode="rotate">⟳ 旋转</button><button type="button" data-transform-mode="scale">⤢ 缩放</button></div>';
     const timelineButton=document.createElement('button');timelineButton.type='button';timelineButton.dataset.dockTimeline='';timelineButton.setAttribute('aria-controls','dtTimeline');
-    timelineButton.innerHTML=dockIcon('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M8 10v10M13 10v10M17 14h2M17 17h2"/>');
+    timelineButton.innerHTML=dockIcon('<path d="m8 15 1-4 8-8a2 2 0 0 1 3 3l-8 8-4 1Zm7-10 3 3M5 12c-3 1-3 4 1 6 4 2 10 3 13 1 2-1 2-3 0-5"/>');
     dock.querySelector('.dt-dock-tools').appendChild(timelineButton);
+    const toolstrip=dock.querySelector('.dt-dock-tools'),transform=dock.querySelector('.dt-dock-transform');
+    const orbit=toolstrip.querySelector('[data-dock-orbit]');orbit.append(' 环视场景');transform.appendChild(orbit);
+    const collapse=document.createElement('button');collapse.type='button';collapse.dataset.dockCollapse='';
+    collapse.title=collapse.ariaLabel='收起场景输入框';collapse.innerHTML=dockIcon('<path d="m14 5-7 7 7 7"/>');toolstrip.appendChild(collapse);
     S.el.holder.parentElement.appendChild(dock);S.el.dock=dock;syncDockTimeline();
     const input=dock.querySelector('[data-dock-prompt]'),send=dock.querySelector('[data-dock-send]'),menu=dock.querySelector('.dt-dock-transform'),form=dock.querySelector('form'),status=dock.querySelector('.dt-dock-status');
-    let reference='',busy=false,taskSerial=0;
-    const sceneQuote=window.CanvasFlowMountQuote?.(form,()=>S.previs?.active&&!S.previsModelId?null:({signature:JSON.stringify([S.previsModelId,input.value,!!reference,S.project,S.selectedId]),load:()=>window.CanvasFlowDirectorSceneQuote({modelId:S.previsModelId,prompt:input.value,project:S.project,selectedId:S.selectedId,referenceImage:reference})}),{label:'首轮预扣'});
-    const conversation=document.createElement('section');conversation.className='dt-agent-history';conversation.hidden=true;conversation.setAttribute('aria-label','预演台对话记录');
-    conversation.innerHTML='<header><strong>场景对话</strong><button type="button" data-dock-history-close aria-label="关闭对话记录">×</button></header><div class="dt-agent-messages" role="log" aria-live="polite"></div><footer>每轮调整可撤销，手动修改会同步到下一轮对话。</footer>';dock.appendChild(conversation);
-    const historyButton=document.createElement('button');historyButton.type='button';historyButton.className='dt-agent-history-trigger';historyButton.dataset.dockAiHistory='';historyButton.setAttribute('aria-label','查看场景对话');historyButton.setAttribute('aria-expanded','false');historyButton.title='场景对话记录';historyButton.innerHTML=dockIcon('<path d="M4 4h16v12H9l-5 4Z"/><path d="M8 8h8M8 12h5"/>');
-    const historyContent=conversation.querySelector('[role="log"]');let historyStamp='';
-    S.refreshAgentHistory=()=>{const messages=window.DirectorSceneAgent.history(S.project),issues=S.project.aiLastReport?.issues||[],stamp=JSON.stringify([messages,issues]);if(stamp===historyStamp)return;historyStamp=stamp;historyContent.innerHTML=messages.length?messages.map(m=>'<article class="dt-agent-message is-'+m.role+'"><small>'+(m.role==='user'?'你':'场景助手')+'</small><p>'+esc(m.content)+'</p></article>').join(''):'<p class="dt-agent-empty">描述你想搭建的场景、角色动作和镜头运动。</p>';if(issues.length)historyContent.innerHTML+='<article class="dt-agent-checks"><small>需要检查</small>'+issues.map(i=>'<p>'+esc(i.message)+'</p>').join('')+'</article>';historyContent.scrollTop=historyContent.scrollHeight;};
-    const showHistory=on=>{conversation.hidden=!on;historyButton.setAttribute('aria-expanded',String(on));S.refreshAgentHistory();};historyButton.onclick=()=>showHistory(conversation.hidden);conversation.querySelector('[data-dock-history-close]').onclick=()=>showHistory(false);
-    const setStatus=(message,cancellable=false)=>{status.hidden=false;status.replaceChildren();const span=document.createElement('span');span.textContent=message;status.appendChild(span);if(cancellable){const b=document.createElement('button');b.type='button';b.textContent='取消';b.setAttribute('aria-label','取消本次场景调整');b.onclick=()=>{taskSerial++;busy=false;setStatus('已取消本次调整，场景保持原状');update();};status.appendChild(b);}};
-    const update=()=>{send.disabled=busy||!(input.value.trim()||reference);form.classList.toggle('has-reference',!!reference);form.classList.toggle('is-expanded',(form.contains(document.activeElement)&&document.activeElement!==form.querySelector('[data-dock-previs]'))||form.classList.contains('has-popup')||!!reference||busy);};
-    input.addEventListener('input',update);input.addEventListener('focus',update);input.addEventListener('blur',()=>setTimeout(update,0));form.addEventListener('focusin',update);form.addEventListener('focusout',()=>setTimeout(update,0));
+    let reference='',busy=false,taskSerial=0,mentions=[],expanded=false;
+    window.CanvasFlowSceneMentions.bind(input,{objects:()=>window.CanvasFlowSceneMentions.targets(S.project),read:()=>mentions,write:refs=>{mentions=refs;}});
+    input.addEventListener('input',()=>{mentions=window.CanvasFlowSceneMentions.used(input.value,mentions);});
+    const sceneQuote=window.CanvasFlowMountQuote?.(form,()=>S.requirePrevisModel&&!S.previsModelId?null:({signature:JSON.stringify([S.previsModelId,input.value,mentions,!!reference,S.project,S.selectedId]),load:()=>window.CanvasFlowDirectorSceneQuote({modelId:S.previsModelId,prompt:input.value,mentions,project:S.project,selectedId:S.selectedId,referenceImage:reference})}),{label:'首轮预扣'});
+    const conversation=document.createElement('section');
+    conversation.className='dt-agent-history';conversation.hidden=true;conversation.setAttribute('aria-label','历史对话');
+    conversation.innerHTML='<header><button type="button" data-dock-ai-history aria-expanded="false" aria-controls="dtSceneMessages">历史对话'+dockIcon('<path d="m9 5 7 7-7 7"/>')+'</button></header><div id="dtSceneMessages" class="dt-agent-messages" role="log" aria-label="场景对话记录" hidden></div>';
+    form.appendChild(conversation);
+    const historyButton=conversation.querySelector('[data-dock-ai-history]'),historyContent=conversation.querySelector('[role="log"]');
+    conversation.querySelector('header').appendChild(status);
+    let historyOpen=false,historyStamp='',pendingTurn=null;
+    const statusLabels={done:'3D场景搭建完成',failed:'3D场景搭建失败',cancelled:'已取消本次调整'};
+    function renderMessage(entry){
+      const label=entry.role==='assistant'&&statusLabels[entry.sceneStatus];
+      return '<article class="dt-agent-message is-'+entry.role+'">'+
+        (label?'<div class="dt-agent-event">'+dockIcon('<path d="m12 2 8 5v9l-8 5-8-5V7Zm0 10 8-5m-8 5L4 7m8 5v9"/>')+esc(label)+'</div>':'')+
+        '<p>'+esc(entry.content)+'</p></article>';
+    }
+    S.refreshAgentHistory=()=>{
+      const messages=window.DirectorSceneAgent.transcript(S.project);
+      const issues=S.project.aiLastReport?.issues||[];
+      conversation.hidden=!expanded||(!messages.length&&!pendingTurn);
+      if(conversation.hidden)historyOpen=false;
+      historyButton.setAttribute('aria-expanded',String(historyOpen));
+      historyContent.hidden=!historyOpen;
+      const stamp=JSON.stringify([messages,issues,pendingTurn?.description,pendingTurn?.progress]);
+      if(stamp===historyStamp)return;
+      const atBottom=historyContent.scrollHeight-historyContent.scrollTop-historyContent.clientHeight<20;
+      historyStamp=stamp;
+      historyContent.innerHTML=messages.map(renderMessage).join('')+
+        (issues.length?'<article class="dt-agent-checks"><small>需要检查</small>'+issues.map(i=>'<p>'+esc(i.message)+'</p>').join('')+'</article>':'')+
+        (pendingTurn?renderMessage({role:'user',content:pendingTurn.description})+renderMessage({role:'assistant',content:pendingTurn.progress}):'');
+      if(atBottom)historyContent.scrollTop=historyContent.scrollHeight;
+    };
+    const showHistory=on=>{
+      historyOpen=on;S.refreshAgentHistory();
+      if(historyOpen)historyContent.scrollTop=historyContent.scrollHeight;
+    };
+    historyButton.onclick=()=>showHistory(!historyOpen);
+    const setStatus=(message,cancellable=false)=>{
+      status.replaceChildren();status.hidden=!cancellable;
+      if(pendingTurn)pendingTurn.progress=message;
+      const span=document.createElement('span');span.textContent=message;status.appendChild(span);
+      if(cancellable){
+        const button=document.createElement('button');button.type='button';button.textContent='取消';
+        button.setAttribute('aria-label','取消本次场景调整');button.onclick=()=>{
+          taskSerial++;busy=false;
+          if(pendingTurn?.project===S.project){
+            window.DirectorSceneAgent.remember(S.project,pendingTurn.description,'你取消了这次场景调整。',null,'cancelled');
+            persist(true);
+          }
+          pendingTurn=null;setStatus('已取消');update();input.focus();
+        };
+        status.appendChild(button);
+      }
+      S.refreshAgentHistory();
+    };
+    const sizePrompt=()=>{
+      input.style.height='24px';
+      const height=expanded&&input.value?Math.min(192,input.scrollHeight):24;
+      input.style.height=height+'px';
+      form.classList.toggle('is-multiline',expanded&&(height>25||!!reference));
+    };
+    const update=()=>{
+      send.disabled=S.readOnly||busy||!(input.value.trim()||reference);
+      form.classList.toggle('has-draft',!!(input.value.trim()||reference));
+      form.classList.toggle('has-reference',!!reference);form.classList.toggle('is-expanded',expanded);
+      dock.classList.toggle('composer-open',expanded);form.classList.toggle('is-generating',busy);
+      input.readOnly=S.readOnly||busy;form.setAttribute('aria-busy',String(busy));sizePrompt();S.refreshAgentHistory();
+    };
+    collapse.onclick=()=>{expanded=false;document.activeElement?.blur();showHistory(false);form.querySelector('.pv-attachment-menu')?.remove();update();};
+    input.readOnly=S.readOnly;
+    input.addEventListener('input',update);
+    input.addEventListener('keydown',event=>{
+      if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&event.keyCode!==229){event.preventDefault();if(!send.disabled)form.requestSubmit();}
+    });
+    form.addEventListener('focusin',()=>{expanded=true;menu.hidden=true;update();});
+    form.addEventListener('transitionend',e=>{if(e.propertyName==='width')sizePrompt();});
     dock.addEventListener('click',async e=>{
       if(e.target.closest('[data-dock-select]')){const wasOrbit=S.navigationMode==='orbit';S.navigationMode='select';dock.querySelector('[data-dock-select]').setAttribute('aria-pressed','true');dock.querySelector('[data-dock-orbit]').setAttribute('aria-pressed','false');menu.hidden=wasOrbit?true:!menu.hidden;syncObjectGizmo();}
       if(e.target.closest('[data-dock-orbit]')){S.navigationMode='orbit';menu.hidden=true;dock.querySelector('[data-dock-select]').setAttribute('aria-pressed','false');dock.querySelector('[data-dock-orbit]').setAttribute('aria-pressed','true');syncObjectGizmo();}
       if(e.target.closest('[data-dock-timeline]'))setTimelineOpen(!S.el.timeline.classList.contains('is-open'));
       const mode=e.target.closest('[data-transform-mode]');if(mode){gizmo.setMode(mode.dataset.transformMode);menu.querySelectorAll('button').forEach(b=>b.classList.toggle('is-active',b===mode));menu.hidden=true;}
       if(e.target.closest('[data-dock-shot]')){const b=dock.querySelector('[data-dock-shot]');if(b.disabled)return;b.disabled=true;try{await captureViewport();}finally{b.disabled=false;}}
-      if(e.target.closest('[data-dock-attach]')){
-        const anchor=dock.querySelector('[data-dock-attach]');
-        if(!S.previs?.active){pickReferenceFile();return;}
-        const old=form.querySelector('.pv-attachment-menu');if(old){old.remove();return;}
-        const choices=document.createElement('div');choices.className='pv-attachment-menu';choices.setAttribute('role','menu');choices.setAttribute('aria-label','添加附件');choices.innerHTML='<button type="button" role="menuitem" data-reference-source="local">↥ 本地上传</button><button type="button" role="menuitem" data-reference-source="history">◷ 从生成历史选择</button>';form.appendChild(choices);anchor.setAttribute('aria-expanded','true');
-        choices.addEventListener('click',ev=>{const choice=ev.target.closest('[data-reference-source]');if(!choice)return;choices.remove();anchor.setAttribute('aria-expanded','false');if(choice.dataset.referenceSource==='local')pickReferenceFile();else{const project=S.project,epoch=S.animationEpoch;togglePanoHistory(async item=>{try{const response=await fetch(item.data);if(!response.ok)throw Error('参考图读取失败');const blob=await response.blob();if(!S.open||S.project!==project||S.animationEpoch!==epoch)return false;await setReference(new File([blob],item.name||'参考图片',{type:blob.type}));return true;}catch(error){toast(error.message);return false;}});}});
-        choices.querySelector('button').focus();
-      }
+      if(e.target.closest('[data-dock-attach]')&&!busy)pickReferenceFile();
       if(e.target.closest('[data-dock-remove]')){reference='';dock.querySelector('.dt-dock-reference').hidden=true;update();}
     });
     async function setReference(file,shouldApply=()=>true){const project=S.project,epoch=S.animationEpoch,data=await readDirectorImage(file);if(!S.open||S.project!==project||epoch!==S.animationEpoch||!shouldApply())return;reference=data;const box=dock.querySelector('.dt-dock-reference');box.hidden=false;box.innerHTML='<img alt="场景参考图"><span>'+esc(file.name||'参考图片')+'</span><button type="button" data-dock-remove aria-label="移除参考图片">×</button>';box.querySelector('img').src=reference;update();input.focus();}
@@ -4011,34 +4598,70 @@
         await setReference(new File([blob],options.reference.name||'参考图片',{type:blob.type}));
       }
       if(!S.open||S.project!==project||S.animationEpoch!==epoch)return false;
-      input.value=options.prompt;update();showHistory(true);form.requestSubmit();return true;
+      mentions=[];input.value=options.prompt;expanded=true;update();form.requestSubmit();return true;
     };
     form.addEventListener('submit',async e=>{
       e.preventDefault();if(busy||!(input.value.trim()||reference))return;
-      if(S.recording)return;
+      if(S.readOnly||S.recording)return;
       const project=S.project,epoch=S.animationEpoch,baseline=JSON.stringify(project),node=S.nodeEl,task=++taskSerial,submittedText=input.value,submittedReference=reference;
       const current=()=>task===taskSerial&&S.open&&S.project===project&&S.animationEpoch===epoch&&S.nodeEl===node&&JSON.stringify(project)===baseline;
-      busy=true;setPlaying(false);update();setStatus('正在规划白模、动作和运镜…',true);
+      const description=input.value.trim()||(S.previs?.active?'根据参考图片中的标注调整场景或机位，保留未标注的其他对象。':'根据参考图片搭建场景。');
+      const openScene=()=>task===taskSerial&&S.open&&S.project===project&&S.animationEpoch===epoch&&S.nodeEl===node;
+      let editsApplied=false;
+      expanded=true;pendingTurn={project,description,progress:'正在规划白模、动作和运镜…'};
+      busy=true;setPlaying(false);update();showHistory(true);setStatus(pendingTurn.progress,true);
       try{
         if(!window.CanvasFlowDirectorBuildScene)throw Error('请从项目画布打开导演台');
-        const description=input.value.trim()||(S.previs?.active?'根据参考图片中的标注调整场景或机位，保留未标注的其他对象。':'根据参考图片搭建场景。');
-        const plan=await window.DirectorSceneAgent.run({project,prompt:description,selectedId:S.selectedId,referenceImage:reference,modelId:S.previsModelId,previs:!!S.previs?.active,animation:Animation,buildScene:window.CanvasFlowDirectorBuildScene,current,progress:message=>{if(current())setStatus(message,true);},prepare:async candidate=>{
-          const loaded=await Promise.all([...new Set(candidate.objects.filter(o=>o.kind==='character'&&!o.local).map(o=>o.bodyType))].map(type=>S.loadSamBody(type)));
-          if(loaded.some(model=>!model))throw Error('角色模型加载失败，请重试');
-          for(const obj of candidate.objects.filter(o=>o.kind==='character'))if(obj.agentPose||!obj.poseControls){const preset=POSE_PRESETS.find(p=>p.label===obj.agentPose)||POSE_PRESETS[0];Object.assign(obj,{rigVersion:2,poseName:preset.label,poseMode:'static',poseControls:{...preset.controls,_rigAxes:Rig.AXES_VERSION}});delete obj.agentPose;}
-        },preview:inspectAgentPreview});
+        const publish=outputs=>window.CanvasFlowDirectorPublishOutputs?.({node,prompt:description,outputs,current:openScene,progress:m=>{if(openScene())setStatus(m,true);}});
+        const resumed=await publish();
+        if(resumed){setStatus('已保存 '+resumed+' 个媒体到画布');if(input.value===submittedText)input.value='';return;}
+        const plan=await planScene(description,reference,current,message=>{if(current())setStatus(message,true);},undefined,mentions);
         if(!current())throw Error('场景已改变，请根据最新场景重新提交');
-        pushUndo();Object.assign(project,plan.project);rebuildAll();setPlayhead(0);
-        const selectable=id=>project.objects.some(o=>o.id===id&&(o.kind!=='camera'||id===project.activeCameraId));const chosen=plan.created.find(selectable)||plan.changed.find(selectable);if(chosen)selectObject(chosen);
-        persist(true);if(input.value===submittedText)input.value='';if(reference===submittedReference){reference='';dock.querySelector('.dt-dock-reference').hidden=true;}
+        pendingTurn=null;
+        if(plan.operations){pushUndo();Object.assign(project,plan.project);rebuildAll();setPlayhead(0);editsApplied=true;}
+        else {project.aiConversation=plan.project.aiConversation;project.aiLastReport=plan.project.aiLastReport;}
+        const selectable=id=>project.sceneGroups?.some(g=>g.id===id)||project.objects.some(o=>o.id===id&&(o.kind!=='camera'||id===project.activeCameraId));const chosen=plan.created.find(selectable)||plan.changed.find(selectable);if(chosen)selectObject(chosen);
+        persist(true);
+        const outputBaseline=JSON.stringify(project);
+        const outputs=await collectSceneOutputs(plan.outputs,()=>openScene()&&JSON.stringify(project)===outputBaseline,m=>setStatus(m,true));
+        if(outputs.length&&!window.CanvasFlowDirectorPublishOutputs)throw Error('当前页面无法保存导演素材');
+        const outputCount=outputs.length?await publish(outputs):0;
+        if(!openScene())return;
+        if(input.value===submittedText){input.value='';mentions=[];}if(reference===submittedReference){reference='';dock.querySelector('.dt-dock-reference').hidden=true;}
         setStatus(plan.operations?'已完成 '+plan.operations+' 项场景调整'+(plan.report.issues.length?' · 有 '+plan.report.issues.length+' 项需要检查':'')+'，可在对话记录查看详情':plan.message);
-        toast(plan.operations?'场景与动画已更新，可继续对话修改':plan.message);
-      }catch(err){if(task===taskSerial&&S.open&&S.project===project){setStatus(err.message);toast('场景调整未应用：'+err.message);}}
-      finally{if(task===taskSerial){busy=false;update();}}
+        if(outputCount)setStatus('已保存 '+outputCount+' 个媒体到画布');
+        toast(outputCount?'媒体已保存到画布':plan.operations?'场景与动画已更新，可继续对话修改':plan.message);
+      }catch(err){
+        if(openScene()){
+          const message=(editsApplied?'场景修改已保存。':'')+err.message;
+          if(pendingTurn){
+            window.DirectorSceneAgent.remember(project,description,message,null,'failed');
+            pendingTurn=null;persist(true);
+          }
+          setStatus(message);toast(message);
+        }
+      }finally{
+        if(task===taskSerial&&S.el.dock===dock){busy=false;pendingTurn=null;update();}
+      }
     });
     dock.addEventListener('keydown',e=>{if(e.key==='Escape'&&!menu.hidden){menu.hidden=true;e.preventDefault();e.stopPropagation();}});
-    S.previs=window.createDirectorPrevis({S,esc,ICONS,openBlender:openBlenderTools,renderMonitors:renderPrevisMonitors,topView:topPrevisView,focusAsset:focusPrevisAsset,renameAsset:renamePrevisAsset,removeAsset:removePrevisAsset,importAsset:importLocalModel,saveSelectedAsset,addStoredAsset,aspects:ASPECT_RATIOS,setReference,pickAnnotationObject,activeCameraObj,switchMode,selectObject,renderInspector,setPlaying,setPlayhead,setTimelineOpen,setCameraAspect,toggleLoop,undo,redo,persist,toast,captureViewport,toggleRecording,close,closeCamPreviewFullscreen,createPath:kind=>timeline.createPath(kind),pathPanel:()=>timeline.pathPanel(S.project.objects.find(o=>o.id===S.selectedId)),cameraPath:id=>timeline.trackOf(id)?.path,exportAsset,exportSize:previsExportSize,sampleObject:obj=>obj.kind==='camera'?cameraInspectorValue(obj):timeline.sampled(obj),beginTransform:beginPrevisTransform,endTransform:endPrevisTransform,editTransform:editPrevisTransform,editWhiteboxSize:(axis,value)=>{const obj=S.project.objects.find(o=>o.id===S.selectedId);if(!obj?.whitebox||Crowd.inherited(S.project,obj.id,'locked')||timeline.trackOf(obj.id)?.locked||S.recording)return;pushUndo();obj.whitebox.parameters.size[axis]=value;rebuildObjectMesh(obj);persist();},keyState:()=>{setPlaying(false);timeline.keyframe('all');},hasState:()=>timeline.hasKey('all'),setObjectFlag:setPrevisObjectFlag,addAsset:(kind,body)=>{setPlaying(false);if(kind==='camera')addCamera('current');else if(kind==='character')addCharacter(body||'sam');else addGeometry(kind);},setTransformMode:mode=>{S.transformControl.setMode(mode);syncObjectGizmo();},renderFrame:()=>stepFrame(0),isLocked:id=>Crowd.inherited(S.project,id,'locked')||timeline.trackOf(id)?.locked,setDuration:frames=>{beginBatch();pushUndo();timeline.setDuration(frames);timeline.setRange('in',0);timeline.setRange('out',S.project.sequence.durationFrames-1);endBatch();persist();}});
-    dock.querySelector('.pv-composer-tools').prepend(historyButton);S.refreshAgentHistory();
+    S.previs=window.createDirectorPrevis({S,esc,ICONS,focusTreeRow,
+      parentLocked:id=>Crowd.inherited(S.project,S.project.objects.find(o=>o.id===id)?.parentId,'locked'),
+      isVisible:id=>Crowd.inherited(S.project,id,'visible'),beginShotEdit:()=>{beginBatch();pushUndo();},endShotEdit:()=>{endBatch();persist();},openBlender:openBlenderTools,renderMonitors:renderPrevisMonitors,topView:topPrevisView,focusAsset:focusPrevisAsset,renameAsset:renamePrevisAsset,selectSceneMember,sceneGroupControls,handleSceneGroupButton,removeAsset:removeObject,duplicateAsset:duplicateObject,importAsset:importLocalModel,saveSelectedAsset,addStoredAsset,aspects:ASPECT_RATIOS,setReference,pickAnnotationObject,activeCameraObj,switchMode,selectObject,renderInspector,setPlaying,setPlayhead,setTimelineOpen,setCameraAspect,toggleLoop,undo,redo,persist,toast,captureViewport,toggleRecording,close,closeCamPreviewFullscreen,createPath:kind=>timeline.createPath(kind),pathPanel:()=>timeline.pathPanel(S.project.objects.find(o=>o.id===S.selectedId)),cameraPath:id=>timeline.trackOf(id)?.path,exportAsset,exportSize:previsExportSize,sampleObject:obj=>obj.kind==='camera'?cameraInspectorValue(obj):timeline.sampled(obj),beginTransform:beginPrevisTransform,endTransform:endPrevisTransform,editTransform:editPrevisTransform,editWhiteboxSize:(axis,value)=>{const obj=S.project.objects.find(o=>o.id===S.selectedId);if(!obj?.whitebox||Crowd.inherited(S.project,obj.id,'locked')||timeline.trackOf(obj.id)?.locked||S.recording)return;pushUndo();obj.whitebox.parameters.size[axis]=value;rebuildObjectMesh(obj);persist();},keyState:()=>{setPlaying(false);timeline.keyframe('all');},hasState:()=>timeline.hasKey('all'),setObjectFlag:setPrevisObjectFlag,addAsset:(kind,body)=>{setPlaying(false);if(kind==='camera')addCamera('current');else if(kind==='character')addCharacter(body||'sam');else addGeometry(kind);},setTransformMode:mode=>{S.transformControl.setMode(mode);syncObjectGizmo();},renderFrame:()=>stepFrame(0),isLocked:id=>Crowd.inherited(S.project,id,'locked')||timeline.trackOf(id)?.locked,setDuration:frames=>{beginBatch();pushUndo();timeline.setDuration(frames);timeline.setRange('in',0);timeline.setRange('out',S.project.sequence.durationFrames-1);endBatch();persist();}});
+    S.refreshAgentHistory();
+    const historyRef=document.createElement('button');historyRef.type='button';historyRef.textContent='从生成历史添加参考图';
+    S.el.shell.querySelector('.pv-project-menu .pv-menu').appendChild(historyRef);
+    historyRef.onclick=()=>{
+      if(busy)return;
+      historyRef.closest('details').open=false;const project=S.project,epoch=S.animationEpoch;
+      togglePanoHistory(async item=>{
+        try{
+          const response=await fetch(item.data);if(!response.ok)throw Error('参考图读取失败');
+          const blob=await response.blob();if(!S.open||S.project!==project||S.animationEpoch!==epoch)return false;
+          await setReference(new File([blob],item.name||'参考图片',{type:blob.type}));return true;
+        }catch(error){toast(error.message);return false;}
+      });
+    };
   }
   async function readDirectorImage(file){
     if(!file)throw Error('请选择图片');
@@ -4197,63 +4820,40 @@
     persist(); renderInspector();
   }
   // 当前视角模式下实际参与取景的机位（机位视角/对比视角右栏用它）
-  function activeCameraObj() {
-    // The inspector-selected camera is the sole timeline, playback and export source.
-    const id=S.project.activeCameraId;
+  function activeCameraObj(shotFrame,overrideId) {
+    const id=overrideId||(Number.isFinite(shotFrame)?Animation.cameraAt(S.project,shotFrame):S.project.activeCameraId);
     return S.project.objects.find(o=>o.kind==='camera' && o.id===id)||S.project.objects.find(o=>o.kind==='camera')||null;
   }
   function switchMode(mode) {
-    S.el.shell.querySelectorAll('[data-dt-mode]').forEach(b => b.classList.toggle('is-active', b.dataset.dtMode === mode));
-    const prevMode = S.viewMode, previousCamera = activeCameraObj();
-    if(mode!=='camera')S.previewCameraId='';
-    S.viewMode = mode;syncObjectGizmo();
     const camObj = activeCameraObj();
-    // 离开机位/对比视角回导演视角：恢复进机位视角前记录的导演相机姿态
-    if (prevMode === 'camera' && mode !== 'camera') {
-      if (S.savedDirectorPose && S.controls) {
-        const { p, t } = S.savedDirectorPose;
-        S.controls.moveTo(p[0], p[1], p[2], false);
-        S.controls.setLookAt(p[0], p[1], p[2], t[0], t[1], t[2], false);
+    if (mode === 'camera' && !camObj) return;
+    const previsMode=mode==='camera'?'film':mode==='director'?'scene':null;
+    if(S.previs?.active&&previsMode&&S.previs.mode!==previsMode){S.previs.setMode(previsMode);return;}
+    S.el.shell.querySelectorAll('[data-dt-mode]').forEach(b => {
+      const current=b.dataset.dtMode===mode;
+      b.classList.toggle('is-active',current);b.setAttribute('aria-pressed',String(current));
+    });
+    const prevMode = S.viewMode;
+    S.viewMode = mode;syncObjectGizmo();
+    if(mode==='camera'){
+      S.controls.enabled=false;
+      const camera=activeCameraObj(S.playhead,S.previsCameraOverride);
+      syncRenderCameraFromGizmo(S.camera,camera);
+    }else{
+      if(prevMode==='camera'){
+        // Hand orbit control the last rendered world pose, including a moving camera's final position.
+        const eye=S.camera.position.clone(),direction=S.camera.getWorldDirection(new S.three.Vector3());
+        const shot=activeCameraObj(S.playhead,S.previsCameraOverride);
+        const optics=S.sampledObjects?.get(shot?.id)||shot;
+        const parent=shot && S.sceneObjects.get(shot.id)?.parent;
+        const focus=optics?.target && parent?.localToWorld(new S.three.Vector3().fromArray(optics.target));
+        const distance=focus ? eye.distanceTo(focus) : S.controls.distance;
+        const target=eye.clone().addScaledVector(direction,Math.max(.01,distance));
+        S.controls.setLookAt(...eye.toArray(),...target.toArray(),false);
+        S.controls.zoomTo(S.camera.zoom,false);
+        S.controls.update(0);
       }
-    }
-    if (mode === 'camera' && camObj) {
-      // 机位视角：把主相机切到机位取景。直接改 camera.position 会被
-      // CameraControls.update() 每帧拉回它内部缓存的目标——必须用控制器自己的
-      // moveTo/setLookAt 同步内部状态，视角才能真的停住。
-      if (S.controls) {
-        // 记录当前导演相机姿态（只记一次：机位视角里切走不还原）
-        if (prevMode === 'director') {
-          const pos = S.camera.position, tgt = S.controls.getTarget();
-          S.savedDirectorPose = { p: [pos.x, pos.y, pos.z], t: [tgt.x, tgt.y, tgt.z] };
-        }
-        const p = camObj.transform.position, t = camObj.target || [0, 1, 0];
-        S.controls.moveTo(p[0], p[1], p[2], false);
-        S.controls.setLookAt(p[0], p[1], p[2], t[0], t[1], t[2], false);
-        // 主相机 FOV 对齐机位（回到导演视角时恢复）
-        S.camera.fov = Math.max(1, Math.min(179, camObj.fov || 50));
-        S.camera.updateProjectionMatrix();
-
-        S.controls.enabled = false;
-      }
-      // 取景框提示 + 隐藏活动机位自己的线框（相机贴在 gizmo 里，机身线会糊满画面）
-      if (S.el.viewfinder) {
-        S.el.viewfinder.classList.add('is-on');
-        S.el.viewfinder.dataset.dtViewfinderLabel = camObj.name;
-      }
-      const selfGizmo = S.sceneObjects.get(camObj.id);
-      if (selfGizmo) selfGizmo.visible = false;
-      toast(`机位视角 · ${camObj.name}（固定取景）`);
-    } else {
-      // 离开机位视角：恢复导演视角的相机控制
-      if (S.controls) S.controls.enabled = true;
-      if (S.el.viewfinder) S.el.viewfinder.classList.remove('is-on');
-      // 离开机位视角：恢复被隐藏的机位线框 + 导演相机 FOV
-      const hiddenCam = prevMode === 'camera' ? previousCamera : null;
-      if (hiddenCam) {
-        const g = S.sceneObjects.get(hiddenCam.id);
-        if (g && hiddenCam.visible !== false) g.visible = true;
-      }
-      if (prevMode === 'camera') { S.camera.fov = 50; S.camera.updateProjectionMatrix(); }
+      S.controls.enabled=true;
     }
     // 对比视角：scissor 双视口——主画布留在 holder 原地不动（拖挪画布会把
     // 760px 绘制缓冲硬压进 380px 栏里造成横向拉伸），一帧分两次各渲染半幅。
@@ -4267,30 +4867,30 @@
       }
     }
 
-    if (S.el.aspectFrameLabel) S.el.aspectFrameLabel.hidden = mode !== 'camera';
+    if (S.el.aspectFrameLabel) S.el.aspectFrameLabel.hidden = true;
+    S.viewportRequest=true;
     S.poseEditor?.update();
   }
 
-  let compareDividerBound = false;
   function bindCompareDivider() {
-    if (compareDividerBound) return;
-    compareDividerBound = true;
     const divider = S.el.compareSplit && S.el.compareSplit.querySelector('.dt-compare-divider');
-    if (!divider) return;
+    if (!divider || divider.onpointerdown) return;
     divider.style.pointerEvents = 'auto';
     divider.style.cursor = 'col-resize';
-    divider.addEventListener('pointerdown', (e) => {
+    divider.style.touchAction = 'none';
+    divider.onpointerdown = e => {
+      if (e.button !== 0 || !e.isPrimary) return;
       e.preventDefault();
+      divider.setPointerCapture(e.pointerId);
+    };
+    divider.onpointermove = e => {
+      if (!divider.hasPointerCapture(e.pointerId)) return;
       const wrap = S.el.compareSplit.getBoundingClientRect();
-      const move = (ev) => {
-        const pct = Math.max(0.2, Math.min(0.8, (ev.clientX - wrap.left) / wrap.width));
-        S.compareSplitRatio = pct;
-        divider.style.left = (pct * 100) + '%';
-      };
-      const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
-      window.addEventListener('pointermove', move);
-      window.addEventListener('pointerup', up);
-    });
+      if (!wrap.width) return;
+      const pct = Math.max(0.2, Math.min(0.8, (e.clientX - wrap.left) / wrap.width));
+      S.compareSplitRatio = pct;
+      divider.style.left = (pct * 100) + '%';
+    };
   }
   // 对比视角右侧机位相机（复用主 renderer，不建第二个画布）
   function ensureCompareCamera() {
@@ -4333,11 +4933,13 @@
       S.renderer.setClearColor(0x000000,1);S.renderer.clear();
       const ar=cameraAspect(camObj);let fw=rightW,fh=rightW/ar;if(fh>H){fh=H;fw=H*ar;}
       const ox=leftW+(rightW-fw)/2,oy=(H-fh)/2;
+      positionCompositionFrame(camObj.aspectRatio !== '自适应', ox, oy, fw, fh, W);
       S.renderer.setScissor(ox, oy, fw, fh);
       S.renderer.setViewport(ox, oy, fw, fh);
       renderCameraScene(S.renderer,S.compareCamera);
     } else {
       // 无机位：右段清成底色
+      positionCompositionFrame(false);
       const bg = new THREE.Color(S.project.scene.backgroundColor || '#141414');
       S.renderer.setScissor(leftW, 0, rightW, H);
       S.renderer.setClearColor(bg, 1);
@@ -4351,74 +4953,61 @@
 
 
 
-  let _aspectDim = null; // { mesh, mat } 暗化面片（正交全屏，跟随画幅外区域）
-  function getAspectDim() {
-    const THREE = S.three;
-    if (_aspectDim && _aspectDim.THREE === THREE) return _aspectDim;
-    const mat = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.55, depthTest: false, depthWrite: false });
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
-    mesh.frustumCulled = false;
-    mesh.renderOrder = 900;
-    // 正交相机下铺满视口的单位面片（z=0 平面，相机 -1 看向原点）
-    const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-    const holder = new THREE.Scene();
-    holder.add(mesh);
-    _aspectDim = { THREE, mesh, mat, cam, scene: holder };
-    return _aspectDim;
+  function positionCompositionFrame(visible, left, top, width, height, viewportWidth) {
+    const frame = S.el.compositionFrame;
+    if (!frame) return;
+    const show = visible && width > 0 && height > 0;
+    const shade = S.el.compositionShade;
+    shade.hidden = !show || S.viewMode==='compare';
+    if (frame.hidden === show) frame.hidden = !show;
+    if (!show) return;
+    const avoidCompass = top < 88 && left + width > viewportWidth - 88 && S.viewMode === 'director';
+    const last = S.el.compositionBounds;
+    if (last && last.left === left && last.top === top && last.width === width && last.height === height && last.avoidCompass === avoidCompass) return;
+    Object.assign(frame.style, { left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px' });
+    shade.style.maskPosition = `0 0, ${left}px ${top}px`;
+    shade.style.maskSize = `100% 100%, ${width}px ${height}px`;
+    frame.classList.toggle('near-compass', avoidCompass);
+    S.el.compositionBounds = { left, top, width, height, avoidCompass };
   }
-  function renderDirectorWithAspect() {
+
+  function editorComposition(width,height) {
+    const ratio=ASPECT_RATIOS.find(([label])=>label===S.project.scene.aspectRatio)?.[1];
+    if(!ratio)return {left:0,top:0,width,height,framed:false};
+    const w=Math.min(Math.max(1,width-96),Math.max(1,height-224)*ratio);
+    const h=w/ratio;
+    return {left:(width-w)/2,top:(height-h)/2,width:w,height:h,framed:true};
+  }
+
+  function renderEditorViewport(cameraObject) {
+    const renderer=S.renderer,canvas=renderer.domElement,W=canvas.clientWidth,H=canvas.clientHeight;
+    if(!W||!H)return;
+    const dpr=renderer.getPixelRatio();
+    if(canvas.width!==Math.round(W*dpr)||canvas.height!==Math.round(H*dpr))renderer.setSize(W,H,false);
+    const frame=editorComposition(W,H);
+    positionCompositionFrame(frame.framed,frame.left,frame.top,frame.width,frame.height,W);
+    S.el.aspectFrameLabel.hidden=true;
+    const camera=S.camera;
+    camera.aspect=W/H;
+    renderer.setScissorTest(false);renderer.setViewport(0,0,W,H);
+    if(cameraObject){
+      syncRenderCameraFromGizmo(camera,cameraObject);
+      renderCameraScene(renderer,camera);
+    }else{
+      camera.updateProjectionMatrix();
+      renderer.render(S.scene,camera);
+    }
+  }
+
+  function renderDirectorWithAspect() { renderEditorViewport(); }
+
+  function renderCameraLetterbox(camObj2=activeCameraObj()) {
     const canvas = S.renderer.domElement;
     const W = canvas.clientWidth, H = canvas.clientHeight;
     const dpr = S.renderer.getPixelRatio();
     if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) S.renderer.setSize(W, H, false);
-    const arRow = ASPECT_RATIOS.find(r => r[0] === (S.project.scene.aspectRatio || '16:9')) || ASPECT_RATIOS[0];
-    const ar = arRow[1] > 0 ? arRow[1] : W / H;
-    let fw = W, fh = W / ar;
-    if (fh > H) { fh = H; fw = H * ar; }
-    const ox = Math.floor((W - fw) / 2), oy = Math.floor((H - fh) / 2);
-    const fullFrame = fw >= W - 1 && fh >= H - 1; // 自适应：无框
-    if (Math.abs(S.camera.aspect - W/H) > 1e-4) { S.camera.aspect = W/H; S.camera.updateProjectionMatrix(); }
-    // 先整幅渲染场景
-    S.renderer.setScissorTest(false);
-    S.renderer.setViewport(0, 0, W, H);
-    S.renderer.render(S.scene, S.camera);
-    if (!fullFrame) {
-      // 画幅外暗化：scissor 到画幅外的四条边，用半透明面片各叠一层（正交相机独立场景）。
-      // 面片渲染必须关 autoClear——否则 render 前先 clear 会把该区域清成纯黑而非半透明叠加。
-      const dim = getAspectDim();
-      const shade = (sx, sy, sw, sh) => {
-        if (sw <= 0 || sh <= 0) return;
-        S.renderer.setScissorTest(true);
-        S.renderer.setScissor(sx, sy, sw, sh);
-        S.renderer.setViewport(sx, sy, sw, sh);
-        const prevAuto = S.renderer.autoClear;
-        S.renderer.autoClear = false;
-        S.renderer.render(dim.scene, dim.cam);
-        S.renderer.autoClear = prevAuto;
-      };
-      shade(0, 0, W, oy);                    // 上
-      shade(0, oy + fh, W, H - oy - fh);      // 下
-      shade(0, oy, ox, fh);                   // 左
-      shade(ox + fw, oy, W - ox - fw, fh);    // 右
-      S.renderer.setScissorTest(false);
-      S.renderer.setViewport(0, 0, W, H);
-    }
-    // 画幅标签跟随显示（导演视角也可见当前比例）
-    if (S.el.aspectFrameLabel) {
-      S.el.aspectFrameLabel.textContent = arRow[0];
-      S.el.aspectFrameLabel.hidden = fullFrame; // 自适应时无框也无标签
-    }
-  }
-
-
-
-  function renderCameraLetterbox() {
-    const canvas = S.renderer.domElement;
-    const W = canvas.clientWidth, H = canvas.clientHeight;
-    const dpr = S.renderer.getPixelRatio();
-    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) S.renderer.setSize(W, H, false);
-    const ar = cameraAspect();
-    if(S.el.aspectFrameLabel){S.el.aspectFrameLabel.textContent=activeCameraObj()?.aspectRatio||'16:9';S.el.aspectFrameLabel.hidden=false;}
+    const ar = cameraAspect(camObj2);
+    if(S.el.aspectFrameLabel){S.el.aspectFrameLabel.textContent=camObj2?.aspectRatio||'16:9';S.el.aspectFrameLabel.hidden=false;}
     // 画幅区：最大化放入 W×H，居中
     let fw = W, fh = W / ar;
     if (fh > H) { fh = H; fw = H * ar; }
@@ -4434,7 +5023,7 @@
     if (Math.abs(S.camera.aspect - ar) > 1e-4) { S.camera.aspect = ar; S.camera.updateProjectionMatrix(); }
     // 机位视角相机对齐活动机位：统一走 syncRenderCameraFromGizmo（世界姿态含场景变换与 roll，
     // 编辑拖动、动画轨播放、撤销恢复等所有改变机位的路径都从场景 mesh 实时取）。
-    const camObj2 = activeCameraObj();
+    if (!S.previs?.active) positionCompositionFrame(!!camObj2 && camObj2.aspectRatio !== '自适应', ox, oy, fw, fh, W);
     if (camObj2) {
       syncRenderCameraFromGizmo(S.camera, camObj2);
       S.camera.aspect = ar; // 保持画幅区 aspect（sync 内部 updateProjectionMatrix 前再设一次）
@@ -4467,11 +5056,20 @@
     renderCamPreview();
     S.el.inspector?.querySelector('[data-dt-preview-expand]')?.focus();
   }
+  function applyPreviewFraming(camera,obj) {
+    const canvas=S.renderer.domElement,frame=editorComposition(canvas.clientWidth,canvas.clientHeight);
+    if(!frame.framed||!canvas.clientHeight)return cameraAspect(obj);
+    // Same central crop as a screenshot, at any monitor resolution.
+    camera.zoom*=canvas.clientHeight/frame.height;
+    return frame.width/frame.height;
+  }
+
   function renderCamPreview() {
     const overlay = S.el.shell?.querySelector('#dtCamPreviewFullscreen');
     const fullscreen = overlay && !overlay.hidden;
-    const previsHost=S.previs?.previewHost;
-    const host = fullscreen ? overlay.querySelector('#dtCamPreviewFullscreenHost') : previsHost || S.el.inspector && S.el.inspector.querySelector('#dtCamPreviewHost');
+    const inspectorHost=S.el.inspector?.querySelector('#dtCamPreviewHost');
+    const previsHost=inspectorHost ? null : S.previs?.previewHost;
+    const host=fullscreen ? overlay.querySelector('#dtCamPreviewFullscreenHost') : inspectorHost || previsHost;
     if (!host) { if (S.camPreviewRenderer) S.camPreviewRenderer.domElement.style.display = 'none'; return; }
     const camObj = previsHost && !fullscreen ? activeCameraObj() : S.project.objects.find(o => o.id === S.selectedId && o.kind === 'camera');
     if (!camObj || !S.three || !S.scene) { if (S.camPreviewRenderer) S.camPreviewRenderer.domElement.style.display = 'none'; return; }
@@ -4497,7 +5095,7 @@
     const fovLabel = S.el.inspector?.querySelector('#dtCamPreviewFov');
     if (fovLabel) fovLabel.textContent = `FOV ${previewFov}°`;
     // Size the preview window to the actual frame instead of letterboxing a fixed 16:9 canvas.
-    const ar = cameraAspect(camObj);
+    const ar = applyPreviewFraming(S.camPreviewCamera,camObj);
     host.style.aspectRatio = String(ar);
     if(previsHost&&!fullscreen)host.style.width=Math.min(previsHost.parentElement.clientWidth||250,170*ar)+'px';
     if (fullscreen) {
@@ -4519,29 +5117,21 @@
 
   function renderCameraScene(renderer, camera) {
     const hidden=[];
-    S.scene.traverse(o=>{if(o===S.transformControl||o.userData.directorHelper||o.userData.directorPath||S.project.objects.some(p=>p.kind==='camera'&&S.sceneObjects.get(p.id)===o)){hidden.push([o,o.visible]);o.visible=false;}});
+    const cameras=new Set(S.project.objects.filter(p=>p.kind==='camera').map(p=>S.sceneObjects.get(p.id)));
+    S.scene.traverse(o=>{if(o===S.transformControl||o.userData.directorHelper||o.userData.directorPath||cameras.has(o)){hidden.push([o,o.visible]);o.visible=false;}});
     try { renderer.render(S.scene,camera); }
     finally { for(const [o,visible] of hidden)o.visible=visible; }
   }
 
   function renderPrevisFilm() {
-    const renderer=S.renderer,cam=activeCameraObj();if(!renderer||!cam)return;
-    const W=renderer.domElement.clientWidth,H=renderer.domElement.clientHeight;if(!W||!H)return;
-    const ar=cameraAspect(cam),marginX=W*.1,marginY=Math.min(76,H*.13);
-    let fw=W-2*marginX,fh=fw/ar;if(fh>H-2*marginY){fh=H-2*marginY;fw=fh*ar;}
-    const ox=(W-fw)/2,oy=(H-fh)/2;
-    ensureCompareCamera();const camera=S.compareCamera;syncRenderCameraFromGizmo(camera,cam);
-    // Continue the image outside the final frame; shade the overscan like the reference viewer.
-    const frameFov=camera.fov;camera.fov=2*Math.atan(Math.tan(frameFov*Math.PI/360)*H/fh)*180/Math.PI;camera.aspect=W/H;camera.updateProjectionMatrix();
-    renderer.setScissorTest(false);renderer.setViewport(0,0,W,H);renderCameraScene(renderer,camera);
-    const dim=getAspectDim(),auto=renderer.autoClear;
-    try{renderer.autoClear=false;for(const [x,y,w,hh]of [[0,0,W,oy],[0,oy+fh,W,H-oy-fh],[0,oy,ox,fh],[ox+fw,oy,W-ox-fw,fh]]){if(w<=0||hh<=0)continue;renderer.setScissorTest(true);renderer.setScissor(x,y,w,hh);renderer.setViewport(x,y,w,hh);renderer.render(dim.scene,dim.cam);}}
-    finally{renderer.autoClear=auto;renderer.setScissorTest(false);renderer.setViewport(0,0,W,H);}
+    const camera=activeCameraObj(S.playhead,S.previsCameraOverride);
+    if(camera)renderEditorViewport(camera);
+    else positionCompositionFrame(false);
   }
 
-  function renderExportCameraFrame(renderer, camera, camObj, width, height) {
+  function renderExportCameraFrame(renderer, camera, camObj, width, height, requestedAspect) {
     // A video has fixed dimensions. Fit later cuts to their own optics without stretching the frame.
-    const ar=cameraAspect(camObj);
+    const ar=requestedAspect || cameraAspect(camObj);
     camera.aspect=ar;camera.updateProjectionMatrix();
     let fw=width,fh=width/ar;if(fh>height){fh=height;fw=height*ar;}
     renderer.setScissorTest(false);renderer.setViewport(0,0,width,height);
@@ -4555,13 +5145,14 @@
 
   function updateRoleLabels() {
     if (!S.labelLayer || !S.camera || !S.three) return;
-    const holderRect = S.el.holder.getBoundingClientRect();
+    const canvas=S.renderer.domElement, pixelRatio=S.renderer.getPixelRatio();
+    const width=canvas.width/pixelRatio,height=canvas.height/pixelRatio;
     const visible = S.project.scene.showLabels !== false;
     for (const obj of S.project.objects) {
       if (obj.kind === 'geometry'||obj.kind==='group') continue;
       let el = S.labelLayer.querySelector(`[data-dt-label-id="${obj.id}"]`);
       const mesh = S.sceneObjects.get(obj.id);
-      if (!visible || !mesh || !Crowd.inherited(S.project,obj.id,'visible')) { if (el) el.remove(); continue; }
+      if (!visible || !mesh || (S.viewMode==='camera'&&obj.kind==='camera') || !Crowd.inherited(S.project,obj.id,'visible')) { if (el) el.remove(); continue; }
       // 标签锚点：对象世界位置（跟随场景缩放/平移）+ 头顶偏移（按场景缩放同步缩放）
       const scScale = (S.project.scene.scale != null ? S.project.scene.scale : 1);
       const wp = new S.three.Vector3();
@@ -4575,9 +5166,9 @@
         el.textContent = obj.name;
         S.labelLayer.appendChild(el);
       }
-      el.textContent=obj.name;
-      const x = (p.x * 0.5 + 0.5) * holderRect.width;
-      const y = (-p.y * 0.5 + 0.5) * holderRect.height;
+      if(el.textContent!==obj.name)el.textContent=obj.name;
+      const x = (p.x * 0.5 + 0.5) * width;
+      const y = (-p.y * 0.5 + 0.5) * height;
       el.style.transform = `translate(-50%, -100%) translate(${Math.round(x)}px, ${Math.round(y)}px)`;
     }
     // 兜底:清理已删除对象残留的名称标签
@@ -4623,6 +5214,12 @@
 
   /* ---------- 全量重建（undo/恢复后）---------- */
   function rebuildAll() {
+    if (S.sceneGroupId) {
+      const group=S.project.sceneGroups?.find(g=>g.id===S.sceneGroupId);
+      S.sceneGroupId=group?.id || '';S.sceneMulti=!!group;S.sceneSelection=new Set(group?.memberIds || []);
+    } else if (S.sceneSelection?.size) {
+      S.sceneSelection=new Set(S.project.objects.filter(o=>S.sceneSelection.has(o.id)).map(o=>o.id));
+    }
     panoramaRequest++;
     Animation.migrate(S.project);S.workArea=S.project.sequence.workArea.slice();S.autoKey=!!S.project.timeline.autoKey;S.loopWorkArea=!!S.project.timeline.loop;S.playhead=Math.min(S.playhead,S.project.sequence.durationFrames-1);S.sampledObjects=new Map();
     // 清空场景对象
@@ -4632,7 +5229,19 @@
     const pending=[...S.project.objects];let guard=pending.length+1;while(pending.length&&guard--){for(let i=pending.length-1;i>=0;i--){const o=pending[i];if(!o.parentId||S.sceneObjects.has(o.parentId)||!S.project.objects.some(p=>p.id===o.parentId)){createSceneObject(o);pending.splice(i,1);}}}for(const o of pending)createSceneObject(o);
     if (S.scene) {
       S.scene.background = new S.three.Color(S.project.scene.backgroundColor || '#141414');
-      if (S.grid) { S.grid.material.opacity = S.project.scene.gridOpacity != null ? S.project.scene.gridOpacity : 0.6; S.grid.position.y = (S.project.scene.groundHeight || 0) + 0.001; }
+      const settings=S.project.scene;
+      if (S.grid) {
+        S.grid.visible=settings.showGround!==false;
+        S.grid.material.opacity=settings.gridOpacity ?? 0.6;
+        S.grid.material.color.set(settings.gridColor || '#262626');
+        S.grid.position.y=(settings.groundHeight || 0) + 0.001;
+      }
+      if (S.groundPlane) {
+        S.groundPlane.visible=settings.showGround!==false;
+        S.groundPlane.material.opacity=settings.groundOpacity ?? 0.45;
+        S.groundPlane.material.color.set(settings.groundColor);
+        S.groundPlane.position.y=settings.groundHeight || 0;
+      }
     }
     restorePanorama();
     refreshPanoHistory();
@@ -4649,9 +5258,13 @@
      ============================================================ */
   async function open(node,options={}) {
     if (S.open) return;
+    S.sceneSelection=new Set();S.sceneGroupId='';S.sceneMulti=false;
     S.open = true;S.readOnly=!!options.readOnly;S.viewportReady=false;
+    S.nodeEl = node || null;
     S.onClose=options.onClose||null;
     S.previsModelId=options.modelId||'';
+    S.requirePrevisModel=options.workspace==='previs';
+    S.backgroundScene=!!options.backgroundScene;
     // Recover missing or older helper scripts before restoring any scene objects.
     try {
       for (const [file, ready] of [
@@ -4659,6 +5272,7 @@
         ['director-crowd.js', () => window.DirectorCrowd?.COLORS?.length && window.DirectorCrowd?.inherited],
         ['director-tools.js', () => window.DirectorTools?.watchJob && window.DirectorTools?.scenePlan],
         ['director-scene-agent.js', () => window.DirectorSceneAgent?.run && window.DirectorSceneAgent?.meshFor],
+        ['director-scene-mentions.js', () => window.CanvasFlowSceneMentions?.bind],
         ['director-ground.js', () => window.DirectorGround?.bounds && window.DirectorGround?.translateMotion],
         ['director-pose-editor.js', () => window.DirectorPoseEditor?.create],
         ['director-path-editor.js', () => window.DirectorPathEditor?.create],
@@ -4671,7 +5285,10 @@
         if (ready()) continue;
         await new Promise((resolve, reject) => {
           const script = document.createElement('script');
-          script.src = file + (file==='director-previs.js'?'?v=20261114-box1':(['community-editor.js','director-share.js','director-previs.js','director-annotation.js','director-scene-agent.js','director-rig.js'].includes(file)?'?v=20261014-agent-review1':'?v=20261010-path-walk1'));
+          const version = file==='director-previs.js'?'20261208-toolbar-alignment':
+            file==='director-scene-agent.js'?'20261208-director-outputs':file==='director-scene-mentions.js'?'20261208-director-toolbar':
+            ['director-annotation.js','director-rig.js'].includes(file)?'20261014-agent-review1':'20261010-path-walk1';
+          script.src = file + '?v=' + version;
           script.onload = resolve; script.onerror = () => reject(new Error(file + ' 加载失败'));
           document.head.appendChild(script);
         });
@@ -4681,7 +5298,6 @@
     } catch (e) {
       S.open = false; toast('导演台组件加载失败：' + e.message); return;
     }
-    S.nodeEl = node || null;
     let proj = null;
     if (node) {
       try { proj = JSON.parse(node.dataset.directorProject || 'null'); } catch (e) { proj = null; }
@@ -4691,7 +5307,7 @@
     const openEpoch=S.animationEpoch;
     S.undoStack = []; S.redoStack = [];
     S.playhead = 0; S.playing = false; S.selectedId = '';
-    S.viewMode = 'director'; S.workspace='director';S.playbackRate=1;S.navigationMode='select'; S.savedDirectorPose = null; S.hiddenGizmoId = ''; S.compareSplitRatio = null;
+    S.viewMode = 'director'; S.workspace='director';S.playbackRate=1;S.navigationMode='select'; S.hiddenGizmoId = ''; S.compareSplitRatio = null;
     const shell = buildShell();shell.classList.toggle('dt-readonly',S.readOnly);
     timeline.init();
     document.documentElement.classList.add('dt-no-scroll');
@@ -4726,13 +5342,29 @@
           for(const camera of [...S.project.objects,...S.project.cameras])if(camera.kind==='camera'||S.project.cameras.includes(camera))camera.aspectRatio=options.aspect;
         }
         if(Number.isFinite(options.duration)&&options.duration>0){timeline.setDuration(Math.round(Math.min(60,Math.max(1,options.duration))*S.project.sequence.fps));timeline.setRange('in',0);timeline.setRange('out',S.project.sequence.durationFrames-1);}
-        S.previs.setWorkspace(true);S.previs.setMode('scene');persist(true);
+        persist(true);
       }
+      if(!S.backgroundScene)S.previs.activate();
     } catch (e) {
       if(!S.open||S.animationEpoch!==openEpoch)return;
       S.viewportReady=false;releaseViewportResources();
       console.error('[director] 初始化失败', e);
       showViewportInitializationError(e);
+    }
+    if (options.backgroundScene) {
+      if (!S.viewportReady) throw Error('无法初始化用于搭建场景的 3D 视口');
+      const {prompt,mentions,reference,current,progress,projectModelId}=options.backgroundScene;
+      const plan=await planScene(prompt,reference,current,progress,projectModelId,mentions);
+      if (!current()) throw Error('导演节点已改变，本次结果已取消');
+      if (!plan.operations&&!plan.read&&!plan.outputs?.length) throw Error('模型未生成场景修改，可以补充描述后重试。');
+      Object.assign(S.project,plan.project);
+      rebuildAll();
+      setPlayhead(0);
+      // Frame the generated result through its active camera when one is available.
+      if (activeCameraObj()) switchMode('camera');
+      const shot=plan.operations?captureNodePreview():null;
+      const outputs=await collectSceneOutputs(plan.outputs,current,progress);
+      return {project:structuredClone(S.project),message:plan.message,read:plan.read,operations:plan.operations,outputs,preview:shot && {dataUrl:shot.dataUrl,width:shot.width,height:shot.height}};
     }
     if(S.open&&S.viewportReady&&openEpoch===S.animationEpoch&&options.prompt){
       try{await S.launchBoxPrompt(options);}catch(error){toast('场景请求未发送：'+error.message);}
@@ -4744,13 +5376,13 @@
     closePanoHistory();
     closePanoAi();
     closeCrowdDialog();
-    S.previs?.dispose();S.previs=null;
+    S.previs?.dispose();S.previs=null;S.monitorScratchCanvas=null;
     S.poseEditor?.dispose(); S.poseEditor=null;
     S.pathEditor?.dispose(); S.pathEditor=null;
     clearTimeout(poseAxisPersistTimer);poseAxisPersistTimer=0;
     timeline.saveSettings();persist(true);clearTimeout(persistTimer);
     try {
-      const preview=S.viewportReady?captureNodePreview():null;
+      const preview=S.viewportReady&&!S.backgroundScene?captureNodePreview():null;
       if(preview&&window.CanvasFlowDirectorPreview)Promise.resolve(window.CanvasFlowDirectorPreview(preview)).catch(error=>{
         document.dispatchEvent(new CustomEvent('director-preview-error',{detail:{message:error.message}}));
       });
@@ -4762,14 +5394,72 @@
     document.documentElement.classList.remove('dt-no-scroll');
     setTimeout(() => { shell.remove(); }, 200);
     releaseViewportResources();S.viewportReady=false;
-    S.compareCamera=null;S.savedDirectorPose=null;
+    S.compareCamera=null;
     S.el = {};S.launchBoxPrompt=null;S.refreshAgentHistory=null;
     const onClose=S.onClose;S.onClose=null;
     if(onClose)Promise.resolve(onClose()).catch(error=>toast('返回 3D-BOX 失败：'+error.message));
   }
 
-  timeline=window.createDirectorTimeline({S,esc,ICONS,toast,persist,pushUndo,beginBatch,endBatch,selectObject,renderInspector,setPlayhead,setPlaying,sampleAtFrame,activeCameraObj,switchMode,uniformScaleBase,inspectorSample:cameraInspectorValue});
+  timeline=window.createDirectorTimeline({S,sceneGroupTarget,groupRestPose,esc,ICONS,toast,persist,pushUndo,beginBatch,endBatch,selectObject,renderInspector,setPlayhead,setPlaying,sampleAtFrame,activeCameraObj,switchMode,uniformScaleBase,inspectorSample:cameraInspectorValue});
+  // Limit simultaneous WebGL contexts while different canvas nodes submit independently.
+  let backgroundQueue=Promise.resolve();
+  function generateNodeScene({node,prompt='',mentions,reference='',modelId='',projectModelId='',current=()=>true,progress=()=>{}}) {
+    if (!node || (!prompt.trim()&&!reference)) return Promise.reject(Error('请填写场景描述或添加参考图'));
+    const savedProject=node.dataset.directorProject || '';
+    const isCurrent=()=>current()&&!(S.open&&S.nodeEl===node)&&(node.dataset.directorProject||'')===savedProject;
+    const execute=async()=>{
+      if(!isCurrent())throw Error('导演节点已改变，请重新提交');
+      const frame=document.createElement('iframe');
+      frame.inert=true;
+      frame.setAttribute('aria-hidden','true');
+      frame.tabIndex=-1;
+      frame.title='场景生成预览';
+      frame.style.cssText='position:fixed;left:-1400px;top:0;width:1280px;height:800px;visibility:hidden;pointer-events:none;border:0';
+      document.body.appendChild(frame);
+      let director;
+      try {
+        const doc=frame.contentDocument, base=doc.createElement('base');
+        base.href=new URL('.',document.baseURI).href;
+        doc.head.appendChild(base);
+        const load=(name,style)=>{
+          const source=style?document.querySelectorAll('link[rel="stylesheet"]'):document.scripts;
+          const url=[...source].map(el=>style?el.href:el.src).find(url=>url&&new URL(url,document.baseURI).pathname.endsWith('/'+name));
+          return new Promise((resolve,reject)=>{
+            const el=doc.createElement(style?'link':'script');
+            if(style){el.rel='stylesheet';el.href=url||name;}
+            else {el.async=false;el.src=url||name;}
+            el.onload=resolve;
+            el.onerror=()=>reject(Error('场景组件加载失败：'+name));
+            doc.head.appendChild(el);
+          });
+        };
+        await Promise.all([load('styles.css',true),load('director-timeline.css',true),
+          ...['director-animation.js','director-timeline.js','director-rig.js','director-crowd.js',
+            'director-ground.js','director-tools.js','director-history.js','director-scene-agent.js','director-scene-mentions.js','director.js'].map(name=>load(name,false))]);
+        director=frame.contentWindow.CanvasFlowDirector;
+        if(!director||!isCurrent())throw Error('导演节点或组件状态已改变，请重试');
+        frame.contentWindow.CanvasFlowDirectorBuildScene=params=>{
+          if(!isCurrent())throw Error('已取消本次场景生成');
+          return window.CanvasFlowDirectorBuildScene({...params,directorNodeId:node.dataset.nodeId});
+        };
+        const copy=doc.createElement('article');
+        copy.dataset.directorProject=savedProject;
+        const result=await director.open(copy,{modelId,backgroundScene:{
+          prompt:prompt.trim()||'根据参考图片搭建场景。',mentions,reference,projectModelId,current:isCurrent,progress
+        }});
+        if(!result?.project||!isCurrent())throw Error('场景未生成或导演节点已改变');
+        return structuredClone(result);
+      } finally {
+        try { director?.close(); } finally { frame.remove(); }
+      }
+    };
+    const job=backgroundQueue.then(execute);
+    backgroundQueue=job.catch(()=>{});
+    return job;
+  }
+
   window.CanvasFlowDirector = {
+    generateNodeScene,
     sceneStatus: () => ({open:S.open,ready:S.viewportReady,epoch:S.animationEpoch,project:S.project?structuredClone(S.project):null}),
     saveBuildMetadata: (metadata,epoch,completedOperations) => {
       if(!S.open||!S.viewportReady||S.readOnly||S.recording||S.animationEpoch!==epoch)throw Error('预演台已切换，停止搭建');
@@ -4792,12 +5482,12 @@
         if (obj.kind === 'character' && (obj.agentPose || !obj.poseControls)) resolveSceneActorPose(obj);
       }
       pushUndo();Object.assign(project,result.project);if(prompt)window.DirectorSceneAgent.remember(project,prompt,message||result.message,{operations:result.operations});
-      rebuildAll();setPlayhead(0);S.previs.setWorkspace(true);S.previs.setMode(view==='film'?'film':'scene');
+      rebuildAll();setPlayhead(0);S.previs.activate();S.previs.setMode(view==='film'?'film':'scene');
       if(view==='scene'){S.controls.setLookAt(12,12,19,0,.5,4,false);S.controls.update(0);}
       S.refreshAgentHistory?.();persist(true);toast(message||result.message);
       return {created:result.created,changed:result.changed,operations:result.operations,objects:project.objects.length};
     },
-    open, close, assetPreview,viewPrevis:()=>{S.previs.setWorkspace(true);if(activeCameraObj())S.previs.setMode('film');},
+    open, close, assetPreview,viewPrevis:()=>{S.previs.activate();if(activeCameraObj())S.previs.setMode('film');},
     debug: () => {
       const sceneRef = S.scene; // 仅供页面内调试使用（不序列化）
       const objTree = S.scene ? S.scene.children.filter(c => !c.isLight && !c.userData.isGrid && !c.userData.isPanorama).map(c => ({

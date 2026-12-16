@@ -21,6 +21,8 @@
       { id: 'edge-model-output', source: 'model-1', target: 'output-1' },
     ]);
     const state = { edges: [], active: null, selectedEdgeId: null, selectedNodeId: null, selectedNodeIds: new Set(), pendingPort: null, removeAnchor: null };
+    const agentEdgeAnimations = new Map();
+    const agentPortTimers = new WeakMap();
 
     const toast = (message, icon = '⌁') => {
       const box = $('#toast');
@@ -122,140 +124,97 @@
       return `M ${a.x} ${a.y} C ${a.x + bend} ${a.y}, ${b.x - bend} ${b.y}, ${b.x} ${b.y}`;
     }
 
+    // LibTV Desktop EdgeFlow: repeat the same 100-unit pattern three times.
+    const flowLayers = Array.from({ length: 6 }, (_, index) => ({
+      dash: index === 0 ? '36 64' : '0 ' + (6 * index) + ' ' + (36 - 6 * index) + ' 64',
+      opacity: .15 / (1 - .15 * index),
+    }));
+    function makeEdgeFlow(group, d, edgeId) {
+      const flow = document.createElementNS(SVG_NS, 'g');
+      flow.setAttribute('class', 'edge-flow-segments');
+      flow.setAttribute('data-edge-flow', edgeId);
+      flow.setAttribute('fill', 'none');
+      flow.setAttribute('stroke', 'rgb(100, 180, 255)');
 
-
-
-    const FLOW = {
-      PERIOD: 2200, FPS_MS: 1000 / 30, PHASES: [.16, .5, .84],
-      SAMPLES: 26, LENGTH: .16, WIDTH: 2.35,
-      raf: null, last: 0, time: 0, updaters: new Set(),
-    };
-    function bezierOf(a, b) {
-      const bend = Math.max(50, bendAmount(a, b));
-      return { s: a, c1: { x: a.x + bend, y: a.y }, c2: { x: b.x - bend, y: b.y }, t: b };
-    }
-    function bezierPoint(bz, t) {
-      const mt = 1 - t, a = mt * mt, c = t * t;
-      return {
-        x: a * mt * bz.s.x + 3 * a * t * bz.c1.x + 3 * mt * c * bz.c2.x + c * t * bz.t.x,
-        y: a * mt * bz.s.y + 3 * a * t * bz.c1.y + 3 * mt * c * bz.c2.y + c * t * bz.t.y,
-      };
-    }
-    function bezierLength(bz) {
-
-      let length = 0, prev = bezierPoint(bz, 0);
-      for (let i = 1; i <= 40; i++) {
-        const pt = bezierPoint(bz, i / 40);
-        length += Math.hypot(pt.x - prev.x, pt.y - prev.y);
-        prev = pt;
-      }
-      return length;
-    }
-    function bandLength(bz) {
-
-      return Math.min(.16, Math.max(.07, 190 / Math.max(1, bezierLength(bz))));
-    }
-    function flowBandPath(bz, headT, length) {
-      const tailT = Math.max(0, headT - length);
-      if (headT - tailT < .018) return null;
-      let d = '';
-      for (let i = 0; i <= FLOW.SAMPLES; i++) {
-        const p = bezierPoint(bz, tailT + (headT - tailT) * i / FLOW.SAMPLES);
-        d += (i === 0 ? 'M' : 'L') + ' ' + p.x.toFixed(2) + ' ' + p.y.toFixed(2) + ' ';
-      }
-      return d;
-    }
-    function flowFrame(now) {
-      if (now - FLOW.last >= FLOW.FPS_MS) {
-        FLOW.last = now;
-        FLOW.time = (now % FLOW.PERIOD) / FLOW.PERIOD;
-        FLOW.updaters.forEach(update => update(FLOW.time));
-      }
-      FLOW.raf = requestAnimationFrame(flowFrame);
-    }
-    function ensureFlowLoop() {
-      if (FLOW.raf === null) { FLOW.last = 0; FLOW.raf = requestAnimationFrame(flowFrame); }
-    }
-    function stopFlowLoopIfIdle() {
-      if (!FLOW.updaters.size && FLOW.raf !== null) { cancelAnimationFrame(FLOW.raf); FLOW.raf = null; }
-    }
-    function makeFlowDefs(uniqueId) {
-      const defs = document.createElementNS(SVG_NS, 'defs');
-      const filter = document.createElementNS(SVG_NS, 'filter');
-      filter.setAttribute('id', 'edge-glow-' + uniqueId);
-      filter.setAttribute('filterUnits', 'userSpaceOnUse');
-      filter.setAttribute('color-interpolation-filters', 'sRGB');
-      // userSpaceOnUse 下百分比无效：必须给绝对坐标。覆盖整个画布工作区（stage 空间
-      // 可能含远负坐标），用超大区域避免滤镜裁掉长边流带的后半段。
-      filter.setAttribute('x', '-20000'); filter.setAttribute('y', '-20000');
-      filter.setAttribute('width', '60000'); filter.setAttribute('height', '60000');
-      const mk = (tag, attrs) => { const el = document.createElementNS(SVG_NS, tag); Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, v)); return el; };
-      filter.append(
-        mk('feGaussianBlur', { in: 'SourceGraphic', stdDeviation: '2.4', result: 'bO' }),
-        mk('feFlood', { 'flood-color': 'currentColor', 'flood-opacity': '.36', result: 'fO' }),
-        mk('feComposite', { in: 'bO', in2: 'fO', operator: 'in', result: 'gO' }),
-        mk('feGaussianBlur', { in: 'SourceGraphic', stdDeviation: '0.9', result: 'bI' }),
-        mk('feFlood', { 'flood-color': 'currentColor', 'flood-opacity': '.66', result: 'fI' }),
-        mk('feComposite', { in: 'bI', in2: 'fI', operator: 'in', result: 'gI' }),
-      );
-      const merge = document.createElementNS(SVG_NS, 'feMerge');
-      ['gO', 'gI', 'SourceGraphic'].forEach(inName => merge.appendChild(mk('feMergeNode', { in: inName })));
-      filter.appendChild(merge);
-      defs.appendChild(filter);
-      return defs;
-    }
-    function makeFlowBands(group, bz, uniqueId) {
-      const defs = makeFlowDefs(uniqueId);
-      const length = bandLength(bz);
-      const gradId = 'edge-grad-' + uniqueId;
-      // 每条流带独立渐变（见下）；此处的 defs 只承载辉光滤镜。
-      group.appendChild(defs);
-      const wrapEl = document.createElementNS(SVG_NS, 'g');
-      wrapEl.setAttribute('class', 'edge-flow-bands');
-      group.appendChild(wrapEl);
-      FLOW.PHASES.forEach((phase, index) => {
-
-        const bandGrad = document.createElementNS(SVG_NS, 'linearGradient');
-        const bandGradId = `${gradId}-${index}`;
-        bandGrad.setAttribute('id', bandGradId);
-        bandGrad.setAttribute('gradientUnits', 'userSpaceOnUse');
-        const stopTail = document.createElementNS(SVG_NS, 'stop');
-        stopTail.setAttribute('offset', '0%');
-        stopTail.setAttribute('class', 'edge-flow-stop-tail');
-        const stopHead = document.createElementNS(SVG_NS, 'stop');
-        stopHead.setAttribute('offset', '100%');
-        stopHead.setAttribute('class', 'edge-flow-stop-head');
-        bandGrad.append(stopTail, stopHead);
-        defs.appendChild(bandGrad);
-
+      function addSegment(dash, width, opacity, cap) {
         const path = document.createElementNS(SVG_NS, 'path');
-        path.setAttribute('fill', 'none');
-        path.setAttribute('stroke', `url(#${bandGradId})`);
-        path.setAttribute('stroke-width', String(FLOW.WIDTH));
-        path.setAttribute('stroke-linecap', 'round');
-        path.setAttribute('stroke-linejoin', 'round');
-        path.setAttribute('class', 'edge-flow-band');
-        path.setAttribute('filter', `url(#edge-glow-${uniqueId})`);
-        wrapEl.appendChild(path);
-        const update = time => {
-          const headT = (time + phase) % 1;
-          const d = flowBandPath(bz, headT, length);
-          path.setAttribute('d', d || '');
-          if (!d) return;
-          const tail = bezierPoint(bz, Math.max(0, headT - length));
-          const head = bezierPoint(bz, headT);
-          // 渐变定义域外推 60%：弯弧段的点在 tail→head 直线上的投影短于直线距离，
-          // 不外推时弧段末端会落在渐变窗口外（pad=透明）→ 流光只显示一半。
-          const dx = head.x - tail.x, dy = head.y - tail.y;
-          bandGrad.setAttribute('x1', (tail.x - dx * .6).toFixed(2));
-          bandGrad.setAttribute('y1', (tail.y - dy * .6).toFixed(2));
-          bandGrad.setAttribute('x2', (head.x + dx * .6).toFixed(2));
-          bandGrad.setAttribute('y2', (head.y + dy * .6).toFixed(2));
-        };
-        update(FLOW.time);
-        FLOW.updaters.add(update);
+        path.setAttribute('d', d);
+        path.setAttribute('pathLength', '300');
+        path.setAttribute('stroke-dasharray', dash);
+        path.style.strokeDasharray = dash;
+        path.setAttribute('stroke-width', width);
+        path.setAttribute('stroke-opacity', opacity);
+        path.setAttribute('stroke-linecap', cap);
+        flow.appendChild(path);
+      }
+      addSegment('36 64', 12, .06, 'round');
+      addSegment('36 64', 7, .12, 'round');
+      for (const { dash, opacity } of flowLayers) addSegment(dash, 4, opacity, 'butt');
+      group.appendChild(flow);
+    }
+
+    function makeAgentDragCursor(d, edge) {
+      const cursor = document.createElementNS(SVG_NS, 'g');
+      cursor.setAttribute('class', 'edge-agent-drag-cursor');
+      cursor.setAttribute('aria-hidden', 'true');
+      cursor.dataset.sourceNode = edge.source;
+      cursor.dataset.targetNode = edge.target;
+      cursor.dataset.sourcePort = 'right';
+      cursor.dataset.targetPort = 'left';
+      const motion = document.createElementNS(SVG_NS, 'animateMotion');
+      motion.setAttribute('dur', '.9s');
+      motion.setAttribute('path', d);
+      motion.setAttribute('calcMode', 'spline');
+      motion.setAttribute('keyTimes', '0;1');
+      motion.setAttribute('keySplines', '.22 0 .2 1');
+      motion.setAttribute('fill', 'freeze');
+      cursor.appendChild(motion);
+      const aura = document.createElementNS(SVG_NS, 'circle');
+      aura.setAttribute('class', 'edge-agent-drag-aura');
+      aura.setAttribute('r', '8');
+      const assistant = document.createElementNS(SVG_NS, 'svg');
+      assistant.setAttribute('class', 'edge-agent-drag-assistant');
+      assistant.setAttribute('x', '-15');
+      assistant.setAttribute('y', '-17');
+      assistant.setAttribute('width', '30');
+      assistant.setAttribute('height', '32');
+      assistant.setAttribute('viewBox', '0 0 18 19');
+      const sprite = document.createElementNS(SVG_NS, 'use');
+      sprite.setAttribute('href', edge.agentSprite || '#canvasAgentDirectorSprite');
+      assistant.appendChild(sprite);
+      cursor.append(aura, assistant);
+      return cursor;
+    }
+
+    function scheduleAgentEdgeDraw(edgeIds, options = {}) {
+      const ids = [...new Set((Array.isArray(edgeIds) ? edgeIds : [edgeIds]).filter(Boolean).map(String))]
+        .filter(id => state.edges.some(edge => edge.id === id));
+      if (!ids.length) return ids;
+      const nodes = nodeMap();
+      const flashPort = (port, className) => {
+        if (!port) return;
+        clearTimeout(agentPortTimers.get(port));
+        port.classList.remove('port-agent-drag-source', 'port-agent-drag-target');
+        port.classList.add(className);
+        agentPortTimers.set(port, setTimeout(() => {
+          port.classList.remove(className);
+          agentPortTimers.delete(port);
+        }, 1550));
+      };
+      ids.forEach(id => {
+        clearTimeout(agentEdgeAnimations.get(id)?.timer);
+        const edge = state.edges.find(item => item.id === id);
+        if (edge) {
+          flashPort(nodes.get(edge.source)?.querySelector('.port-right'), 'port-agent-drag-source');
+          flashPort(nodes.get(edge.target)?.querySelector('.port-left'), 'port-agent-drag-target');
+        }
+        const timer = setTimeout(() => {
+          agentEdgeAnimations.delete(id);
+          draw();
+        }, 1750);
+        agentEdgeAnimations.set(id, {timer, sprite:options.sprite, started:performance.now()});
       });
-      ensureFlowLoop();
+      return ids;
     }
 
     function pruneMissing() {
@@ -277,8 +236,6 @@
       if (stage.offsetParent === null || wrap.getBoundingClientRect().width === 0) return;
       pruneMissing();
       const nodes = nodeMap();
-      // 全量重绘前清空旧流带更新器，避免 rAF 引用已销毁的 path。
-      FLOW.updaters.clear();
       while (layer.firstChild) layer.removeChild(layer.firstChild);
       while (badgeLayer.firstChild) badgeLayer.removeChild(badgeLayer.firstChild);
       state.edges.forEach(edge => {
@@ -290,8 +247,11 @@
         const d = curve(from, to);
         const isSelected = state.selectedEdgeId === edge.id;
         const isRelated = state.selectedNodeIds.size > 0 && (state.selectedNodeIds.has(edge.source) || state.selectedNodeIds.has(edge.target));
+        // 重排、平移和选中节点都会重建 SVG，拉线和小助手共用最初的起点时间。
+        const agentDrawing = agentEdgeAnimations.get(edge.id);
+        const elapsed = agentDrawing ? performance.now() - agentDrawing.started : 0;
         const group = document.createElementNS(SVG_NS, 'g');
-        group.setAttribute('class', 'edge-group' + (isSelected ? ' selected' : isRelated ? ' related' : ''));
+        group.setAttribute('class', 'edge-group' + (isSelected ? ' selected' : isRelated ? ' related' : '') + (agentDrawing ? ' agent-drawing' : ''));
         group.dataset.edgeId = edge.id;
         const hit = document.createElementNS(SVG_NS, 'path');
         hit.setAttribute('class', 'edge-hit');
@@ -300,19 +260,40 @@
         const line = document.createElementNS(SVG_NS, 'path');
         line.setAttribute('class', 'edge-path' + (isSelected ? ' selected' : isRelated ? ' related' : ''));
         line.setAttribute('d', d);
+        if (agentDrawing) {
+          line.setAttribute('pathLength', '1');
+          line.style.animationDelay = -elapsed + 'ms,' + (900 - elapsed) + 'ms';
+        }
         line.dataset.edgeId = edge.id;
-        const edgeIdSafe = edge.id.replace(/[^a-z0-9-]/gi, '');
+        let hoverExitTimer;
         hit.addEventListener('pointerenter', () => {
+          clearTimeout(hoverExitTimer);
           group.classList.add('is-hot');
-          // hover 边时补建流带（无则创建，有则显形）——离开后由 CSS 隐藏
-          if (!group.querySelector('.edge-flow-bands')) makeFlowBands(group, bezierOf(from, to), edgeIdSafe);
+          if (!group.querySelector('.edge-flow-segments')) makeEdgeFlow(group, d, edge.id);
         });
-        hit.addEventListener('pointerleave', () => group.classList.remove('is-hot'));
-        group.appendChild(hit);
-        group.appendChild(line);
+        hit.addEventListener('pointerleave', () => {
+          hoverExitTimer = setTimeout(() => {
+            group.classList.remove('is-hot');
+            if (!isSelected && !isRelated) group.querySelector('.edge-flow-segments')?.remove();
+          }, 120);
+        });
+        group.append(hit, line);
         layer.appendChild(group);
-        // 原版交互：流光只在 hover 该边 / 选中该边 / 选中其关联卡片时显示（.is-hot/.selected/.related 承载显隐）
-        if (isSelected || isRelated) makeFlowBands(group, bezierOf(from, to), edge.id.replace(/[^a-z0-9-]/gi, ''));
+        if (agentDrawing) {
+          const cursor = makeAgentDragCursor(d, { ...edge, agentSprite: agentDrawing.sprite });
+          badgeLayer.appendChild(cursor);
+          // Chromium may leave a freshly inserted SMIL animation without a current interval.
+          // Explicitly start after insertion so the assistant is actually dragged along the edge.
+          cursor.querySelector('animateMotion')?.beginElementAt(-elapsed / 1000);
+        }
+        if (isSelected || isRelated || agentDrawing) {
+          makeEdgeFlow(group, d, edge.id);
+          const flow = agentDrawing && group.querySelector('.edge-flow-segments');
+          if (flow) {
+            flow.classList.add('agent-drawing-flow');
+            flow.style.animationDelay = (900 - elapsed) + 'ms';
+          }
+        }
         if (state.selectedEdgeId === edge.id) {
           // 删除徽标：选中时钉在「点击位置」并固定不动（不跟随鼠标），取消选中即消失。
           // 没有锚点（程序化选中）时退回连线中点，保证始终可见可点。
@@ -332,7 +313,6 @@
           badgeLayer.appendChild(cross);
         }
       });
-      stopFlowLoopIfIdle();
       if (state.active) {
         const preview = document.createElementNS(SVG_NS, 'path');
         const locked = Boolean(state.active.snapPort);
@@ -386,8 +366,13 @@
 
     function portDirection(port) { return port.classList.contains('port-right') ? 'out' : 'in'; }
 
-    function acceptsSource(sourceNode, targetNode) {
-      return targetNode.dataset.node !== 'shot-breakdown' || ['model', 'output'].includes(sourceNode.dataset.node);
+    function sourceError(sourceNode, targetNode) {
+      if (targetNode.dataset.node === 'shot-breakdown' && !['model', 'output'].includes(sourceNode.dataset.node)) return '逐帧拉片的输入端需要视频节点';
+      if (targetNode.dataset.node === 'sequence') {
+        if (!window.CanvasFlowSequence?.accepts(sourceNode.dataset.node)) return '序列可以添加图片、视频和音频';
+        if (state.edges.filter(edge => edge.target === targetNode.dataset.nodeId).length >= window.CanvasFlowSequence.maxClips) return '序列最多可添加 50 个片段';
+      }
+      return '';
     }
 
     function connect(first, second) {
@@ -397,7 +382,8 @@
       const sourceNode = (firstDir === 'out' ? first : second).closest('.flow-node, .group-frame');
       const targetNode = (firstDir === 'out' ? second : first).closest('.flow-node, .group-frame');
       if (!sourceNode || !targetNode) { toast('这两个端口不能连接', '↔'); return false; }
-      if (!acceptsSource(sourceNode, targetNode)) { toast('逐帧拉片的输入端需要视频节点', '↔'); return false; }
+      const message = sourceError(sourceNode, targetNode);
+      if (message) { toast(message, '↔'); return false; }
       const source = sourceNode.dataset.nodeId;
       const target = targetNode.dataset.nodeId;
       if (!source || !target || source === target) { toast('不能连接到自己', '↔'); return false; }
@@ -439,7 +425,7 @@
       const sourceNode = (firstDir === 'out' ? first : second).closest('.flow-node, .group-frame');
       const targetNode = (firstDir === 'out' ? second : first).closest('.flow-node, .group-frame');
       if (!sourceNode || !targetNode) return null;
-      if (!acceptsSource(sourceNode, targetNode)) return null;
+      if (sourceError(sourceNode, targetNode)) return null;
       const source = sourceNode.dataset.nodeId;
       const target = targetNode.dataset.nodeId;
       if (!source || !target || source === target) return null;
@@ -823,6 +809,9 @@
       removeEdge,
       removeEdgesForNode,
       getEdges: () => state.edges.map(edge => ({ ...edge })),
+      animateAgentEdges: (edgeIds, options = {}) => {
+        if (scheduleAgentEdgeDraw(edgeIds, options).length) draw();
+      },
       getSelectedEdgeId: () => state.selectedEdgeId,
       setSelectedNode: nodeId => {
         state.selectedNodeId = nodeId ? String(nodeId) : null;
@@ -844,7 +833,13 @@
         release: releaseMagnet,
         active: () => (magnetPort ? { nodeId: magnetPort.closest('.flow-node')?.dataset.nodeId, side: portDirection(magnetPort), transform: magnetPort.style.transform } : null),
       },
-      setEdges: edges => { state.edges = normalize(edges); state.selectedEdgeId = null; save(); draw(); },
+      setEdges: (edges, options = {}) => {
+        state.edges = normalize(edges);
+        state.selectedEdgeId = null;
+        scheduleAgentEdgeDraw(options.agentDrawingIds || [], { sprite: options.agentSprite });
+        save();
+        draw();
+      },
       reset: () => { state.edges = defaultEdges(); state.selectedEdgeId = null; save(); draw(); },
     };
 

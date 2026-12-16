@@ -1,0 +1,11 @@
+html { color-scheme:light dark; font:13px system-ui; }
+body { margin:0; min-width:280px; background:Canvas; color:CanvasText; }
+main { padding:16px; }
+h1 { margin:0; font-size:15px; }
+p { margin:10px 0; line-height:1.5; word-break:break-word; }
+form:not([hidden]) { display:grid; gap:8px; }
+input,button { border:1px solid color-mix(in srgb,CanvasText 25%,transparent); border-radius:7px; font:inherit; padding:8px; }
+button { cursor:pointer; }
+#bind:not([hidden]) { width:100%; }
+#repair:not([hidden]) { padding:5px 0; border:0; background:none; }
+

@@ -1,0 +1,14 @@
+CanvasFlow lighting guide (local inference)
+
+Depth Anything V2 Small — Lihe Yang, Bingyi Kang, Zilong Huang, Zhen Zhao,
+Xiaogang Xu, Jiashi Feng and Hengshuang Zhao. Apache License 2.0; see LICENSE-Depth.txt.
+https://github.com/DepthAnything/Depth-Anything-V2
+The distributed Small ONNX quantization by onnx-community is unmodified,
+renamed from onnx/model_quantized.onnx to depth-v2-small.bin.
+https://huggingface.co/onnx-community/depth-anything-v2-small/tree/4472b7362082ad9968fee890ca0f1e5aca36b93d
+SHA256 fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d
+
+ONNX Runtime Web 1.22.0 — Microsoft Corporation. MIT License; see LICENSE-ORT.txt
+and ThirdPartyNotices.txt. https://www.npmjs.com/package/onnxruntime-web/v/1.22.0
+Unmodified dist files: ort.wasm.min.js, ort-wasm-simd-threaded.mjs,
+ort-wasm-simd-threaded.wasm.

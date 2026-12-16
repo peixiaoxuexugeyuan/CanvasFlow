@@ -11,7 +11,8 @@ const wanted = new Set(['createStudioVideoAdapter', 'modelDefaultSettings', 'cur
   'videoHasDuration','videoDurationSeconds','contractControlOptions','VIDEO_GEN_MODES','VIDEO_INPUT_SOURCE_KEYS','CAMERA_MOTION_PRESETS',
   'VIDEO_DURATION_MIN','VIDEO_DURATION_MAX','isKnownReferenceMode','normalizeReferenceMode','VIDEO_GEN_MODE_BY_KEY',
   'FRAMES_MODE_SHORT_LABEL','DEFAULT_VIDEO_GEN_MODE','nodeGenerationProfile','findSourceGenerationModel',
-  'sourceVideoMode','sourceGenerationPlan','elementVideoPlan','collectVideoReferenceImages','promptWithMediaReferences','boundMediaRequirements']);
+  'sourceVideoMode','sourceGenerationPlan','elementVideoPlan','collectVideoReferenceImages','promptWithMediaReferences','boundMediaRequirements',
+  'videoGenModeOptions','videoModelNeedsSourceVideo']);
 const blocks = [];
 function visit(node) {
   if (!node || typeof node !== 'object') return;
@@ -42,6 +43,33 @@ function json(value) {return JSON.parse(JSON.stringify(value));}
 const item = (kind,url) => ({kind,url});
 const frameRefs = {firstFrame:[item('image','/media/open.png')],lastFrame:[item('image','/media/end.png')]};
 
+test('missing reference specs keep all reference modes available before attaching media', () => {
+  for (const contract of [null, {}, {providerContract:{apiReferenceModes:[]}},
+    {params:[{name:'resolution',type:'select'}],providerContract:{resolutions:['720P']}}]) {
+    const {context,model} = modelContext('custom-video');
+    context.state.modelContracts[model.id] = contract;
+    context.currentVideoModelEntry = () => model;
+    context.videoReferenceInputs = () => ({images:0,videos:0,audios:0});
+    const studio = context.createStudioVideoAdapter(model);
+    for (const mode of ['image2video','video2video','audio2video','mixed2video']) {
+      assert.ok(context.videoGenModeOptions().some(option => option.value === mode && !option.disabled), mode);
+      assert.equal(studio.normalize({referenceMode:mode}).referenceMode, mode);
+    }
+    const settings = studio.normalize({referenceMode:'mixed2video'});
+    const refs = {};
+    for (const slot of studio.references(settings)) {
+      assert.equal(slot.max, Infinity);
+      const kind = slot.kinds[0];
+      refs[slot.key] = Array.from({length:12}, (_,i) => item(kind,'https://example.org/'+kind+i));
+    }
+    assert.equal(studio.validate(settings,refs,'动作参考'), '');
+    const body = studio.payload(settings,refs,'动作参考');
+    for (const [kind,field] of [['image','referenceImages'],['video','sourceVideos'],['audio','sourceAudios']]) {
+      assert.deepEqual(json(body[field]), refs[kind+'Refs'].map(ref => ref.url));
+    }
+  }
+});
+
 test('canvas video binds reversed image mentions to actual files in attachment order', async () => {
   const {context,model} = modelContext('seedance-2.5-guanfang');
   const names = ['Alpha','Beta'];
@@ -69,8 +97,9 @@ test('canvas video binds reversed image mentions to actual files in attachment o
   assert.deepEqual(json(result.referenceImages),['https://media.invalid/alpha.png','https://media.invalid/beta.png']);
   assert.deepEqual(json(context.boundMediaRequirements(node,slots)),{image:2});
   slots.clear();
-  await context.collectVideoReferenceImages(node,'singleImage2video',slots);
-  assert.throws(() => context.promptWithMediaReferences(node,prompt,false,slots), /@Beta/);
+  const single = await context.collectVideoReferenceImages(node,'singleImage2video',slots,true);
+  assert.deepEqual(json(single),json(photos));
+  assert.equal(context.promptWithMediaReferences(node,prompt,false,slots),text);
 });
 
 test('element replacement preserves 30 ordered images and uses the editing mode on Seedance', () => {
@@ -93,7 +122,7 @@ test('element editor routes dedicated and reference-only models by actual media 
   ]) {
     const {context,model} = modelContext(name);
     const plan = context.elementVideoPlan(model,supported);
-    assert.equal(plan.image.max,1);
+    assert.equal(plan.image.max,Infinity);
     assert.deepEqual([plan.minVideoSeconds,plan.maxVideoSeconds], name === 'kling-motion-control-v3' ? [3,30] : [null,null]);
     assert.equal(context.elementVideoPlan(model,unsupported),null);
   }
@@ -106,9 +135,10 @@ test('element editor routes dedicated and reference-only models by actual media 
 test('Seedance frame order, motion expansion and required inputs agree with the video node',()=>{
   const a=adapter('seedance-2.5-guanfang');
   const settings=a.normalize({referenceMode:'frames2video',cameraMove:'镜头前推'});
-  assert.deepEqual(json(a.references(settings).map(s=>s.key)),['firstFrame','lastFrame']);
-  assert.match(a.validate(settings,{firstFrame:frameRefs.firstFrame},'推近'), /尾帧/);
-  assert.equal(a.validate(settings,frameRefs,'推近'),'');
+  assert.deepEqual(json(a.references(settings).map(s=>s.key)),['firstFrame','lastFrame','extraImages']);
+  assert.equal(a.validate(settings,{firstFrame:frameRefs.firstFrame},'推近'),'');
+  const extra = a.payload(settings,{...frameRefs,extraImages:[item('image','/media/third.png')]});
+  assert.deepEqual(json(extra.referenceImages),['/media/open.png','/media/end.png','/media/third.png']);
   const body=a.payload(settings,{...frameRefs,videoRefs:[item('video','https://example.com/old.mp4')]},'拍摄');
   assert.deepEqual(json(body.referenceImages),['/media/open.png','/media/end.png']);
   assert.deepEqual(json(body.sourceVideos),[]);
@@ -151,12 +181,14 @@ test('mixed mode supports all three media types and preserves local audio handle
   assert.equal(body.sourceVideos[0],'https://example.com/ref.mp4');
   assert.equal(body.sourceAudios[0],'/media/a.wav');
   assert.match(a.validate(settings,{...refs,videoRefs:[item('video','/media/private.mp4')]},'舞蹈'),/直链/);
-  assert.match(a.validate(settings,{...refs,audioRefs:Array(11).fill(refs.audioRefs[0])},'舞蹈'),/最多/);
+  const more = {...refs,audioRefs:Array(11).fill(refs.audioRefs[0])};
+  assert.equal(a.validate(settings,more,'舞蹈'),'');
+  assert.equal(a.payload(settings,more).sourceAudios.length,11);
 });
 test('avatar and video enhancement expose required media roles and their actual options',()=>{
   const avatar=adapter('kling-avatar-image2video'), settings=avatar.normalize({'option.mode':'pro'});
   assert.equal(settings.referenceMode,'mixed2video');
-  assert.match(avatar.validate(settings,{imageRefs:[item('image','/media/a.png')]},'说话'),/音频/);
+  assert.equal(avatar.validate(settings,{imageRefs:[item('image','/media/a.png')]},'说话'),'');
   assert.equal(avatar.payload(settings,{}).generationSettings.modelOptions.mode,'pro');
   assert.equal(settings.duration,undefined);
   const enhance=adapter('video-enhance'), defaults=enhance.normalize({});
@@ -174,11 +206,11 @@ test('Wan mixed references accept all declared slots without relaxing first/last
   assert.equal(a.validate(settings, refs, '镜头'), '');
   const body = a.payload(settings, refs, '镜头');
   assert.deepEqual([body.referenceImages.length, body.sourceVideos.length, body.sourceAudios.length], [10,5,5]);
-  assert.match(a.validate(settings, {...refs,imageRefs:[...refs.imageRefs,refs.imageRefs[0]]}, '镜头'), /10/);
-  assert.deepEqual(json(a.references({...settings, referenceMode:'frames2video'}).map(x=>x.max)), [1,1]);
+  assert.equal(a.validate(settings, {...refs,imageRefs:[...refs.imageRefs,refs.imageRefs[0]]}, '镜头'), '');
+  assert.deepEqual(Array.from(a.references({...settings, referenceMode:'frames2video'}),x=>x.max), [1,1,Infinity]);
   const tool = adapter('video-enhance'), opts = tool.normalize({});
   assert.equal(tool.validate(opts, {videoRefs:[item('video','https://example.org/in.mp4')]}, ''), '');
-  assert.match(tool.validate(opts, {}, ''), /视频/);
+  assert.equal(tool.validate(opts, {}, ''), '');
 });
 
 test('all 27 clip lengths survive workflow resolution, mode, and catalog restrictions',()=>{
@@ -198,7 +230,7 @@ test('all 27 clip lengths survive workflow resolution, mode, and catalog restric
       assert.equal(a.restoreLegacy({generationSettings:{duration:seconds + ' 秒'}}).settings.duration, String(seconds));
     }
   }
-  assert.deepEqual(json(a.references({...s,referenceMode:'mixed2video'}).map(slot=>slot.kinds[0])),['image','audio']);
+  assert.deepEqual(json(a.references({...s,referenceMode:'mixed2video'}).map(slot=>slot.kinds[0])),['image','video','audio']);
 });
 test('legacy protocols offer first/last frames only when the adapter sends both to the upstream',()=>{
   for(const [protocol,model,frames] of [['openai-video','basic',false],['kling','basic',true],
@@ -253,7 +285,7 @@ test('the provider with an upload endpoint accepts local reference videos and ex
   const slot=a.references(settings).find(s=>s.key==='videoRefs');
   assert.equal(slot.urlOnly,false);
   assert.equal(slot.allowLink,true);
-  assert.equal(slot.maxBytes,25*1024*1024);
+  assert.equal(slot.max,Infinity);
   assert.equal(a.validate(settings,{videoRefs:[item('video','/media/ref.webm')]},'舞蹈'),'');
   assert.equal(a.payload(settings,{videoRefs:[item('video','/media/ref.webm')]}).sourceVideos[0],'/media/ref.webm');
 });
@@ -268,15 +300,15 @@ test('vo3.1 translates the selected canvas mode to its generation_type parameter
 test('Seedance per-second frame defaults select an eligible channel and supported reference subtype',()=>{
   const a=adapter('seedance-2.5-guanfang-anmiao');
   const settings=a.normalize({referenceMode:'frames2video',resolution:'480p'});
-  assert.equal(settings.resolution,'720p');
-  assert.ok(a.fieldsFor(settings).find(f=>f.key==='resolution').options.every(o=>o.value!=='480p'));
+  assert.equal(settings.resolution,'480p');
+  assert.ok(a.fieldsFor(settings).find(f=>f.key==='resolution').options.some(o=>o.value==='480p'));
   assert.ok(!a.fields[0].options.some(o=>o.value==='videoEdit2video'));
 });
-test('Vidu Q4 requires an image for audio-assisted reference generation; generic image references keep their role',()=>{
+test('Vidu Q4 can submit audio without inferring an image requirement from the catalog',()=>{
   const a=adapter('viduq4-preview');
   assert.ok(!a.fields[0].options.some(o=>['text2video','audio2video'].includes(o.value)));
   const settings=a.normalize({referenceMode:'mixed2video'});
-  assert.match(a.validate(settings,{audioRefs:[item('audio','/media/ref.mp3')]},'演出'),/图片/);
+  assert.equal(a.validate(settings,{audioRefs:[item('audio','/media/ref.mp3')]},'演出'),'');
   assert.equal(adapter('happyhorse-r2v').fields[0].default,'image2video');
 });
 

@@ -1,7 +1,6 @@
 (() => {
   'use strict';
   const instances = new WeakMap();
-  const imageLimit = 30;
   const guidePages = [
     {title:'元素替换', description:'只替换参考视频中你指定的部分，其余保持不变。', image:'assets/element-editor/element-replacement.webp'},
     {title:'动作迁移', description:'只保持参考视频的动作，其余内容根据替换的素材重新生成。', image:'assets/element-editor/motion-transfer.webp'},
@@ -59,6 +58,11 @@
         <button type="button" data-ve="settings" aria-expanded="false">${adjust}<span data-ve="summary"></span>${next}</button>
         <div class="ve-params" data-ve="params" role="dialog" aria-label="生成设置" hidden>
           <div class="ve-setting-group"><h4>模型</h4><div class="ve-models" data-ve="model" role="group" aria-label="模型"></div></div>
+          <div class="ve-setting-group ve-preset">
+            <h4><span data-ve="preset-title"></span><button type="button" data-ve="reset-preset">恢复默认</button></h4>
+            <textarea rows="3" maxlength="4000" data-ve="preset" aria-label="生成提示词"></textarea>
+            <small data-ve="preset-status" role="status"></small>
+          </div>
           <div class="ve-setting-group"><h4>分辨率</h4><div class="ve-options" data-ve="resolution" role="group" aria-label="分辨率"></div></div>
           <div class="ve-setting-group"><h4>时长</h4><div class="ve-options" data-ve="duration" role="group" aria-label="时长"></div></div>
         </div>
@@ -73,6 +77,23 @@
     const sourceBox = player.parentElement;
     const updatePreview = options.bindPreview(player);
     const prompt = el('prompt');
+    const preset = el('preset');
+    const prompts = window.CanvasFlowToolPrompts;
+    function showPreset() {
+      const title = draft.mode === 'motion' ? '动作迁移提示词' : '元素替换提示词';
+      el('preset-title').textContent = title;
+      preset.setAttribute('aria-label', title);
+      preset.value = prompts.get(draft.mode);
+      el('preset-status').textContent = '自动保存到本机，生成时会附加本次描述。';
+    }
+    function savePreset() {
+      try {
+        prompts.save(draft.mode, preset.value);
+        el('preset-status').textContent = preset.value.trim() ? '已保存，生成时会附加本次描述。' : '已恢复默认提示词。';
+      } catch { el('preset-status').textContent = '提示词保存失败，请检查本机存储。'; }
+    }
+    preset.addEventListener('input', savePreset);
+    preset.addEventListener('blur', () => { if (!preset.value.trim()) preset.value = prompts.defaults[draft.mode]; });
     const run = el('run');
     let draft, models = [], modelReady = false, modelError = '', notice = '';
     let waiting = false, uploading = false, pickerVersion = 0, catalogVersion = 0;
@@ -103,7 +124,6 @@
       }
     }
     const chosen = () => models.find(model => model.id === draft.modelId);
-    const maxForModel = model => Math.min(imageLimit, model?.maxImages ?? imageLimit);
     function paintOptions(key, items, value, emptyText) {
       const group = el(key);
       if (key !== 'model') group.parentElement.hidden = !items.length;
@@ -170,7 +190,6 @@
       }
       if (!draft.images.length) return '请至少添加 1 张替换素材。';
       if (draft.images.length < (model.minImages || 1)) return '此模型至少需要 '+model.minImages+' 张图片。';
-      if (draft.images.length > maxForModel(model)) return '此模型最多支持 '+maxForModel(model)+' 张图片，请减少素材或更换模型。';
       if (!prompt.value.trim()) return '请描述要替换的元素或迁移的动作。';
       return '';
     }
@@ -180,7 +199,7 @@
       run.textContent = waiting ? '提交中…' : '开始生成';
       run.title = reason || '提交给所选视频模型';
       el('status').textContent = notice || (uploading ? '正在导入素材…' : modelError);
-      el('images').disabled = uploading || waiting || draft.images.length >= imageLimit;
+      el('images').disabled = uploading || waiting;
       el('source').disabled = uploading || waiting;
     }
     let activePanel = null;
@@ -264,9 +283,8 @@
       el('source-hint').textContent = draft.mode === 'motion' ? '上传视频进行动作迁移' : '上传视频进行元素替换';
       el('source').classList.toggle('ve-overlay-action', Boolean(media?.url));
       el('trim').hidden = !media?.nodeId || !options.trimSource;
-      const limit = maxForModel(chosen());
-      el('count').textContent = draft.images.length ? draft.images.length+'/'+limit : '';
-      el('limit').textContent = '不超过 '+limit+' 张图片';
+      el('count').textContent = draft.images.length ? String(draft.images.length) : '';
+      el('limit').textContent = '可添加多张图片';
       el('thumbs').parentElement.classList.toggle('has-images', draft.images.length > 0);
       const signature = JSON.stringify(draft.images.map(i => [i.url,i.name]));
       if (signature !== mediaSignature) {
@@ -286,7 +304,7 @@
     function refresh() {
       draft = read();
       const changedMode = requestedMode !== draft.mode;
-      if (changedMode) { models = []; modelReady = false; modelError = ''; }
+      if (changedMode) { models = []; modelReady = false; modelError = ''; if (!el('params').hidden) showPreset(); }
       if (prompt.value !== draft.prompt) prompt.value = draft.prompt;
       for (const button of root.querySelectorAll('[role=tab]')) button.setAttribute('aria-selected', String(draft.mode === button.dataset.mode));
       paintSettings(); paintMedia();
@@ -310,7 +328,6 @@
       if (kind === 'video') save({video:items[0]});
       else {
         if (items.some(item => item.nodeId && draft.images.some(existing => existing.nodeId === item.nodeId))) throw new Error('这张画布图片已经添加。');
-        if (draft.images.length + items.length > imageLimit) throw new Error('替换素材最多为 '+imageLimit+' 张。');
         save({images:[...draft.images, ...items]});
       }
       notice = '';
@@ -327,7 +344,6 @@
       try {
         if (files.some(f => !f.type.startsWith(kind+'/'))) throw new Error('请选择'+(kind === 'image' ? '图片' : '视频')+'文件。');
         if (kind === 'video' && files.length !== 1) throw new Error('每次请选择一个参考视频。');
-        if (kind === 'image' && files.length + draft.images.length > imageLimit) throw new Error('替换素材最多为 '+imageLimit+' 张。');
         uploading = true; notice = ''; paintRun();
         for (const file of files) {
           const result = await options.upload(file);
@@ -438,7 +454,10 @@
       } else if (key === 'settings') {
         const panel = el('params');
         if (!panel.hidden) hidePanel();
-        else { closePickers(); showPanel(panel, button, true); void loadModels(); }
+        else { closePickers(); showPreset(); showPanel(panel, button, true); void loadModels(); }
+      } else if (key === 'reset-preset') {
+        preset.value = prompts.defaults[draft.mode];
+        savePreset();
       } else if (button.dataset.option) {
         const key = button.dataset.option;
         notice = '';

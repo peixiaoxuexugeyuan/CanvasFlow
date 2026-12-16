@@ -5,7 +5,7 @@ import vm from 'node:vm';
 // Exercise the production load gate with deferred GLTF loads, without network/DOM mocks.
 const source=fs.readFileSync('director.js','utf8');
 const start=source.indexOf('    const samLoads = new Map();');
-const end=source.indexOf('\n    bindViewportEvents();',start);
+const end=source.indexOf('\n    for(const obj of S.project.objects.filter(o=>o.local&&o.modelUrl))',start);
 assert.ok(start>0&&end>start);
 function setup(objects){
  const requests=[],rebuilt=[],messages=[];
@@ -15,6 +15,14 @@ function setup(objects){
  return{S,requests,rebuilt,messages,run,resolve(key){requests.findLast(r=>r.url===`/${key}.glb?v=sam1`).resolve({body:key});}};
 }
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+test('canvas generation loads authored bodies and defers unused bodies until requested',async()=>{
+ const x=setup([{id:'a',kind:'character',bodyType:'sam'}]);
+ x.S.backgroundScene=true;
+ const ready=x.run();x.resolve('sam');await ready;await tick();
+ assert.equal(x.requests.length,1);
+ const additional=x.S.loadSamBody('female');x.resolve('female');await additional;
+ assert.deepEqual(Object.keys(x.S.modelProtos),['sam','female']);
+});
 test('scene open waits for authored SAM bodies but not unused background body types',async()=>{
  const x=setup([{id:'male',kind:'character',bodyType:'sam'},{id:'female',kind:'character',bodyType:'female'}]);
  let settled=false;const ready=x.run().then(()=>{settled=true;});

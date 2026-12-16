@@ -88,3 +88,67 @@ test('saved catalog favorites and project tokens resolve by immutable template o
   assert.deepEqual(Array.from(vm.runInContext('agentFavoriteIds()',c)),[item.id,'canvasflow-to-treatment']);
   assert.equal(vm.runInContext('agentSkillForToken('+JSON.stringify(old)+').id',c),item.id);
 });
+
+test('app stars are explicit, persistent and isolated by community account',()=>{
+  const source=fs.readFileSync(path.join(root,'app.js'),'utf8');
+  const uuid='a'.repeat(32), obsolete='community-'+uuid;
+  const local={id:'local-skill',title:'我的技能',owned:true,details:{templateUuid:uuid}};
+  const mirror={id:'catalog-mirror',title:'镜像',inCommunity:true};
+  const remote={id:'community-owned',title:'远程技能',communityId:'community-owned'};
+  const skills=[local,mirror,remote], legacy=[local.id,mirror.id,obsolete,remote.id];
+  const storage=new Map([['canvasflow-agent-skill-fav',JSON.stringify(legacy)]]);
+  let account='first', changeCount=0;
+  const localStorage={
+    getItem:key=>storage.get(key)??null,
+    setItem:(key,value)=>storage.set(key,value),
+    removeItem:key=>storage.delete(key),
+  };
+  function openApp(){
+    const window={
+      CanvasFlowCommunitySkills:{status:()=>({account:account&&{id:account}})},
+      dispatchEvent:event=>{assert.equal(event.type,'canvasflow:skill-favorites-changed');changeCount++;},
+    };
+    const ctx=vm.createContext({agentAllSkills:()=>skills,agentState:{},window,localStorage,Event});
+    vm.runInContext(source.slice(source.indexOf('const AGENT_SKILL_TOKEN_RE'),source.indexOf('function agentRenderHighlight()')),ctx);
+    vm.runInContext(source.slice(source.indexOf('function agentToggleFavSkill('),source.indexOf('function agentUseSkill(')),ctx);
+    vm.runInContext('agentState.favSkills=agentReadLocalFavorites()',ctx);
+    return expr=>vm.runInContext(expr,ctx);
+  }
+  let app=openApp();
+  const ids=()=>Array.from(app('agentFavoriteIds()'));
+  assert.deepEqual(ids(),[local.id]);
+  assert.equal(app('agentSkillForToken('+JSON.stringify(obsolete)+')'),undefined);
+  app('agentToggleFavSkill("community-owned")');
+  assert.deepEqual(ids(),[local.id,remote.id]);
+  app('agentToggleFavSkill("catalog-mirror")');
+  assert.deepEqual(ids(),[local.id,mirror.id,remote.id]);
+  assert.deepEqual(JSON.parse(localStorage.getItem('canvasflow-agent-skill-fav')),legacy);
+  app=openApp();
+  assert.deepEqual(ids(),[local.id,mirror.id,remote.id]);
+  account='second';
+  assert.deepEqual(ids(),[local.id]);
+  app('agentToggleFavSkill("community-owned")');
+  assert.deepEqual(ids(),[local.id,remote.id]);
+  account=null;
+  assert.deepEqual(ids(),[local.id]);
+  account='first';
+  assert.deepEqual(ids(),[local.id,mirror.id,remote.id]);
+  skills.pop();
+  app('favoriteCache=undefined');
+  assert.deepEqual(ids(),[local.id,mirror.id]);
+  app('agentToggleFavSkill("catalog-mirror")');
+  assert.deepEqual(ids(),[local.id]);
+  assert.equal(changeCount,4);
+  skills.push(remote);
+  app('favoriteCache=undefined');
+  assert.deepEqual(ids(),[local.id,remote.id]);
+
+  const otherTab=openApp();
+  otherTab('agentToggleFavSkill("community-owned")');
+  const removedKey='canvasflow-agent-community-star:first:'+remote.id;
+  app('agentFavoriteStorageChanged({key:'+JSON.stringify(removedKey)+',storageArea:localStorage})');
+  assert.deepEqual(ids(),[local.id]);
+  assert.equal(changeCount,6);
+  account='second';
+  assert.deepEqual(ids(),[local.id,remote.id]);
+});

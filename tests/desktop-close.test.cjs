@@ -49,6 +49,13 @@ function harness(existingFiles = new Map(), version = '1.0.0', updateOptions = {
   const context = vm.createContext({require:name=>{
     if(name==='electron')return electron;
     if(name==='node:fs')return fakeFS;
+    if(name==='./agent-browser.cjs') {
+      // Register the real handlers against the same Electron fixture as the main process.
+      const agentModule = {exports:{}};
+      const code = fs.readFileSync(path.join(__dirname,'../tools/desktop/app',name),'utf8');
+      vm.runInNewContext(code, {module:agentModule, require:id=>id==='electron'?electron:require(id)});
+      return agentModule.exports;
+    }
     if(name==='./updater.cjs')return {createUpdater:()=>updateManager};
     if(name.startsWith('./'))return require(path.join(__dirname,'../tools/desktop/app',name));
     return require(name);

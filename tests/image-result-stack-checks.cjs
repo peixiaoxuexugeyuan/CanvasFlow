@@ -15,12 +15,13 @@ async function exerciseImageResultStack(page, origin, access) {
   }
   const created = await page.request.post(origin + '/api/projects', {headers,data:{
     projectName:'图片结果叠放测试', zoom:.65, nodes:[
-      {id:'stack',type:'image',title:'多图节点',left:80,top:120},
+      {id:'stack',type:'image',title:'多图节点',left:80,top:120,imageHistory:'["removed-asset"]'},
       {id:'consumer',type:'image',title:'使用封面作为参考',left:650,top:120},
     ],edges:[{id:'reference',source:'stack',target:'consumer'}],
   }});
   assert.ok(created.ok());
   const {project} = await created.json();
+  assert.deepEqual(project.nodes.find(node => node.id === 'stack').imageHistory,['removed-asset']);
   const jobs = new Map();
   let submitted = [], failIndex = -1;
   await page.route('**/*', route => {
@@ -61,6 +62,7 @@ async function exerciseImageResultStack(page, origin, access) {
     await page.locator('#generateImageBtn').click();
     await page.waitForFunction(() => !document.querySelector('.flow-node .media-preview.generating')
       && !document.querySelector('#generateImageBtn').disabled, null, {timeout:18000});
+    assert.equal(await page.locator('#generateImageBtn').textContent(),'↑','image send restores its arrow after a request');
   }
   async function waitForSavedStack(expected) {
     const deadline = Date.now() + 10000;
@@ -132,10 +134,40 @@ async function exerciseImageResultStack(page, origin, access) {
     assert.equal(await card(position).locator('img').getAttribute('src'),swapped[position]);
   }
   await badge.click();
+  await stack.locator('.node-title').click();
+  const historyButton = stack.getByRole('button',{name:'节点历史'});
+  await historyButton.click();
+  const history = page.getByRole('dialog',{name:'节点历史'});
+  const version = history.locator('button').filter({has:page.locator('img[src="' + media[2] + '"]')});
+  await version.click();
+  const restored = [media[2],media[1],media[3],media[0]];
+  await waitForSavedStack(restored);
+  await page.reload();
+  await stack.locator('.node-title').click();
+  await historyButton.click();
+  const available = history.locator('.image-history-thumb');
+  await available.first().waitFor();
+  assert.equal(await available.count(),6,'one missing asset should leave all six generated versions usable');
+  assert.equal(await history.locator('[aria-current="true"] img').getAttribute('src'),media[2]);
+  await page.keyboard.press('Escape');
   submitted = [];
   await generate(consumer,1,'使用当前封面');
   await page.waitForFunction(() => document.querySelector('[data-node-id="consumer"]').dataset.generated === 'true');
-  assert.deepEqual(submitted[0].referenceImages,[media[3]]);
+  assert.deepEqual(submitted[0].referenceImages,[media[2]]);
+
+  await stack.locator('.node-title').click();
+  await historyButton.click();
+  const duplicateVersions = history.locator('.image-history-thumb').filter({has:page.locator('img[src="' + media[0] + '"]')});
+  await duplicateVersions.first().waitFor();
+  assert.equal(await duplicateVersions.count(),2);
+  await duplicateVersions.first().click();
+  const sharedCover = [media[0],media[1],media[3],media[2]];
+  await waitForSavedStack(sharedCover);
+  const firstAsset = await stack.getAttribute('data-preview-asset');
+  await historyButton.click();
+  await duplicateVersions.last().click();
+  assert.notEqual(await stack.getAttribute('data-preview-asset'),firstAsset);
+  await waitForSavedStack(sharedCover);
 
   submitted = [];
   failIndex = 2;

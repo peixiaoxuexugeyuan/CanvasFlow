@@ -30,11 +30,23 @@ async function count(page, selector, expected) { await page.waitForFunction(({se
     await page.getByRole('textbox',{name:'如何使用',exact:true}).fill('上传产品图片并说明目标受众');
     await page.getByRole('textbox',{name:'输出内容',exact:true}).fill('分镜表与视频提示词');
   };
+  const favorites = [
+    ['hub-shot-remix','爆款拉片复刻'], ['hub-film-shot','AI电影镜头设计师'], ['hub-product-tvc','Apple风广告 TVC']
+  ].map(([appId,name])=>({id:'app-'+appId,appId,name,origin:'application',contentHash:'a'.repeat(64),fileCount:1}));
+  let communityAccount=null;
+  const communityState=()=>({scope:'favorites',account:communityAccount,sessionId:communityAccount?'fixture-session':''});
   page.on('pageerror',error=>errors.push(error.message));
   await context.route('**/*',route=>{
     const req=route.request(),url=new URL(req.url());
     if(url.origin!==origin)return route.abort();
-    if(url.pathname==='/api/agent/community-skills')return route.fulfill({json:{schemaVersion:1,skills:[],count:0,syncedAt:1}});
+    if(url.pathname==='/api/agent/community-session/login'){
+      communityAccount={id:'test-reader',name:'测试收藏账号'};
+      return route.fulfill({json:communityState()});
+    }
+    if(url.pathname==='/api/agent/community-skills'){
+      const skills=communityAccount?favorites:[];
+      return route.fulfill({json:{...communityState(),schemaVersion:1,skills,count:skills.length,syncedAt:0}});
+    }
     if(url.pathname==='/api/agent/models')return route.fulfill({json:{models:[
       {id:'test-text',name:'测试文本模型',model:'test-text',type:'text',enabled:true,hasKey:true},
       {id:'test-image',name:'测试图片模型',model:'test-image',type:'t2i',enabled:true,hasKey:true},
@@ -55,7 +67,19 @@ async function count(page, selector, expected) { await page.waitForFunction(({se
   await page.goto(origin+'/?project='+originalProject.id,{waitUntil:'domcontentloaded'});
   await page.locator('.flow-node[data-node-id="original-note"]').waitFor();
   await page.locator('[data-view="agent-hub"]').click();
-  await count(page,'.cah-card',48);
+  await page.getByRole('button',{name:'登录社区',exact:true}).waitFor();
+  await page.locator('.cah-status').filter({hasText:'暂无已同步的社区收藏'}).waitFor();
+  assert.equal(await page.locator('.cah-card').count(),0);
+  await page.getByRole('button',{name:'登录社区',exact:true}).click();
+  const login=page.getByRole('dialog',{name:'登录 Skill 社区'});
+  await login.getByLabel('社区邮箱').fill('reader@example.invalid');
+  await login.getByLabel('密码').fill('test-only');
+  await login.getByRole('button',{name:'登录并同步收藏'}).click();
+  await count(page,'.cah-card',favorites.length);
+  await page.getByRole('tab',{name:'收藏',exact:true}).click();
+  await count(page,'.cah-card',0);
+  await page.getByRole('tab',{name:'Skill',exact:true}).click();
+  await count(page,'.cah-card',favorites.length);
   assert.equal(await page.locator('.cah-hero h1').textContent(),'让 Skill 帮你迈出第一步');
   assert.equal(await page.locator('#contentView').evaluate(el=>getComputedStyle(el).backgroundColor),'rgb(18, 18, 18)');
   for(const [tab,id] of [['文本','test-text'],['图片','test-image'],['视频','test-video']]){
@@ -68,7 +92,7 @@ async function count(page, selector, expected) { await page.waitForFunction(({se
     await page.locator(`.cah-popover [data-model-id="${id}"]`).click();
     assert.equal(await page.locator('.cah-popover').count(),0);
   }
-  await page.getByRole('button',{name:'手动生成',exact:true}).click();
+  await page.getByRole('button',{name:'智能生成',exact:true}).click();
   await page.locator('.cah-popover-gen button').filter({hasText:'自动生成'}).click();
   await page.getByRole('button',{name:'自动生成',exact:true}).click();
   assert.equal(await page.locator('.cah-popover-gen button[aria-pressed="true"] strong').textContent(),'自动生成');
@@ -97,18 +121,23 @@ async function count(page, selector, expected) { await page.waitForFunction(({se
   const openFullLibrary=async()=>{await skillTool.click();await picker.getByRole('button',{name:'全部',exact:true}).click();};
   await picker.getByRole('button',{name:'全部',exact:true}).click();
   assert.ok(await fullLibrary.isVisible());assert.equal(await picker.count(),0);
-  assert.equal(await fullLibrary.locator('.cah-card').count(),48);
+  assert.equal(await fullLibrary.locator('.cah-card').count(),favorites.length);
   const libraryBox=await fullLibrary.boundingBox();assert.ok(Math.abs(libraryBox.x*2+libraryBox.width-1092)<2,'Library modal is centered');
   await page.waitForFunction(()=>[...document.querySelectorAll('.cah-library-dialog .cah-card img')].slice(0,8).every(img=>img.complete&&img.naturalWidth>0));
   await page.screenshot({path:path.join(output,'skill-full-library.png')});
   await fullLibrary.getByRole('button',{name:'商业广告',exact:true}).click();
-  const adCount=await page.evaluate(()=>window.CanvasFlowAgentHub.presets.filter(s=>s.cat==='商业广告').length);
-  assert.ok(adCount>0);assert.equal(await fullLibrary.locator('.cah-card').count(),Math.min(adCount,48));
+  const adCount=1;
+  assert.equal(await fullLibrary.locator('.cah-card').count(),adCount);
   await fullLibrary.getByRole('button',{name:'推荐',exact:true}).click();
   await fullLibrary.getByRole('searchbox',{name:'搜索全部 Skill'}).fill('AI电影镜头');assert.equal(await fullLibrary.locator('.cah-card').count(),1);
   await fullLibrary.getByRole('button',{name:'收藏：AI电影镜头设计师',exact:true}).click();
-  await fullLibrary.getByRole('tab',{name:'收藏',exact:true}).click();assert.equal(await fullLibrary.locator('.cah-card').count(),1);
-  await fullLibrary.getByRole('button',{name:'取消收藏：AI电影镜头设计师',exact:true}).click();assert.equal(await fullLibrary.locator('.cah-card').count(),0);
+  await fullLibrary.getByRole('tab',{name:'收藏',exact:true}).click();
+  assert.equal(await fullLibrary.locator('.cah-card').count(),1);
+  await fullLibrary.getByRole('button',{name:'取消收藏：AI电影镜头设计师',exact:true}).click();
+  assert.equal(await fullLibrary.locator('.cah-card').count(),0);
+  await fullLibrary.getByRole('tab',{name:'Skill',exact:true}).click();
+  assert.equal(await fullLibrary.locator('.cah-card').count(),favorites.length);
+  assert.equal(await fullLibrary.getByRole('button',{name:'收藏：AI电影镜头设计师',exact:true}).getAttribute('aria-pressed'),'false');
   await fullLibrary.getByRole('tab',{name:'我的',exact:true}).click();
   await fullLibrary.getByRole('button',{name:'＋ 创建Skill ⌄',exact:true}).click();
   assert.ok(await fullLibrary.locator('.cah-popover-create').isVisible(),'Create popup remains above the native modal');
@@ -123,12 +152,16 @@ async function count(page, selector, expected) { await page.waitForFunction(({se
   assert.ok(await fullLibrary.isVisible(),'Escape on a child popup does not close the library');
   await fullLibrary.getByRole('tab',{name:'Skill',exact:true}).click();
   await fullLibrary.getByRole('button',{name:'查看技能：AI电影镜头设计师',exact:true}).click();
+  const detailStar=page.getByRole('dialog',{name:'AI电影镜头设计师',exact:true});
+  await detailStar.getByRole('button',{name:'收藏技能',exact:true}).click();
+  assert.equal(await detailStar.getByRole('button',{name:'取消收藏技能',exact:true}).getAttribute('aria-pressed'),'true');
   await page.getByRole('button',{name:'关闭技能详情',exact:true}).click();assert.ok(await fullLibrary.isVisible());
+  await fullLibrary.getByRole('button',{name:'取消收藏：AI电影镜头设计师',exact:true}).click();
   await fullLibrary.getByRole('button',{name:'查看技能：AI电影镜头设计师',exact:true}).click();
   await page.getByRole('button',{name:'添加 Skill',exact:true}).click();assert.equal(await fullLibrary.count(),0);
   assert.match(await page.locator('.cah-selected').innerText(),/AI电影镜头设计师/);
   await page.getByRole('button',{name:'移除所选技能',exact:true}).click();
-  assert.equal(await page.locator('#contentView .cah-card').count(),48,'Library filters do not change the underlying page');
+  assert.equal(await page.locator('#contentView .cah-card').count(),favorites.length,'Library filters do not change the underlying page');
   await openFullLibrary();await page.keyboard.press('Escape');assert.equal(await fullLibrary.count(),0);
   await openFullLibrary();await page.mouse.click(5,5);assert.equal(await fullLibrary.count(),0,'Backdrop closes library');
   await openFullLibrary();await page.setViewportSize({width:390,height:844});
@@ -235,7 +268,7 @@ async function count(page, selector, expected) { await page.waitForFunction(({se
   await page.getByRole('button',{name:'移除所选技能',exact:true}).click();
   await page.setViewportSize({width:1600,height:1000});
   await page.getByRole('button',{name:'商业广告',exact:true}).click();
-  await count(page,'.cah-card',Math.min(adCount,48));
+  await count(page,'.cah-card',adCount);
   await page.getByRole('button',{name:'推荐',exact:true}).click();
   await page.getByRole('searchbox',{name:'搜索 Skill'}).fill('不会存在的关键词');
   await count(page,'.cah-card',0);
@@ -459,7 +492,7 @@ async function count(page, selector, expected) { await page.waitForFunction(({se
   assert.equal((await(await context.request.get(origin+'/api/agent/skills')).json()).skills.length,1);
   await page.getByRole('tab',{name:'Skill',exact:true}).click();
   await page.getByRole('searchbox',{name:'搜索 Skill'}).fill('');
-  await count(page,'.cah-card',48);
+  await count(page,'.cah-card',favorites.length);
   for(const width of [1280,1092,800]){
     await page.setViewportSize({width,height:871});
     await page.screenshot({path:path.join(output,`width-${width}.png`)});
@@ -477,7 +510,7 @@ async function count(page, selector, expected) { await page.waitForFunction(({se
   assert.ok((await page.locator('.wm-type-tabs button').first().boundingBox()).height<=39,'Compact material tabs');
   for(const type of ['image','video','model','audio','all']){await page.locator(`[data-wm-kind="${type}"]`).click();assert.equal(await page.locator(`[data-wm-kind="${type}"]`).getAttribute('aria-selected'),'true');}
   await page.screenshot({path:path.join(output,'materials-compact.png')});
-  await page.locator('[data-view="agent-hub"]').click();await count(page,'.cah-card',48);
+  await page.locator('[data-view="agent-hub"]').click();await count(page,'.cah-card',favorites.length);
   await page.locator('#sidebarToggle').click();
   await page.waitForFunction(()=>document.querySelector('.sidebar').getBoundingClientRect().width<1);
   await page.setViewportSize({width:390,height:844});
@@ -520,7 +553,7 @@ async function count(page, selector, expected) { await page.waitForFunction(({se
     const aRestored=host.querySelector('textarea').value==='workspace A draft';host.querySelector('form').requestSubmit();
     const declinedPreserved=host.querySelector('textarea').value==='workspace A draft';hub.unmount();
     let attempt=0;
-    hub.mount({...base,workspaceId:'test-error',listSkills:async()=>{if(++attempt===1)throw Error('offline');return [hub.presets[0]];}});await Promise.resolve();await Promise.resolve();
+    hub.mount({...base,workspaceId:'test-error',listSkills:async()=>{if(++attempt===1)throw Error('offline');return [{...hub.presets[0],inCommunity:true}];}});await Promise.resolve();await Promise.resolve();
     const retry=host.querySelector('.cah-status button');const retryAvailable=!!retry;retry?.click();await Promise.resolve();await Promise.resolve();
     const retryWorked=host.querySelectorAll('.cah-card').length===1;hub.unmount();host.remove();
     return {bEmpty,noStale,aRestored,declinedPreserved,retryAvailable,retryWorked};

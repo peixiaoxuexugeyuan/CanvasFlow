@@ -53,7 +53,7 @@ class PrevisSharing:
         if not isinstance(scene,dict) or scene.get('version')!=3:raise ShareDenied(404,'预演场景数据不可用')
         if not isinstance(scene.get('scene', {}), dict) or any(not isinstance(scene.get(key, []), list) for key in ('objects', 'cameras')):
             raise ShareDenied(404,'预演场景数据不可用')
-        allowed=('version','scene','objects','cameras','activeCameraId','sequence','cameraTrack','objectAnimationTracks','timeline','modelUrl')
+        allowed=('version','scene','objects','sceneGroups','cameras','activeCameraId','sequence','cameraTrack','objectAnimationTracks','timeline','modelUrl')
         scene={k:copy.deepcopy(scene[k]) for k in allowed if k in scene}
         for key in ('panoramaHistory','panoramaJob','panoramaPrompt','panoramaModelId'):(scene.get('scene')or{}).pop(key,None)
         return {'projectId':project_id,'nodeId':node_id,'projectName':project.get('projectName') or '3D预演台','title':node.get('title') or '3D预演台','scene':scene,'readOnly':True,'isOwner':is_owner}

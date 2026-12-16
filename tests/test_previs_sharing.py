@@ -6,6 +6,16 @@ class SharingTests(unittest.TestCase):
   self.tmp=tempfile.TemporaryDirectory();self.rows=[{'id':'p','ownerId':'alice','shared':False,'projectName':'Scene','nodes':[{'id':'n','type':'director','directorProject':json.dumps({'version':3,'scene':{'panoramaJob':{'secret':'x'},'panoramaHistory':[1]},'objects':[],'aiConversation':[{'content':'private prompt'}]})}]}];self.user={'id':'alice'}
   self.read=lambda p,d:json.loads(p.read_text()) if p.exists() else copy.deepcopy(d);self.write=lambda p,v:p.write_text(json.dumps(v));self.store=PrevisSharing(Path(self.tmp.name),self.read,self.write,lambda:self.rows,lambda:'now')
  def tearDown(self):self.tmp.cleanup()
+ def test_snapshot_keeps_mixed_groups_with_their_animation_tracks(self):
+  node=self.rows[0]['nodes'][0]
+  scene=json.loads(node['directorProject'])
+  scene['sceneGroups']=[{'id':'g','name':'Group','memberIds':['a','b']}]
+  scene['objectAnimationTracks']=[{'objectId':'g','memberOffsets':{'a':[1,0,0],'b':[-1,0,0]}}]
+  node['directorProject']=json.dumps(scene)
+  self.public()
+  shared=self.store.view('p','n',None,self.token())['scene']
+  self.assertEqual(shared['sceneGroups'],scene['sceneGroups'])
+  self.assertEqual(shared['objectAnimationTracks'],scene['objectAnimationTracks'])
  def denied(self,status,fn):
   with self.assertRaises(ShareDenied) as error:fn()
   self.assertEqual(error.exception.status,status)

@@ -45,13 +45,13 @@ def can_use_original(model_id):
     return bool(model_id and model_id in os.environ.get('CF_VIDEO_HEVC_MODEL_IDS', '').split())
 
 
-def publish(file, owner):
+def publish(file, owner, *, object_name=None):
     settings = [os.environ.get('CF_VIDEO_STORE_' + key, '').strip()
                 for key in ('BUCKET_URL', 'REGION', 'ACCESS_KEY', 'SECRET_KEY')]
     if not all(settings):
         raise ValueError('这个供应商需要 HTTPS 参考视频。请配置私有视频中转存储，或使用支持直接上传的供应商。')
     endpoint, region, access, secret = settings
-    object_id = hashlib.sha256((owner + '/' + file.name).encode()).hexdigest()
+    object_id = hashlib.sha256((owner + '/' + (object_name or file.name)).encode()).hexdigest()
     key = 'canvasflow-video/' + object_id + file.suffix.lower()
     def signed(method, ttl):
         return sign_url(method, endpoint, key, region, access, secret, ttl=ttl,

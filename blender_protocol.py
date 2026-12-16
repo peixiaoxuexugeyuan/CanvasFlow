@@ -5,6 +5,58 @@ import re
 TOOLS = ('create', 'update', 'material', 'bevel', 'subdivide', 'boolean', 'smooth', 'remove')
 SHAPES = ('box', 'cylinder', 'sphere', 'torus', 'extrude')
 
+_OBJECT_ID = {'type': 'string', 'pattern': '^[A-Za-z0-9_-]{1,64}$'}
+_VECTOR = {'type': 'array', 'minItems': 3, 'maxItems': 3, 'items': {'type': 'number'}}
+_OPERATION_PROPERTIES = {
+    'create': {
+        'shape': {'type': 'string', 'enum': list(SHAPES)},
+        'name': {'type': 'string', 'maxLength': 120},
+        'size': {**_VECTOR, 'description': '物体局部尺寸 [宽度X, 高度Y, 深度Z]，单位米。平放地台的厚度填在 Y。'},
+        'position': {**_VECTOR, 'description': '物体中心坐标 [左右X, 高度Y, 前后Z]，单位米。竖直方向使用 Y，落地时中心 Y 为物体高度的一半。'},
+        'rotation': {**_VECTOR, 'description': '绕 CanvasFlow 的 X、Y、Z 轴旋转，单位度。绕竖直方向转动使用 Y。'},
+        'color': {'type': 'string', 'pattern': '^#[0-9a-fA-F]{6}$'},
+        'outline': {
+            'type': 'array', 'minItems': 3, 'maxItems': 128,
+            'description': '仅 extrude 形状使用，填写 XZ 平面轮廓点 [x, z]，沿 Y 轴挤出。',
+            'items': {'type': 'array', 'minItems': 2, 'maxItems': 2, 'items': {'type': 'number'}},
+        },
+    },
+    'material': {
+        'color': {'type': 'string', 'pattern': '^#[0-9a-fA-F]{6}$'},
+        'roughness': {'type': 'number', 'minimum': 0, 'maximum': 1},
+        'metallic': {'type': 'number', 'minimum': 0, 'maximum': 1},
+    },
+    'bevel': {
+        'width': {'type': 'number', 'minimum': .0001, 'maximum': 2},
+        'segments': {'type': 'integer', 'minimum': 1, 'maximum': 12},
+    },
+    'subdivide': {'levels': {'type': 'integer', 'minimum': 0, 'maximum': 3}},
+    'boolean': {
+        'toolId': _OBJECT_ID,
+        'operation': {'type': 'string', 'enum': ['DIFFERENCE', 'UNION', 'INTERSECT']},
+        'keepTool': {'type': 'boolean'},
+    },
+    'smooth': {},
+    'remove': {},
+}
+_OPERATION_PROPERTIES['update'] = {
+    key: _OPERATION_PROPERTIES['create'][key] for key in ('name', 'size', 'position', 'rotation')
+}
+OPERATIONS_SCHEMA = {
+    'type': 'array', 'minItems': 1, 'maxItems': 160,
+    'description': '输入使用 CanvasFlow 的 Y 向上坐标系，X 向右，地面是 XZ 平面。导出时自动转换到 Blender 坐标系。',
+    'items': {
+        'type': 'object',
+        'description': 'create 需要 shape；update 可修改尺寸、位置、旋转和名称；boolean 需要 toolId。',
+        'properties': {
+            'op': {'type': 'string', 'enum': list(TOOLS)},
+            'id': _OBJECT_ID,
+            **{key: schema for properties in _OPERATION_PROPERTIES.values() for key, schema in properties.items()},
+        },
+        'required': ['op', 'id'], 'additionalProperties': False,
+    },
+}
+
 
 def identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', value):
@@ -38,13 +90,7 @@ def validate_plan(raw):
         if not isinstance(op, dict) or op.get('op') not in TOOLS:
             raise ValueError('不支持的建模工具')
         tool = op['op']
-        allowed = {'op', 'id'}
-        allowed |= {'shape', 'name', 'size', 'position', 'rotation', 'color', 'outline'} if tool == 'create' else set()
-        allowed |= {'name', 'size', 'position', 'rotation'} if tool == 'update' else set()
-        allowed |= {'color', 'roughness', 'metallic'} if tool == 'material' else set()
-        allowed |= {'width', 'segments'} if tool == 'bevel' else set()
-        allowed |= {'levels'} if tool == 'subdivide' else set()
-        allowed |= {'toolId', 'operation', 'keepTool'} if tool == 'boolean' else set()
+        allowed = {'op', 'id'} | _OPERATION_PROPERTIES[tool].keys()
         if set(op) - allowed:
             raise ValueError('工具包含未声明的参数：' + ', '.join(set(op) - allowed))
         out = {'op': tool, 'id': identifier(op.get('id'))}

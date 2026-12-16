@@ -6,7 +6,7 @@ import {look} from './node_modules/openfilm/src/look.mjs';
 import {coreSkills, usableSkills, skillText} from './node_modules/openfilm/src/skills.mjs';
 import {settleProjectFilm, changeProjectFilm} from './node_modules/openfilm/studio/server/film.mjs';
 import {applyOps} from './node_modules/openfilm/studio/server/ops.mjs';
-import {readFilm} from './node_modules/openfilm/src/film-doc.mjs';
+import {clipKind, clipSpan, readFilm} from './node_modules/openfilm/src/film-doc.mjs';
 import {filesWritten} from './node_modules/openfilm/studio/server/person-edits.mjs';
 import {libraryIndex} from './node_modules/openfilm/studio/server/library.mjs';
 import {runGet} from './node_modules/openfilm/studio/server/get.mjs';
@@ -58,6 +58,60 @@ export async function registeredFile(token, project) {
   return {...row,file};
 }
 function register(project,file) { const token=randomUUID(); registrations.set(token,{project:project.id,file}); if(registrations.size>500)registrations.delete(registrations.keys().next().value); return token; }
+const sequenceKinds = {image:'still', video:'video', audio:'sound'};
+
+async function sequenceOperations(root, api, film, {sequenceId, clips}) {
+  const validId = value => typeof value === 'string' && value.length > 0 && value.length <= 200;
+  if (!validId(sequenceId) || !Array.isArray(clips) || !clips.length || clips.length > 50) throw Error('序列需要 1–50 个片段');
+  const existing = new Set(film.tracks.flatMap(track => track.clips.map(clip => clip.id)));
+  const newClips = [];
+  const seen = new Set();
+  const durations = new Map();
+  function duration(src) {
+    if (!durations.has(src)) durations.set(src, api('media?what=probe&path=' + encodeURIComponent(src)).then(info => info.duration));
+    return durations.get(src);
+  }
+  for (const item of clips) {
+    if (!validId(item?.id) || seen.has(item.id) || typeof item.path !== 'string' || !item.path.startsWith('assets/') ||
+        !Object.hasOwn(sequenceKinds, item.kind) || clipKind(item.path) !== sequenceKinds[item.kind]) throw Error('序列片段或素材格式无效');
+    seen.add(item.id);
+    const id = 'cf-sequence-' + digest(JSON.stringify([sequenceId,item.id])).slice(0,24);
+    if (existing.has(id)) continue;
+    await projectFile(root, item.path);
+    const clip = {id, src:item.path};
+    const native = item.kind === 'image' ? undefined : await duration(clip.src);
+    if (item.kind === 'image') clip.time = [0,3];
+    else if (item.trim == null && native > 0) clip.time = [0,native];
+    else if (Number.isFinite(item.trim?.start) && Number.isFinite(item.trim?.end)) clip.time = [item.trim.start,item.trim.end];
+    else throw Error('无法确定序列片段的时长');
+    const span = clipSpan(clip,native);
+    if (span.length <= 0) throw Error('序列片段时长必须大于零');
+    newClips.push({clip, length:span.length, audio:item.kind === 'audio'});
+  }
+  if (!newClips.length) return [];
+
+  let tail = 0;
+  for (const track of film.tracks) {
+    for (const clip of track.clips) {
+      const native = clip.time?.length === 2 ? undefined : await duration(clip.src);
+      tail = Math.max(tail, (clip.at || 0) + clipSpan(clip,native).length);
+    }
+  }
+  let track = film.tracks.length;
+  const ops = [];
+  for (const audio of [false,true]) {
+    const items = newClips.filter(item => item.audio === audio);
+    if (!items.length) continue;
+    let at = tail;
+    for (const [index,{clip,length}] of items.entries()) {
+      ops.push({op:'insert',clip,at,...(index ? {track} : {newTrack:track})});
+      at += length;
+    }
+    track++;
+  }
+  return ops;
+}
+
 export async function advancedFilm(studio, project, args={}) {
   const api=nativeApi(studio,project), action=args.action;
   if(action==='files') return {files:(await api('files')).files.map(f=>({path:f.path,kind:f.kind,size:f.size}))};
@@ -81,12 +135,15 @@ export async function advancedFilm(studio, project, args={}) {
     await checkpoint(api,`CanvasFlow Agent · ${args.path}`);
     return {path:args.path,revision:digest(args.text),bytes:Buffer.byteLength(args.text)};
   }
-  if(action==='edit') {
+  if(action==='edit' || action==='sequence_append') {
     const current=await settleProjectFilm(project.path);
-    if(args.revision!==current.rev || !current.value)throw Error('请先读取有效成片的最新 revision');
-    if(!Array.isArray(args.ops)||!args.ops.length||args.ops.length>100)throw Error('需要 1–100 个 OpenFilm 编辑操作');
+    if(!current.value)throw Error('请先修复无法读取的成片文件');
+    if(action==='edit' && args.revision!==current.rev)throw Error('请先读取有效成片的最新 revision');
+    const ops=action==='edit' ? args.ops : await sequenceOperations(project.path,api,current.value,args);
+    if(action==='sequence_append' && !ops.length)return {revision:current.rev,changed:0};
+    if(!Array.isArray(ops)||!ops.length||ops.length>100)throw Error('需要 1–100 个 OpenFilm 编辑操作');
     const value=structuredClone(current.value);
-    for(const op of args.ops) {
+    for(const op of ops) {
       if(!['set','move','insert','remove','split','props','stage','fields','track','reorder','captions','uncaptions','keyframes'].includes(op.op))throw Error('编辑操作不支持');
       // Respect locked tracks; explicit unlocking remains available to a user-requested edit.
       const ids=[typeof op.clip==='string'?op.clip:null,...(op.edits||[]).map(e=>e.clip)].filter(Boolean);
@@ -99,9 +156,9 @@ export async function advancedFilm(studio, project, args={}) {
       for(const c of t.clips) await projectFile(project.path,c.src);
     }
     const parsed=readFilm(value);if(!parsed.doc)throw Error(parsed.problems.join('\n'));
-    await checkpoint(api,'CanvasFlow Agent · 编辑前');
-    const done=await changeProjectFilm(project.path,(_,latest)=>{if(latest.rev!==args.revision)throw Error('成片已变化，请重新读取');return {value};},{ops:args.ops});
-    return {revision:done.rev,changed:args.ops.length};
+    await checkpoint(api,action==='edit' ? 'CanvasFlow Agent · 编辑前' : 'CanvasFlow · 添加序列前');
+    const done=await changeProjectFilm(project.path,(_,latest)=>{if(latest.rev!==current.rev)throw Error('成片已变化，请重试');return {value};},{ops});
+    return {revision:done.rev,changed:ops.length};
   }
   if(action==='document') {const c=await settleProjectFilm(project.path);return {revision:c.rev,film:c.value,problems:c.problems};}
   if(action==='look') {

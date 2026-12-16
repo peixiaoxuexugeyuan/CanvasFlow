@@ -26,7 +26,19 @@ with tempfile.TemporaryDirectory(prefix='canvasflow-shot-test-') as data:
             raise video_prompt.VideoServiceError('fixture analysis failed')
         return json.dumps({key:[{'start':0,'end':0.75,'text':key + ' test'}] for key in ('storyboard','cameraMoves','musicRef')}, ensure_ascii=False), {}
     video_prompt.generate = analyze
-    server.visible_ai_models = lambda *args, **kwargs: [{'id':'mock','enabled':True,'usages':['text'],'type':'i2t','name':'测试分析','model':'fixture','apiKey':'fixture','baseUrl':'https://example.invalid','modelParams':{'text':{'videoInput':'chat-video'}}}]
+    vision = {'id':'mock-frames','enabled':True,'usages':['text'],'type':'i2t','name':'测试视觉模型',
+              'model':'fixture-vision','authMode':'none','baseUrl':'http://127.0.0.1:11434/v1'}
+    native = dict(vision,id='mock',name='测试分析',model='fixture',modelParams={'text':{'videoInput':'chat-video'}})
+    server.visible_ai_models = lambda *args, **kwargs: [native,vision]
+    def analyze_images(prompt, entry, *, trace, purpose, reference_images):
+        assert reference_images
+        if purpose == 'script_asset_recognition':
+            assert len(reference_images) == 1
+            return json.dumps({'assets':[{'kind':'prop','name':'蓝色道具','desc':'参考图中的道具','referenceImage':1}]},ensure_ascii=False), None
+        assert entry['id'] == vision['id'] and purpose == 'shot_breakdown_frames' and '时间点' in prompt
+        assert all(img.startswith('data:image/jpeg;base64,') for img in reference_images)
+        return json.dumps({key:[{'start':0,'end':.5,'text':'抽帧结果'}] for key in ('storyboard','cameraMoves')},ensure_ascii=False), None
+    server.generate_text_with_model = analyze_images
     server.provider_has_credentials = lambda entry: True
     server.Handler.log_message = lambda *args: None
     httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
@@ -264,7 +276,7 @@ async function main() {
         capture(route.request().postDataJSON());
         await released;
         try {
-          await route.fulfill({json:{groups:[{key:'storyboard',title:'叙事分镜',items:[{start:.4,end:.8,text}]}],warnings:[]}});
+          await route.fulfill({json:{groups:[{key:'storyboard',title:'叙事分镜',items:[{start:.4,end:.8,text,videoUrl:media.url}]}],warnings:[]}});
         } catch (error) { if (!/closed|canceled|abort|Invalid Interception/i.test(error.message)) throw error; }
         finally { finish(); }
       };
@@ -288,12 +300,58 @@ async function main() {
       response.url().endsWith('/api/projects/'+graph.id) && response.request().method()==='PUT'
       && response.ok() && response.request().postDataJSON()?.nodes?.some(n=>n.copy?.includes('切换项目后台结果')));
     await pending.done();
-    assert.equal((await (await savedInBackground).json()).project.groups.length,4);
+    const backgroundGraph = (await (await savedInBackground).json()).project;
+    assert.equal(backgroundGraph.groups.length,4);
+    const backgroundGroup = backgroundGraph.nodes.find(n=>n.copy?.includes('切换项目后台结果')).groupId;
+    assert.equal(backgroundGraph.nodes.find(n=>n.groupId===backgroundGroup && n.type==='model')?.filmGuideClosed,true);
     assert.equal(await page.locator('.group-frame').count(),0);
     const original=(await api('GET','/api/projects/'+graph.id)).project;
     assert.equal(original.groups.length,4);
     assert.ok(!original.nodes.some(n=>n.copy?.includes('已取消的结果')));
     await exerciseDurableRuns(page,fixture,access,api,media.url);
+    await page.context().unroute('**/api/ai/models');
+    const catalog = (await api('GET','/api/ai/models')).models;
+    assert.ok(catalog.shotBreakdown.some(model=>model.id==='mock-frames' && model.videoPromptInput==='frames'));
+    const framesProject = (await api('POST','/api/projects',{data:{projectName:'本机抽帧',
+      nodes:[{id:'clip',type:'model',left:40,top:120,title:'视频',videoUrl:media.url,jobStatus:'completed',trimStart:.4,trimEnd:1.5},
+        {id:'analysis',type:'shot-breakdown',left:500,top:120,title:'逐帧拉片'}],
+      edges:[{id:'frames-edge',source:'clip',target:'analysis'}]}})).project;
+    await page.goto(fixture.origin+'/?project='+framesProject.id);
+    await page.locator('.cf-shot-node video:not([hidden])').waitFor();
+    await page.evaluate(()=>window.CanvasShotBreakdown.saveModelId('mock-frames'));
+    const [frameReply] = await Promise.all([
+      page.waitForResponse(response=>response.url().endsWith('/api/ai/shot-breakdown')),
+      page.locator('.cf-shot-node').getByRole('button',{name:'开始拉片'}).click()
+    ]);
+    const frameResult = await frameReply.json();
+    assert.equal(frameResult.status,'completed',JSON.stringify(frameResult));
+    assert.equal(frameResult.groups[0].items[0].text,'抽帧结果');
+    assert.equal(frameResult.groups[1].items[0].start,.4);
+    assert.ok(frameResult.groups[2].audioUrl.startsWith('/media/'));
+    assert.match(frameResult.groups[2].items[0].text,/原始音轨/);
+    await page.locator('.cf-shot-node').getByRole('status').filter({hasText:'已将拆解分组添加到画布'}).waitFor();
+
+    const imageBytes = execFileSync(bin,['-v','error','-f','lavfi','-i','color=blue:s=64x64',
+      '-frames:v','1','-c:v','png','-f','image2pipe','pipe:1'],{windowsHide:true});
+    const photo = (await api('POST','/api/media',{data:imageBytes,headers:{'Content-Type':'image/png',
+      'X-Media-Name':'fixture.png','X-Media-Type':'image/png'}})).media;
+    const scriptProject = (await api('POST','/api/projects',{data:{projectName:'脚本识别资产',
+      nodes:[{id:'photo',type:'image',left:60,top:90,title:'参考图',previewMedia:photo.url},
+        {id:'script',type:'script',left:520,top:90,title:'脚本',shots:JSON.stringify([{id:'original',duration:'5s',description:'原分镜'}])}],
+      edges:[{id:'photo-script',source:'photo',target:'script'}]}})).project;
+    await page.goto(fixture.origin+'/?project='+scriptProject.id);
+    await page.locator('[data-node-id=script] [data-media-action=script-open]').click();
+    await page.locator('[data-script-stage=assets]').click();
+    await page.getByRole('button',{name:'识别参考图资产'}).click();
+    await page.locator('[data-script-asset-name]').filter({hasText:'蓝色道具'}).waitFor();
+    await waitUntil(async()=>{
+      const project = (await api('GET','/api/projects/'+scriptProject.id)).project;
+      const script = project.nodes.find(node=>node.id==='script');
+      const assets = typeof script.scriptAssets==='string' ? JSON.parse(script.scriptAssets) : script.scriptAssets;
+      const shots = typeof script.shots==='string' ? JSON.parse(script.shots) : script.shots;
+      assert.equal(shots[0].description,'原分镜');
+      return assets?.some(asset=>asset.name==='蓝色道具' && asset.imageMedia===photo.url);
+    },'参考图资产没有保存到脚本');
     assert.deepEqual(errors,[]);
     console.log('Shot breakdown: source replacement, dimensions, trimmed media, groups, cancellation, background save, concurrent recovery after reload, deletion, and terminal failure passed.');
   } finally { await browser?.close(); child.stdin.end('\n'); await closed; }

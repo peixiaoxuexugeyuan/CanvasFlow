@@ -65,7 +65,12 @@ async function exerciseMediaReplacement(page, origin, access) {
   });
   const node = id => page.locator('.flow-node[data-node-id="' + id + '"]');
   const trigger = id => node(id).locator('.media-replace-trigger');
-  const select = id => node(id).locator('.node-title').click();
+  const select = async id => {
+    // Adjacent cards in this fixture share a baseline. Dismiss the previous floating
+    // toolbar before targeting a title underneath its right-hand extension.
+    await page.locator('#canvasWrap').click({position:{x:12,y:120}});
+    await node(id).locator('.node-title').click();
+  };
   const menu = page.getByRole('menu');
   const historyPicker = page.locator('.ftv-history-picker');
   const pageUrl = origin + '/?project=' + project.id;
